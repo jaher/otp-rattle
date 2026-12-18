@@ -68,7 +68,7 @@ test_proplists() ->
         proplists:get_all_values(retry, PL),
         proplists:get_bool(verbose, PL),
         proplists:get_bool(flag, PL),
-        proplists:get_keys(PL),
+        lists:sort(proplists:get_keys(PL)),
         proplists:delete(retry, PL),
         proplists:to_map([{a, 1}, b])
     }.

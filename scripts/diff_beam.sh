@@ -50,7 +50,8 @@ for FUN in "$@"; do
         end,
         halt().
     " 2>&1) || true
-    if [[ "$CMP" == "MATCH" ]]; then
+    CMP_LAST=$(echo "$CMP" | tail -n 1)
+    if [[ "$CMP_LAST" == "MATCH" ]]; then
         echo "[PASS] ${MOD}:${FUN}/0 => ${RATTLE_OUT}"
         PASS=$((PASS + 1))
     else

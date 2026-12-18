@@ -204,28 +204,28 @@ pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: 
             }
             return BifResult::Ok(heap.alloc_map(pairs));
         }
-        let pairs_opt = match args[0] {
-            Term::Boxed(idx) => match heap.get(idx) {
-                Some(HeapObj::Map(p)) => Some(copy_pairs(p.as_slice())),
+        if bytes_eq(name, b"size") || bytes_eq(name, b"keys") || bytes_eq(name, b"values") || bytes_eq(name, b"to_list") {
+            let pairs_opt = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Map(p)) => Some(copy_pairs(p.as_slice())),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        };
-        let pairs = match pairs_opt { Some(p) => p, None => return BifResult::Err(ATOM_BADMAP) };
-        if bytes_eq(name, b"size") { return BifResult::Ok(Term::Small(pairs.len() as i64)); }
-        if bytes_eq(name, b"keys") {
-            let mut ks = Vec::new();
-            let mut i: usize = 0;
-            while i < pairs.len() { ks.push(pairs[i].0); i += 1; }
-            return BifResult::Ok(heap.alloc_list_from_slice(ks.as_slice()));
-        }
-        if bytes_eq(name, b"values") {
-            let mut vs = Vec::new();
-            let mut i: usize = 0;
-            while i < pairs.len() { vs.push(pairs[i].1); i += 1; }
-            return BifResult::Ok(heap.alloc_list_from_slice(vs.as_slice()));
-        }
-        if bytes_eq(name, b"to_list") {
+            };
+            let pairs = match pairs_opt { Some(p) => p, None => return BifResult::Err(ATOM_BADMAP) };
+            if bytes_eq(name, b"size") { return BifResult::Ok(Term::Small(pairs.len() as i64)); }
+            if bytes_eq(name, b"keys") {
+                let mut ks = Vec::new();
+                let mut i: usize = 0;
+                while i < pairs.len() { ks.push(pairs[i].0); i += 1; }
+                return BifResult::Ok(heap.alloc_list_from_slice(ks.as_slice()));
+            }
+            if bytes_eq(name, b"values") {
+                let mut vs = Vec::new();
+                let mut i: usize = 0;
+                while i < pairs.len() { vs.push(pairs[i].1); i += 1; }
+                return BifResult::Ok(heap.alloc_list_from_slice(vs.as_slice()));
+            }
             let mut ts = Vec::new();
             let mut i: usize = 0;
             while i < pairs.len() {
@@ -256,42 +256,42 @@ pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: 
             }
             return BifResult::Ok(heap.alloc_map(merged));
         }
-        let pairs = match args[1] {
-            Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
-            _ => return BifResult::Err(ATOM_BADMAP),
-        };
-        if bytes_eq(name, b"find") {
-            return match map_find(heap, atoms, pairs.as_slice(), args[0]) {
-                Some(v) => {
-                    let mut tup = Vec::new();
-                    tup.push(Term::Atom(ATOM_OK));
-                    tup.push(v);
-                    BifResult::Ok(heap.alloc_tuple(tup))
-                }
-                None => BifResult::Ok(Term::Atom(ATOM_ERROR)),
+        if bytes_eq(name, b"find") || bytes_eq(name, b"get") || bytes_eq(name, b"is_key") || bytes_eq(name, b"remove") || bytes_eq(name, b"take") {
+            let pairs = match args[1] {
+                Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
+                _ => return BifResult::Err(ATOM_BADMAP),
             };
-        }
-        if bytes_eq(name, b"get") {
-            return match map_find(heap, atoms, pairs.as_slice(), args[0]) {
-                Some(v) => BifResult::Ok(v),
-                None => BifResult::Err(ATOM_BADKEY),
-            };
-        }
-        if bytes_eq(name, b"is_key") {
-            return BifResult::Ok(bool_term(map_find(heap, atoms, pairs.as_slice(), args[0]).is_some()));
-        }
-        if bytes_eq(name, b"remove") {
-            let mut out = Vec::new();
-            let mut i: usize = 0;
-            while i < pairs.len() {
-                if !term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
-                    out.push(pairs[i]);
-                }
-                i += 1;
+            if bytes_eq(name, b"find") {
+                return match map_find(heap, atoms, pairs.as_slice(), args[0]) {
+                    Some(v) => {
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(ATOM_OK));
+                        tup.push(v);
+                        BifResult::Ok(heap.alloc_tuple(tup))
+                    }
+                    None => BifResult::Ok(Term::Atom(ATOM_ERROR)),
+                };
             }
-            return BifResult::Ok(heap.alloc_map(out));
-        }
-        if bytes_eq(name, b"take") {
+            if bytes_eq(name, b"get") {
+                return match map_find(heap, atoms, pairs.as_slice(), args[0]) {
+                    Some(v) => BifResult::Ok(v),
+                    None => BifResult::Err(ATOM_BADKEY),
+                };
+            }
+            if bytes_eq(name, b"is_key") {
+                return BifResult::Ok(bool_term(map_find(heap, atoms, pairs.as_slice(), args[0]).is_some()));
+            }
+            if bytes_eq(name, b"remove") {
+                let mut out = Vec::new();
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if !term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                        out.push(pairs[i]);
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(heap.alloc_map(out));
+            }
             let mut found: Option<Term> = None;
             let mut out = Vec::new();
             let mut i: usize = 0;
@@ -315,7 +315,7 @@ pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: 
             };
         }
     }
-    if args.len() == 3 {
+    if args.len() == 3 && (bytes_eq(name, b"put") || bytes_eq(name, b"update")) {
         let mut pairs = match args[2] {
             Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
             _ => return BifResult::Err(ATOM_BADMAP),
@@ -324,13 +324,11 @@ pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: 
             map_put_sorted(heap, atoms, &mut pairs, args[0], args[1]);
             return BifResult::Ok(heap.alloc_map(pairs));
         }
-        if bytes_eq(name, b"update") {
-            if map_find(heap, atoms, pairs.as_slice(), args[0]).is_none() {
-                return BifResult::Err(ATOM_BADKEY);
-            }
-            map_put_sorted(heap, atoms, &mut pairs, args[0], args[1]);
-            return BifResult::Ok(heap.alloc_map(pairs));
+        if map_find(heap, atoms, pairs.as_slice(), args[0]).is_none() {
+            return BifResult::Err(ATOM_BADKEY);
         }
+        map_put_sorted(heap, atoms, &mut pairs, args[0], args[1]);
+        return BifResult::Ok(heap.alloc_map(pairs));
     }
     BifResult::NotFound
 }
@@ -811,7 +809,7 @@ fn format_int_radix(n: i64, base: u64) -> Vec<u8> {
     out
 }
 
-fn hash_term(heap: &Heap, atoms: &AtomTable, t: Term) -> u64 {
+pub fn hash_term(heap: &Heap, atoms: &AtomTable, t: Term) -> u64 {
     let mut buf = Vec::new();
     crate::term::format_term(heap, atoms, t, &mut buf);
     let mut h: u64 = 14695981039346656037u64;

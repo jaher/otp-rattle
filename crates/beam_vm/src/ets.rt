@@ -7,7 +7,8 @@
 //! `member`, `tab2list`, `first`, `next`, `info`, and `update_counter`.
 
 use std::vec::Vec;
-use crate::atom::{AtomId, AtomTable};
+use crate::atom::{ATOM_FALSE, ATOM_TRUE, AtomId, AtomTable, bytes_eq};
+use crate::bifs_data::list_to_vec;
 use crate::heap::{Heap, HeapObj, Term};
 use crate::term::{term_cmp, term_eq_arith, term_eq_exact};
 
@@ -191,6 +192,467 @@ impl EtsTable {
         }
         dst_heap.alloc_list_from_slice(out.as_slice())
     }
+
+    pub fn member(&self, dst_heap: &mut Heap, atoms: &AtomTable, key_in_dst: Term) -> bool {
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            let row_copy = dst_heap.import_term(&self.heap, self.rows[i]);
+            if let Term::Boxed(idx) = row_copy {
+                if let Some(HeapObj::Tuple(elems)) = dst_heap.get(idx) {
+                    if self.keypos >= 1 && self.keypos <= elems.len() {
+                        let k = elems[self.keypos - 1];
+                        let eq = match self.kind {
+                            EtsType::OrderedSet => term_eq_arith(dst_heap, atoms, k, key_in_dst),
+                            _ => term_eq_exact(dst_heap, atoms, k, key_in_dst),
+                        };
+                        if eq { return true; }
+                    }
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn lookup_element(&self, dst_heap: &mut Heap, atoms: &AtomTable, key_in_dst: Term, pos: usize) -> Option<Term> {
+        if pos == 0 { return None; }
+        let mut matched: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            let row_copy = dst_heap.import_term(&self.heap, self.rows[i]);
+            if let Term::Boxed(idx) = row_copy {
+                if let Some(HeapObj::Tuple(elems)) = dst_heap.get(idx) {
+                    if self.keypos >= 1 && self.keypos <= elems.len() {
+                        let k = elems[self.keypos - 1];
+                        let eq = match self.kind {
+                            EtsType::OrderedSet => term_eq_arith(dst_heap, atoms, k, key_in_dst),
+                            _ => term_eq_exact(dst_heap, atoms, k, key_in_dst),
+                        };
+                        if eq {
+                            if pos > elems.len() { return None; }
+                            matched.push(elems[pos - 1]);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        if matched.is_empty() {
+            return None;
+        }
+        match self.kind {
+            EtsType::Bag | EtsType::DuplicateBag => Some(dst_heap.alloc_list_from_slice(matched.as_slice())),
+            _ => Some(matched[0]),
+        }
+    }
+
+    pub fn first_key(&self, dst_heap: &mut Heap, end_atom: AtomId) -> Term {
+        if self.rows.is_empty() {
+            return Term::Atom(end_atom);
+        }
+        match self.row_key(self.rows[0]) {
+            Some(k) => dst_heap.import_term(&self.heap, k),
+            None => Term::Atom(end_atom),
+        }
+    }
+
+    pub fn last_key(&self, dst_heap: &mut Heap, end_atom: AtomId) -> Term {
+        if self.rows.is_empty() {
+            return Term::Atom(end_atom);
+        }
+        match self.row_key(self.rows[self.rows.len() - 1]) {
+            Some(k) => dst_heap.import_term(&self.heap, k),
+            None => Term::Atom(end_atom),
+        }
+    }
+
+    pub fn next_key(&self, dst_heap: &mut Heap, atoms: &AtomTable, key_in_dst: Term, end_atom: AtomId) -> Term {
+        let mut i: usize = 0;
+        let mut found_idx: Option<usize> = None;
+        while i < self.rows.len() {
+            if let Some(rk) = self.row_key(self.rows[i]) {
+                let rk_dst = dst_heap.import_term(&self.heap, rk);
+                let eq = match self.kind {
+                    EtsType::OrderedSet => term_eq_arith(dst_heap, atoms, rk_dst, key_in_dst),
+                    _ => term_eq_exact(dst_heap, atoms, rk_dst, key_in_dst),
+                };
+                if eq {
+                    found_idx = Some(i);
+                } else if found_idx.is_some() {
+                    return rk_dst;
+                } else {
+                    match self.kind {
+                        EtsType::OrderedSet => {
+                            if term_cmp(dst_heap, atoms, rk_dst, key_in_dst, false) > 0 {
+                                return rk_dst;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            i += 1;
+        }
+        Term::Atom(end_atom)
+    }
+
+    pub fn delete_object(&mut self, src_heap: &Heap, atoms: &AtomTable, obj_in_src: Term) {
+        let obj = self.heap.import_term(src_heap, obj_in_src);
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            if term_eq_exact(&self.heap, atoms, self.rows[i], obj) {
+                let _ = self.rows.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn delete_all(&mut self) {
+        self.rows.clear();
+    }
+
+    pub fn update_element(&mut self, src_heap: &Heap, atoms: &AtomTable, key_in_src: Term, pos: usize, val_in_src: Term) -> bool {
+        if pos == 0 || pos == self.keypos { return false; }
+        let key = self.heap.import_term(src_heap, key_in_src);
+        let val = self.heap.import_term(src_heap, val_in_src);
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            if let Some(rk) = self.row_key(self.rows[i]) {
+                if self.key_matches(atoms, rk, key) {
+                    let row = self.rows[i];
+                    if let Term::Boxed(idx) = row {
+                        let new_elems_opt = match self.heap.get(idx) {
+                            Some(HeapObj::Tuple(es)) if pos <= es.len() => {
+                                let mut v = Vec::new();
+                                let mut k: usize = 0;
+                                while k < es.len() { v.push(es[k]); k += 1; }
+                                v[pos - 1] = val;
+                                Some(v)
+                            }
+                            _ => None,
+                        };
+                        if let Some(ne) = new_elems_opt {
+                            self.rows[i] = self.heap.alloc_tuple(ne);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn update_counter(&mut self, src_heap: &Heap, atoms: &AtomTable, key_in_src: Term, pos: usize, incr: i64) -> Option<i64> {
+        if pos == 0 || pos == self.keypos { return None; }
+        let key = self.heap.import_term(src_heap, key_in_src);
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            if let Some(rk) = self.row_key(self.rows[i]) {
+                if self.key_matches(atoms, rk, key) {
+                    if let Term::Boxed(idx) = self.rows[i] {
+                        let updated_opt = match self.heap.get(idx) {
+                            Some(HeapObj::Tuple(es)) if pos <= es.len() => {
+                                match es[pos - 1] {
+                                    Term::Small(cur) => {
+                                        let nv = cur + incr;
+                                        let mut v = Vec::new();
+                                        let mut k: usize = 0;
+                                        while k < es.len() { v.push(es[k]); k += 1; }
+                                        v[pos - 1] = Term::Small(nv);
+                                        Some((v, nv))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((ne, nv)) = updated_opt {
+                            self.rows[i] = self.heap.alloc_tuple(ne);
+                            return Some(nv);
+                        }
+                    }
+                    return None;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Evaluates ETS `select/2` (`mode=0`), `select_delete/2` (`mode=1`), or `select_count/2` (`mode=2`).
+    pub fn run_select(
+        &mut self,
+        dst_heap: &mut Heap,
+        atoms: &AtomTable,
+        ms_term: Term,
+        mode: u8,
+    ) -> Option<Term> {
+        let clauses = match list_to_vec(dst_heap, ms_term) {
+            Some(v) => v,
+            None => return None,
+        };
+        let mut out_items: Vec<Term> = Vec::new();
+        let mut count: i64 = 0;
+        let mut ri: usize = 0;
+        while ri < self.rows.len() {
+            let row_copy = dst_heap.import_term(&self.heap, self.rows[ri]);
+            let mut matched_res: Option<Term> = None;
+            let mut ci: usize = 0;
+            while ci < clauses.len() {
+                if let Some(res) = eval_ms_clause(dst_heap, atoms, clauses[ci], row_copy) {
+                    matched_res = Some(res);
+                    break;
+                }
+                ci += 1;
+            }
+            if let Some(val) = matched_res {
+                if mode == 0 {
+                    out_items.push(val);
+                    ri += 1;
+                } else if mode == 1 {
+                    if let Term::Atom(ATOM_TRUE) = val {
+                        let _ = self.rows.remove(ri);
+                        count += 1;
+                    } else {
+                        ri += 1;
+                    }
+                } else {
+                    if let Term::Atom(ATOM_TRUE) = val {
+                        count += 1;
+                    }
+                    ri += 1;
+                }
+            } else {
+                ri += 1;
+            }
+        }
+        if mode == 0 {
+            Some(dst_heap.alloc_list_from_slice(out_items.as_slice()))
+        } else {
+            Some(Term::Small(count))
+        }
+    }
+
+    pub fn match_object(&self, dst_heap: &mut Heap, atoms: &AtomTable, pat: Term) -> Term {
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            let row_copy = dst_heap.import_term(&self.heap, self.rows[i]);
+            let mut binds: Vec<(usize, Term)> = Vec::new();
+            if ms_match_pat(dst_heap, atoms, pat, row_copy, &mut binds) {
+                out.push(row_copy);
+            }
+            i += 1;
+        }
+        dst_heap.alloc_list_from_slice(out.as_slice())
+    }
+}
+
+fn parse_ms_var(atoms: &AtomTable, t: Term) -> Option<usize> {
+    if let Term::Atom(a) = t {
+        let s = atoms.get_bytes(a);
+        if s.len() >= 2 && s[0] == b'$' {
+            if s.len() == 2 && s[1] == b'_' { return Some(999); }
+            let mut n: usize = 0;
+            let mut i: usize = 1;
+            while i < s.len() {
+                if s[i] < b'0' || s[i] > b'9' { return None; }
+                n = n * 10 + ((s[i] - b'0') as usize);
+                i += 1;
+            }
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn is_ms_wildcard(atoms: &AtomTable, t: Term) -> bool {
+    if let Term::Atom(a) = t {
+        return bytes_eq(atoms.get_bytes(a), b"_");
+    }
+    false
+}
+
+fn lookup_bind(binds: &[(usize, Term)], var_id: usize) -> Option<Term> {
+    let mut i: usize = 0;
+    while i < binds.len() {
+        if binds[i].0 == var_id { return Some(binds[i].1); }
+        i += 1;
+    }
+    None
+}
+
+fn ms_match_pat(heap: &Heap, atoms: &AtomTable, pat: Term, val: Term, binds: &mut Vec<(usize, Term)>) -> bool {
+    if is_ms_wildcard(atoms, pat) {
+        return true;
+    }
+    if let Some(vid) = parse_ms_var(atoms, pat) {
+        if let Some(prev) = lookup_bind(binds.as_slice(), vid) {
+            return term_eq_exact(heap, atoms, prev, val);
+        }
+        binds.push((vid, val));
+        return true;
+    }
+    match (pat, val) {
+        (Term::Boxed(pi), Term::Boxed(vi)) => match (heap.get(pi), heap.get(vi)) {
+            (Some(HeapObj::Tuple(pe)), Some(HeapObj::Tuple(ve))) => {
+                if pe.len() != ve.len() { return false; }
+                let mut i: usize = 0;
+                while i < pe.len() {
+                    if !ms_match_pat(heap, atoms, pe[i], ve[i], binds) { return false; }
+                    i += 1;
+                }
+                true
+            }
+            (Some(HeapObj::Cons(ph, pt)), Some(HeapObj::Cons(vh, vt))) => {
+                ms_match_pat(heap, atoms, *ph, *vh, binds) && ms_match_pat(heap, atoms, *pt, *vt, binds)
+            }
+            _ => term_eq_exact(heap, atoms, pat, val),
+        },
+        _ => term_eq_exact(heap, atoms, pat, val),
+    }
+}
+
+#[derive(Copy, Clone)]
+enum MsExprKind {
+    None,
+    Const(Term),
+    Op1(AtomId, Term),
+    Op2(AtomId, Term, Term),
+    TupleWrap(Term),
+    ConsPair(Term, Term),
+}
+
+fn ms_eval_expr(heap: &mut Heap, atoms: &AtomTable, expr: Term, row: Term, binds: &[(usize, Term)]) -> Term {
+    if let Some(vid) = parse_ms_var(atoms, expr) {
+        if vid == 999 { return row; }
+        if let Some(v) = lookup_bind(binds, vid) { return v; }
+        return expr;
+    }
+    if let Term::Boxed(idx) = expr {
+        let k = match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) => {
+                if es.len() == 2 {
+                    if let Term::Atom(op) = es[0] {
+                        if bytes_eq(atoms.get_bytes(op), b"const") {
+                            MsExprKind::Const(es[1])
+                        } else {
+                            MsExprKind::Op1(op, es[1])
+                        }
+                    } else { MsExprKind::None }
+                } else if es.len() == 3 {
+                    if let Term::Atom(op) = es[0] {
+                        MsExprKind::Op2(op, es[1], es[2])
+                    } else { MsExprKind::None }
+                } else if es.len() == 1 {
+                    MsExprKind::TupleWrap(es[0])
+                } else { MsExprKind::None }
+            }
+            Some(HeapObj::Cons(h, t)) => MsExprKind::ConsPair(*h, *t),
+            _ => MsExprKind::None,
+        };
+        match k {
+            MsExprKind::Const(v) => return v,
+            MsExprKind::TupleWrap(inner) => {
+                // In ETS match-spec body, `{{A, B}}` constructs tuple `{A, B}`!
+                if let Term::Boxed(ti) = inner {
+                    let elems_opt = match heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) => {
+                            let mut v = Vec::new();
+                            let mut i: usize = 0;
+                            while i < es.len() { v.push(es[i]); i += 1; }
+                            Some(v)
+                        }
+                        _ => None,
+                    };
+                    if let Some(es) = elems_opt {
+                        let mut out = Vec::new();
+                        let mut i: usize = 0;
+                        while i < es.len() {
+                            out.push(ms_eval_expr(heap, atoms, es[i], row, binds));
+                            i += 1;
+                        }
+                        return heap.alloc_tuple(out);
+                    }
+                }
+                return inner;
+            }
+            MsExprKind::ConsPair(h, t) => {
+                let eh = ms_eval_expr(heap, atoms, h, row, binds);
+                let et = ms_eval_expr(heap, atoms, t, row, binds);
+                return heap.alloc_cons(eh, et);
+            }
+            MsExprKind::Op1(op, a_e) => {
+                let a = ms_eval_expr(heap, atoms, a_e, row, binds);
+                let s = atoms.get_bytes(op);
+                if bytes_eq(s, b"not") {
+                    let b = match a { Term::Atom(ATOM_FALSE) => true, _ => false };
+                    return Term::Atom(if b { ATOM_TRUE } else { ATOM_FALSE });
+                }
+                return expr;
+            }
+            MsExprKind::Op2(op, a_e, b_e) => {
+                let a = ms_eval_expr(heap, atoms, a_e, row, binds);
+                let b = ms_eval_expr(heap, atoms, b_e, row, binds);
+                let s = atoms.get_bytes(op);
+                let res_b = if bytes_eq(s, b"=:=") { term_eq_exact(heap, atoms, a, b) }
+                    else if bytes_eq(s, b"=/=") { !term_eq_exact(heap, atoms, a, b) }
+                    else if bytes_eq(s, b"==") { term_eq_arith(heap, atoms, a, b) }
+                    else if bytes_eq(s, b"/=") { !term_eq_arith(heap, atoms, a, b) }
+                    else if bytes_eq(s, b"<") { term_cmp(heap, atoms, a, b, false) < 0 }
+                    else if bytes_eq(s, b"=<") { term_cmp(heap, atoms, a, b, false) <= 0 }
+                    else if bytes_eq(s, b">") { term_cmp(heap, atoms, a, b, false) > 0 }
+                    else if bytes_eq(s, b">=") { term_cmp(heap, atoms, a, b, false) >= 0 }
+                    else if bytes_eq(s, b"andalso") || bytes_eq(s, b"and") {
+                        match (a, b) { (Term::Atom(ATOM_TRUE), Term::Atom(ATOM_TRUE)) => true, _ => false }
+                    } else if bytes_eq(s, b"orelse") || bytes_eq(s, b"or") {
+                        match (a, b) { (Term::Atom(ATOM_TRUE), _) | (_, Term::Atom(ATOM_TRUE)) => true, _ => false }
+                    } else { return expr; };
+                return Term::Atom(if res_b { ATOM_TRUE } else { ATOM_FALSE });
+            }
+            MsExprKind::None => {}
+        }
+    }
+    expr
+}
+
+fn eval_ms_clause(heap: &mut Heap, atoms: &AtomTable, clause: Term, row: Term) -> Option<Term> {
+    let (head, guards_t, body_t) = match clause {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => (es[0], es[1], es[2]),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut binds: Vec<(usize, Term)> = Vec::new();
+    if !ms_match_pat(heap, atoms, head, row, &mut binds) {
+        return None;
+    }
+    if let Some(guards) = list_to_vec(heap, guards_t) {
+        let mut gi: usize = 0;
+        while gi < guards.len() {
+            let gval = ms_eval_expr(heap, atoms, guards[gi], row, binds.as_slice());
+            match gval {
+                Term::Atom(ATOM_TRUE) => {}
+                _ => return None,
+            }
+            gi += 1;
+        }
+    }
+    let body_list = match list_to_vec(heap, body_t) {
+        Some(v) if !v.is_empty() => v,
+        _ => return None,
+    };
+    let mut last = Term::Atom(ATOM_TRUE);
+    let mut bi: usize = 0;
+    while bi < body_list.len() {
+        last = ms_eval_expr(heap, atoms, body_list[bi], row, binds.as_slice());
+        bi += 1;
+    }
+    Some(last)
 }
 
 #[derive(Drop)]

@@ -9,6 +9,7 @@
 
 mod atom;
 mod bifs_data;
+mod bifs_extra;
 mod bifs_math;
 mod bigint;
 mod bs;

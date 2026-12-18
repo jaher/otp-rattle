@@ -115,6 +115,13 @@ impl CodeServer {
         None
     }
 
+    pub fn proc_uses_old(&self, mod_atom: AtomId, p: &Process) -> bool {
+        match self.find_old(mod_atom) {
+            Some(old_id) => proc_uses_mod(p, old_id),
+            None => false,
+        }
+    }
+
     /// OTP `code:soft_purge/1`: returns false if any live process executes the old version.
     pub fn soft_purge(&mut self, mod_atom: AtomId, procs: &[Process]) -> bool {
         let old_id = match self.find_old(mod_atom) {
