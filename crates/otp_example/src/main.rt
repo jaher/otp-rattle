@@ -1,0 +1,228 @@
+//! End-to-end Erlang/OTP "Let-It-Crash" Supervised Counter & Echo Application in Rattle.
+//!
+//! Demonstrates:
+//! 1. `application_controller` loading & starting `kernel` (id=1) and `counter_app` (id=2, depends on 1).
+//! 2. `otp_runtime::World` managing isolated processes, links, monitors, registered names, and mailboxes.
+//! 3. `supervisor` (`OneForOne`, `intensity=2`, `period=10`) supervising a `Permanent` `gen_server`
+//!    (`counter_srv`) registered under name `100` and a `Permanent` `gen_event` audit logger (`event_mgr`).
+//! 4. Normal operation: client calls increment counter & echo values, audit logger records events.
+//! 5. Crash & automatic recovery ("let it crash"):
+//!    - Bad request triggers counter server crash (`Custom(500)`).
+//!    - Runtime delivers `DOWN` monitor notification & `EXIT` signal to supervisor, auto-unregisters old PID.
+//!    - Supervisor restarts counter worker with a fresh PID, re-registers name `100`, logs restart in `gen_event`.
+//!    - Client calls the registered service again and gets a clean restarted counter!
+//! 6. Crash storm exceeding max restart intensity (`3 > 2` within `period=10`):
+//!    - Supervisor shuts down all children & exits with `Custom(999)`.
+//!    - `application_controller` handles `Transient` app crash and halts the node cleanly!
+//!
+//! Exits with code `0` iff every step of the let-it-crash scenario verifies end-to-end.
+
+#![targets("x86_64-linux")]
+
+use otp_behaviours::application::{AppController, AppSpec, AppStartType};
+use otp_behaviours::gen_event::{CallOutcome, EventManager, EventOutcome, GenEventCallback, HandlerId};
+use otp_behaviours::gen_server::{
+    CallResult, CastInfoResult, GenServer, GenServerHandler, InitResult, TimeoutSpec,
+};
+use otp_behaviours::supervisor::{
+    ChildEntry, MAX_INTENSITY_CODE, RestartType, ShutdownType, Strategy, SupFlags, Supervisor,
+};
+use otp_runtime::mailbox::MsgFilter;
+use otp_runtime::runtime::World;
+use otp_runtime::types::{ExitReason, MsgPayload, Name};
+
+const APP_KERNEL: u64 = 1;
+const APP_COUNTER: u64 = 2;
+const REG_COUNTER_NAME: Name = 100;
+const CHILD_COUNTER_ID: u64 = 1;
+const CHILD_ECHO_ID: u64 = 2;
+const AUDIT_HANDLER_ID: HandlerId = 1;
+
+// Counter gen_server requests:
+//   1 = get current count
+//   2 = increment by 1
+//   3 = echo(value) -> returns value without changing counter
+//   500 = simulate crash (`Stop(Custom(500))`)
+#[derive(Copy, Clone)]
+struct CounterEchoServer;
+
+impl GenServerHandler for CounterEchoServer {
+    fn handle_call(&self, req: u64, state: u64) -> CallResult {
+        if req == 1 {
+            CallResult::Reply(state, state, TimeoutSpec::None)
+        } else if req == 2 {
+            CallResult::Reply(state + 1, state + 1, TimeoutSpec::None)
+        } else if req >= 1000 {
+            // Echo request: req = 1000 + payload -> returns payload
+            CallResult::Reply(req - 1000, state, TimeoutSpec::None)
+        } else if req == 500 {
+            CallResult::Stop(ExitReason::Custom(500), state)
+        } else {
+            CallResult::Reply(0, state, TimeoutSpec::None)
+        }
+    }
+
+    fn handle_cast(&self, req: u64, state: u64) -> CastInfoResult {
+        CastInfoResult::NoReply(state + req, TimeoutSpec::None)
+    }
+
+    fn handle_info(&self, _msg: MsgPayload, state: u64) -> CastInfoResult {
+        CastInfoResult::NoReply(state, TimeoutSpec::None)
+    }
+}
+
+// Audit event handler: counts total restart events logged.
+#[derive(Copy, Clone)]
+struct AuditLogger;
+
+impl GenEventCallback for AuditLogger {
+    fn handle_event(&self, _id: HandlerId, _event: u64, state: u64) -> EventOutcome {
+        EventOutcome::Ok(state + 1)
+    }
+
+    fn handle_call(&self, _id: HandlerId, _req: u64, state: u64) -> CallOutcome {
+        CallOutcome::Ok(state, state)
+    }
+}
+
+fn main() -> u8 {
+    // 1. Boot application_controller: kernel (permanent) + counter_app (transient, depends on kernel).
+    let mut apps = AppController::new();
+    let _ = apps.load_app(AppSpec::new(APP_KERNEL));
+    let _ = apps.load_app(AppSpec::new(APP_COUNTER).with_dep(APP_KERNEL));
+    if !apps.start_app(APP_COUNTER, AppStartType::Transient).is_missing_dep() {
+        return 1;
+    }
+    if !apps.start_app(APP_KERNEL, AppStartType::Permanent).is_started() {
+        return 2;
+    }
+    if !apps.start_app(APP_COUNTER, AppStartType::Transient).is_started() {
+        return 3;
+    }
+
+    // 2. Start OTP runtime world, supervisor process (trap_exit=true), client, and initial workers.
+    let mut world = World::new();
+    let sup_pid = match world.spawn() { Some(p) => p, None => return 4 };
+    world.set_trap_exit(sup_pid, true);
+    let client_pid = match world.spawn() { Some(p) => p, None => return 5 };
+
+    let worker1_pid = match world.spawn_link(sup_pid) { Some(p) => p, None => return 6 };
+    let echo_pid = match world.spawn_link(sup_pid) { Some(p) => p, None => return 7 };
+    if !world.register(REG_COUNTER_NAME, worker1_pid) {
+        return 8;
+    }
+    let client_mon = world.monitor(client_pid, worker1_pid);
+
+    let mut sup = Supervisor::new(
+        SupFlags { strategy: Strategy::OneForOne, intensity: 2, period: 10 },
+        1000,
+    );
+    let _ = sup.add_child(ChildEntry::running(
+        CHILD_COUNTER_ID,
+        worker1_pid,
+        RestartType::Permanent,
+        ShutdownType::Timeout(5000),
+    ));
+    let _ = sup.add_child(ChildEntry::running(
+        CHILD_ECHO_ID,
+        echo_pid,
+        RestartType::Permanent,
+        ShutdownType::Timeout(5000),
+    ));
+
+    let mut audit = EventManager::new();
+    let audit_cb = AuditLogger;
+    let _ = audit.add_handler(AUDIT_HANDLER_ID, 0);
+
+    // 3. Normal gen_server operation: increment twice + echo(77).
+    let srv_cb = CounterEchoServer;
+    let mut counter = GenServer::start(worker1_pid, InitResult::Ok(0, TimeoutSpec::None));
+    counter.handle_call(&srv_cb, client_pid, 1, 2);    // -> 1
+    counter.handle_call(&srv_cb, client_pid, 2, 2);    // -> 2
+    counter.handle_call(&srv_cb, client_pid, 3, 1077); // echo -> 77
+    if counter.state != 2 || counter.reply_count() != 3 {
+        return 9;
+    }
+    let echo_ok = match counter.reply_at(2) {
+        Some(r) => r.value == 77,
+        None => false,
+    };
+    if !echo_ok {
+        return 10;
+    }
+
+    // 4. LET IT CRASH: poison request 500 crashes counter_server!
+    counter.handle_call(&srv_cb, client_pid, 4, 500);
+    if counter.alive {
+        return 11;
+    }
+    world.exit_proc(worker1_pid, ExitReason::Custom(500));
+
+    // Verify: old worker dead, auto-unregistered, client got DOWN, supervisor trapped EXIT!
+    if world.is_alive(worker1_pid) || world.whereis(REG_COUNTER_NAME).is_some() {
+        return 12;
+    }
+    let client_got_down = world.recv_selective(client_pid, MsgFilter::DownFor(client_mon)).is_some();
+    let sup_trapped_exit = world.recv_selective(sup_pid, MsgFilter::ExitFrom(worker1_pid)).is_some();
+    if !client_got_down || !sup_trapped_exit || !world.is_alive(sup_pid) {
+        return 13;
+    }
+
+    // 5. Supervisor automatically restarts ONLY the crashed counter worker (echo untouched!).
+    sup.handle_child_exit(1, CHILD_COUNTER_ID, ExitReason::Custom(500));
+    audit.notify(&audit_cb, 1);
+    if !sup.alive || sup.child_restarts(CHILD_COUNTER_ID) != 1 || sup.child_restarts(CHILD_ECHO_ID) != 0 {
+        return 14;
+    }
+    let worker2_pid = match world.spawn_link(sup_pid) { Some(p) => p, None => return 15 };
+    if !world.register(REG_COUNTER_NAME, worker2_pid) {
+        return 16;
+    }
+
+    // Client looks up registered name and talks to the fresh restarted worker!
+    let resolved_pid = match world.whereis(REG_COUNTER_NAME) {
+        Some(p) => p,
+        None => return 17,
+    };
+    if resolved_pid != worker2_pid || resolved_pid == worker1_pid {
+        return 18;
+    }
+    let mut counter2 = GenServer::start(resolved_pid, InitResult::Ok(0, TimeoutSpec::None));
+    counter2.handle_call(&srv_cb, client_pid, 5, 2); // fresh counter -> 1
+    if counter2.state != 1 {
+        return 19;
+    }
+
+    // 6. Crash storm: 2 more crashes at t=2 and t=3 -> 3 restarts within period 10 > intensity 2!
+    sup.handle_child_exit(2, CHILD_COUNTER_ID, ExitReason::Custom(500));
+    audit.notify(&audit_cb, 1);
+    if !sup.alive {
+        return 20;
+    }
+    sup.handle_child_exit(3, CHILD_COUNTER_ID, ExitReason::Custom(500));
+    audit.notify(&audit_cb, 1);
+    let max_int_ok = match sup.shutdown_reason {
+        Some(r) => r.equals(ExitReason::Custom(MAX_INTENSITY_CODE)),
+        None => false,
+    };
+    if sup.alive || !max_int_ok {
+        return 21;
+    }
+
+    // Audit logger recorded all 3 crashes.
+    let audit_count_ok = match audit.call_handler(&audit_cb, AUDIT_HANDLER_ID, 0) {
+        Some(c) => c == 3,
+        None => false,
+    };
+    if !audit_count_ok {
+        return 22;
+    }
+
+    // 7. Supervisor crash escalates to application_controller (transient app crash halts node!).
+    apps.on_app_exit(APP_COUNTER, ExitReason::Custom(MAX_INTENSITY_CODE));
+    if apps.node_alive {
+        return 23;
+    }
+
+    0
+}
