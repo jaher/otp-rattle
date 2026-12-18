@@ -9,8 +9,8 @@
 
 use std::vec::Vec;
 use crate::atom::{AtomId, AtomTable, bytes_eq};
-use crate::heap::{BinaryObj, Heap, HeapObj, Term};
-use crate::term::read_bit;
+use crate::heap::{BigIntObj, BinaryObj, Heap, HeapObj, Term};
+use crate::term::{bigint_to_term, read_bit};
 
 /// Reads `num_bits` (up to 64) starting at `bit_pos` from `bin`.
 pub fn read_bits_u64(bin: &BinaryObj, bit_pos: usize, num_bits: usize, little: bool) -> Option<u64> {
@@ -56,6 +56,99 @@ pub fn sign_extend(val: u64, num_bits: usize) -> i64 {
     } else {
         val as i64
     }
+}
+
+/// Reads an arbitrary-width integer (`num_bits >= 0`, including > 64-bit bignums)
+/// from `data_term` into a `Term::Small` or `HeapObj::BigInt`.
+/// Maps to `erts/emulator/beam/erl_bits.c` (`erts_bs_get_integer_2`).
+pub fn read_bits_term(
+    heap: &mut Heap,
+    data_term: Term,
+    bit_pos: usize,
+    num_bits: usize,
+    little: bool,
+    signed: bool,
+) -> Option<Term> {
+    let bi_idx = match data_term { Term::Boxed(i) => i, _ => return None };
+    if num_bits <= 63 || (num_bits == 64 && signed) {
+        let raw = match heap.get(bi_idx) {
+            Some(HeapObj::Binary(bin)) => read_bits_u64(bin, bit_pos, num_bits, little),
+            _ => None,
+        };
+        let uval = match raw { Some(v) => v, None => return None };
+        let ival = if signed { sign_extend(uval, num_bits) } else { uval as i64 };
+        return Some(Term::Small(ival));
+    }
+    // Extract arbitrary-width integer (> 63 unsigned or > 64 signed bits) into limbs
+    let (limbs_raw, ok) = match heap.get(bi_idx) {
+        Some(HeapObj::Binary(bin)) => {
+            if bit_pos + num_bits > bin.bit_len {
+                (Vec::new(), false)
+            } else {
+                let nlimbs = (num_bits + 31) / 32;
+                let mut limbs: Vec<u32> = Vec::new();
+                let mut li: usize = 0;
+                while li < nlimbs { limbs.push(0); li += 1; }
+                if little && (num_bits % 8 == 0) {
+                    let nbytes = num_bits / 8;
+                    let mut b: usize = 0;
+                    while b < nbytes {
+                        let mut bv: u32 = 0;
+                        let mut k: usize = 0;
+                        while k < 8 {
+                            bv = (bv << 1) | (read_bit(bin, bit_pos + b * 8 + k) as u32);
+                            k += 1;
+                        }
+                        limbs[b / 4] |= bv << ((b % 4) * 8);
+                        b += 1;
+                    }
+                } else {
+                    let mut k: usize = 0;
+                    while k < num_bits {
+                        let bit = read_bit(bin, bit_pos + (num_bits - 1 - k));
+                        if bit != 0 {
+                            limbs[k / 32] |= 1u32 << (k % 32);
+                        }
+                        k += 1;
+                    }
+                }
+                (limbs, true)
+            }
+        }
+        _ => (Vec::new(), false),
+    };
+    if !ok { return None; }
+    let mut limbs = limbs_raw;
+    let mut neg = false;
+    if signed {
+        let top_k = num_bits - 1;
+        if ((limbs[top_k / 32] >> (top_k % 32)) & 1) != 0 {
+            neg = true;
+            // Two's complement: invert the num_bits bits and add 1
+            let nlimbs = limbs.len();
+            let mut li: usize = 0;
+            while li < nlimbs {
+                limbs[li] = !limbs[li];
+                li += 1;
+            }
+            let rem = num_bits % 32;
+            if rem != 0 {
+                limbs[nlimbs - 1] &= (1u32 << rem) - 1;
+            }
+            let mut carry: u64 = 1;
+            let mut cj: usize = 0;
+            while cj < nlimbs && carry > 0 {
+                let s = (limbs[cj] as u64) + carry;
+                limbs[cj] = (s & 0xFFFF_FFFF) as u32;
+                carry = s >> 32;
+                cj += 1;
+            }
+            if carry > 0 {
+                limbs.push(carry as u32);
+            }
+        }
+    }
+    Some(bigint_to_term(heap, BigIntObj { neg, limbs }))
 }
 
 /// Decodes one UTF-8 codepoint starting at `bit_pos` (byte-aligned or arbitrary bit offset).
@@ -146,6 +239,62 @@ impl BitWriter {
         while i > 0 {
             i -= 1;
             let bit = if i < 64 { ((val >> i) & 1) as u8 } else { 0 };
+            self.push_bit(bit);
+        }
+    }
+
+    /// Writes an arbitrary-width Erlang `BigIntObj` (or negative/wide integer) of `num_bits`.
+    /// Maps to `erts/emulator/beam/erl_bits.c` (`erts_new_bs_put_integer`).
+    pub fn push_bigint(&mut self, bi: &BigIntObj, num_bits: usize, little: bool) {
+        if num_bits == 0 {
+            return;
+        }
+        let nlimbs = (num_bits + 31) / 32;
+        let mut limbs: Vec<u32> = Vec::new();
+        let mut li: usize = 0;
+        while li < nlimbs {
+            let v = if li < bi.limbs.len() { bi.limbs[li] } else { 0 };
+            limbs.push(v);
+            li += 1;
+        }
+        if bi.neg {
+            let mut j: usize = 0;
+            while j < nlimbs {
+                limbs[j] = !limbs[j];
+                j += 1;
+            }
+            let mut carry: u64 = 1;
+            let mut cj: usize = 0;
+            while cj < nlimbs && carry > 0 {
+                let s = (limbs[cj] as u64) + carry;
+                limbs[cj] = (s & 0xFFFF_FFFF) as u32;
+                carry = s >> 32;
+                cj += 1;
+            }
+        }
+        if little && (num_bits % 8 == 0) {
+            let nbytes = num_bits / 8;
+            let mut b: usize = 0;
+            while b < nbytes {
+                let byte = ((limbs[b / 4] >> ((b % 4) * 8)) & 0xFF) as u8;
+                self.push_byte(byte);
+                b += 1;
+            }
+            return;
+        }
+        if (self.bit_len % 8 == 0) && (num_bits % 8 == 0) {
+            let mut b = num_bits / 8;
+            while b > 0 {
+                b -= 1;
+                let byte = ((limbs[b / 4] >> ((b % 4) * 8)) & 0xFF) as u8;
+                self.push_byte(byte);
+            }
+            return;
+        }
+        let mut k = num_bits;
+        while k > 0 {
+            k -= 1;
+            let bit = ((limbs[k / 32] >> (k % 32)) & 1) as u8;
             self.push_bit(bit);
         }
     }

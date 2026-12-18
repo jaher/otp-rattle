@@ -115,6 +115,31 @@ impl CodeServer {
         None
     }
 
+    pub fn which_path(&self, mod_atom: AtomId, atoms: &AtomTable) -> Option<Vec<u8>> {
+        let name = atoms.get_bytes(mod_atom);
+        let mut i: usize = 0;
+        while i < self.search_paths.len() {
+            let dir = self.search_paths[i].as_slice();
+            let mut full: Vec<u8> = copy_bytes(dir);
+            if !full.is_empty() && full[full.len() - 1] != b'/' {
+                full.push(b'/');
+            }
+            let mut k: usize = 0;
+            while k < name.len() { full.push(name[k]); k += 1; }
+            let ext = b".beam";
+            let mut e: usize = 0;
+            while e < ext.len() { full.push(ext[e]); e += 1; }
+            if let Ok(path_str) = String::from_utf8(copy_bytes(full.as_slice())) {
+                match fs::exists(path_str) {
+                    Ok(true) => return Some(full),
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub fn proc_uses_old(&self, mod_atom: AtomId, p: &Process) -> bool {
         match self.find_old(mod_atom) {
             Some(old_id) => proc_uses_mod(p, old_id),

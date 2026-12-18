@@ -6,8 +6,9 @@
 
 use std::vec::Vec;
 use crate::atom::{AtomTable, bytes_eq};
+use crate::bigint::term_to_bigint;
 use crate::bs::{
-    BitWriter, flags_has, read_bits_u64, read_utf16, read_utf32, read_utf8, sign_extend,
+    BitWriter, flags_has, read_bits_term, read_bits_u64, read_utf16, read_utf32, read_utf8,
     slice_binary_bits,
 };
 use crate::heap::{Heap, HeapObj, Term};
@@ -144,16 +145,11 @@ pub fn exec_bs_match(
             let nbits = sz * unit;
             let little = flags_has(&proc.heap, atoms, flags, b"little");
             let signed = flags_has(&proc.heap, atoms, flags, b"signed");
-            let raw = match data_term {
-                Term::Boxed(bi) => match proc.heap.get(bi) {
-                    Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, nbits, little),
-                    _ => None,
-                },
-                _ => None,
+            let val = match read_bits_term(&mut proc.heap, data_term, pos, nbits, little, signed) {
+                Some(t) => t,
+                None => return false,
             };
-            let uval = match raw { Some(v) => v, None => return false };
-            let ival = if signed { sign_extend(uval, nbits) } else { uval as i64 };
-            write_operand(proc, &cmds[ci + 5], Term::Small(ival));
+            write_operand(proc, &cmds[ci + 5], val);
             pos += nbits;
             ci += 6;
         } else if operand_atom_is(atoms, &cmds[ci], b"binary") {
@@ -248,9 +244,19 @@ pub fn exec_bs_create_bin(
         let little = flags_has(&proc.heap, atoms, flags, b"little");
 
         if operand_atom_is(atoms, seg_type, b"integer") {
-            let n = match val { Term::Small(v) => v as u64, _ => return false };
             let sz = match sz_term { Term::Small(s) if s >= 0 => (s as usize) * unit, _ => return false };
-            bw.push_int(n, sz, little);
+            match val {
+                Term::Small(v) if sz <= 64 || v >= 0 => {
+                    bw.push_int(v as u64, sz, little);
+                }
+                _ => {
+                    let bi = match term_to_bigint(&proc.heap, val) {
+                        Some(b) => b,
+                        None => return false,
+                    };
+                    bw.push_bigint(&bi, sz, little);
+                }
+            }
         } else if operand_atom_is(atoms, seg_type, b"binary")
             || operand_atom_is(atoms, seg_type, b"append")
             || operand_atom_is(atoms, seg_type, b"private_append")
@@ -365,16 +371,11 @@ pub fn exec_bs_legacy_op(
         if pos + nbits > total_bits { return false; }
         let little = flags_has(&proc.heap, atoms, flags, b"little");
         let signed = flags_has(&proc.heap, atoms, flags, b"signed");
-        let raw = match data_term {
-            Term::Boxed(bi) => match proc.heap.get(bi) {
-                Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, nbits, little),
-                _ => None,
-            },
-            _ => None,
+        let val = match read_bits_term(&mut proc.heap, data_term, pos, nbits, little, signed) {
+            Some(t) => t,
+            None => return false,
         };
-        let uval = match raw { Some(v) => v, None => return false };
-        let ival = if signed { sign_extend(uval, nbits) } else { uval as i64 };
-        write_operand(proc, &args[6], Term::Small(ival));
+        write_operand(proc, &args[6], val);
         if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + nbits; }
         return true;
     }

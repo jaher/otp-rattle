@@ -1,0 +1,605 @@
+//! Phase F: Host-Backed Linux Filesystem & Loopback Socket I/O in Rattle.
+//!
+//! Maps to:
+//! - `erts/emulator/nifs/common/prim_file_nif.c` & `lib/kernel/src/file.erl`
+//! - `erts/emulator/drivers/common/inet_drv.c` & `lib/kernel/src/{gen_tcp,gen_udp}.erl`
+//!
+//! Host Linux filesystem syscalls (`std::fs::{read, write, metadata, remove_file, rename}`,
+//! `std::env::var_bytes`) use the 16 Linux syscalls lowered by Rattle `stage0`
+//! (`rattle/rattle/reference/src/Encoding/Lang.antt:104-106`: `openat`, `read`, `write`,
+//! `close`, `fstat`, `newfstatat`, `statx`, `unlinkat`, `renameat2`, `pread64`, `pwrite64`,
+//! `lseek`, `getdents64`).
+//!
+//! Because Rattle `stage0` does not yet wire Linux BSD socket syscalls (`socket`, `bind`,
+//! `listen`, `accept4`, `connect`, `sendto`, `recvfrom`, `getsockname`) or `getcwd`/`mkdir`/`rmdir`
+//! (those exist in full `rattle/compiler/backend/refinement/linux/`, awaiting x86-64 bootstrap),
+//! `get_cwd`/`set_cwd` use `PWD` + VM state and `gen_tcp`/`gen_udp` implement an in-VM
+//! loopback (`127.0.0.1`) transport (external host networking remains honestly labeled BLOCKED).
+
+use std::env;
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{ATOM_BADARG, ATOM_ERROR, ATOM_OK, AtomTable, bytes_eq, copy_bytes};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, Term};
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn ok_tuple(heap: &mut Heap, v: Term) -> Term {
+    let mut t = Vec::new();
+    t.push(Term::Atom(ATOM_OK));
+    t.push(v);
+    heap.alloc_tuple(t)
+}
+
+fn err_tuple(heap: &mut Heap, atoms: &mut AtomTable, reason: &[u8]) -> Term {
+    let mut t = Vec::new();
+    t.push(Term::Atom(ATOM_ERROR));
+    t.push(Term::Atom(atoms.intern(reason)));
+    heap.alloc_tuple(t)
+}
+
+#[derive(Drop)]
+pub struct OpenFile {
+    pub id: u64,
+    pub alive: bool,
+    pub path: String,
+    pub writable: bool,
+    pub binary_mode: bool,
+    pub data: Vec<u8>,
+    pub pos: usize,
+}
+
+#[derive(Drop)]
+pub struct LoopTcpListener {
+    pub id: u64,
+    pub alive: bool,
+    pub port: u16,
+    pub binary_mode: bool,
+    pub pending_accepts: Vec<u64>, // stream IDs waiting for accept/1
+}
+
+#[derive(Drop)]
+pub struct LoopTcpStream {
+    pub id: u64,
+    pub peer_id: u64,
+    pub alive: bool,
+    pub local_port: u16,
+    pub binary_mode: bool,
+    pub rx_buf: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct LoopUdpPacket {
+    pub src_port: u16,
+    pub data: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct LoopUdpSock {
+    pub id: u64,
+    pub alive: bool,
+    pub port: u16,
+    pub binary_mode: bool,
+    pub rx_queue: Vec<LoopUdpPacket>,
+}
+
+#[derive(Drop)]
+pub struct HostIo {
+    pub cwd: Vec<u8>,
+    pub files: Vec<OpenFile>,
+    pub tcp_listeners: Vec<LoopTcpListener>,
+    pub tcp_streams: Vec<LoopTcpStream>,
+    pub udp_socks: Vec<LoopUdpSock>,
+    pub next_id: u64,
+    pub next_ephemeral_port: u16,
+}
+
+impl HostIo {
+    pub fn new() -> HostIo {
+        let cwd = match env::var_bytes(b"PWD") {
+            Some(p) if !p.is_empty() => copy_bytes(p),
+            _ => copy_bytes(b"/"),
+        };
+        HostIo {
+            cwd,
+            files: Vec::new(),
+            tcp_listeners: Vec::new(),
+            tcp_streams: Vec::new(),
+            udp_socks: Vec::new(),
+            next_id: 100,
+            next_ephemeral_port: 40000,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn alloc_port(&mut self, requested: u16) -> u16 {
+        if requested != 0 {
+            return requested;
+        }
+        let p = self.next_ephemeral_port;
+        self.next_ephemeral_port = if p >= 60000 { 40000 } else { p + 1 };
+        p
+    }
+
+    fn resolve_path(&self, heap: &Heap, t: Term) -> Option<String> {
+        let mut raw = Vec::new();
+        if !collect_iolist(heap, t, &mut raw) {
+            return None;
+        }
+        if raw.is_empty() {
+            return None;
+        }
+        let full = if raw[0] == b'/' {
+            raw
+        } else {
+            let mut v = copy_bytes(self.cwd.as_slice());
+            if !v.is_empty() && v[v.len() - 1] != b'/' {
+                v.push(b'/');
+            }
+            let mut i: usize = 0;
+            while i < raw.len() { v.push(raw[i]); i += 1; }
+            v
+        };
+        match String::from_utf8(full) {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        }
+    }
+
+    fn find_file(&self, handle: Term) -> Option<usize> {
+        let id = match handle { Term::Port(p) => p, Term::Ref(r) => r, _ => return None };
+        let mut i: usize = 0;
+        while i < self.files.len() {
+            if self.files[i].alive && self.files[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    /// Dispatches host-backed `file:*`, `prim_file:*`, and `erl_prim_loader:get_cwd/0`.
+    pub fn dispatch_file(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"native_name_encoding") {
+            return BifResult::Ok(Term::Atom(atoms.intern(b"utf8")));
+        }
+        if args.is_empty() && bytes_eq(f, b"get_cwd") {
+            let cl = bytes_to_charlist(heap, self.cwd.as_slice());
+            return BifResult::Ok(ok_tuple(heap, cl));
+        }
+        if args.len() == 1 && bytes_eq(f, b"set_cwd") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            match fs::metadata(String::from_utf8(copy_bytes(p.as_bytes())).unwrap()) {
+                Ok(m) if m.is_dir() => {
+                    self.cwd = copy_bytes(p.as_bytes());
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                _ => return BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
+            }
+        }
+        if args.len() == 1 && bytes_eq(f, b"read_file") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return match fs::read(p) {
+                Ok(bytes) => {
+                    let b = heap.alloc_binary(bytes);
+                    BifResult::Ok(ok_tuple(heap, b))
+                }
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
+            };
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"write_file") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            let mut bytes = Vec::new();
+            if !collect_iolist(heap, args[1], &mut bytes) { return BifResult::Err(ATOM_BADARG); }
+            return match fs::write(p, bytes) {
+                Ok(_) => BifResult::Ok(Term::Atom(ATOM_OK)),
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"eacces")),
+            };
+        }
+        if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"read_file_info") || bytes_eq(f, b"read_link_info")) {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return match fs::metadata(p) {
+                Ok(meta) => {
+                    let ftype = if meta.is_dir() { b"directory".as_slice() } else if meta.is_file() { b"regular".as_slice() } else { b"other".as_slice() };
+                    let mut dt_d = Vec::new();
+                    dt_d.push(Term::Small(2026)); dt_d.push(Term::Small(1)); dt_d.push(Term::Small(1));
+                    let d_t = heap.alloc_tuple(dt_d);
+                    let mut dt_t = Vec::new();
+                    dt_t.push(Term::Small(0)); dt_t.push(Term::Small(0)); dt_t.push(Term::Small(0));
+                    let t_t = heap.alloc_tuple(dt_t);
+                    let mut dt = Vec::new();
+                    dt.push(d_t); dt.push(t_t);
+                    let ts = heap.alloc_tuple(dt);
+
+                    let mut rec = Vec::new();
+                    rec.push(Term::Atom(atoms.intern(b"file_info")));
+                    rec.push(Term::Small(meta.len() as i64));
+                    rec.push(Term::Atom(atoms.intern(ftype)));
+                    rec.push(Term::Atom(atoms.intern(b"read_write")));
+                    rec.push(ts);
+                    rec.push(ts);
+                    rec.push(ts);
+                    rec.push(Term::Small(if meta.is_dir() { 0o40755 } else { 0o100644 }));
+                    rec.push(Term::Small(1));
+                    rec.push(Term::Small(0));
+                    rec.push(Term::Small(0));
+                    rec.push(Term::Small(0));
+                    rec.push(Term::Small(1000));
+                    rec.push(Term::Small(1000));
+                    let fi = heap.alloc_tuple(rec);
+                    BifResult::Ok(ok_tuple(heap, fi))
+                }
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
+            };
+        }
+        if args.len() == 1 && (bytes_eq(f, b"read_link") || bytes_eq(f, b"read_link_all")) {
+            return BifResult::Ok(err_tuple(heap, atoms, b"einval"));
+        }
+        if args.len() == 1 && bytes_eq(f, b"delete") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return match fs::remove_file(p) {
+                Ok(_) => BifResult::Ok(Term::Atom(ATOM_OK)),
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
+            };
+        }
+        if args.len() == 2 && bytes_eq(f, b"rename") {
+            let p1 = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            let p2 = match self.resolve_path(heap, args[1]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return match fs::rename(p1, p2) {
+                Ok(_) => BifResult::Ok(Term::Atom(ATOM_OK)),
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
+            };
+        }
+        if args.len() == 2 && bytes_eq(f, b"open") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            let mut writable = false;
+            let mut binary_mode = false;
+            let mut append = false;
+            if let Some(modes) = list_to_vec(heap, args[1]) {
+                let mut i: usize = 0;
+                while i < modes.len() {
+                    if let Term::Atom(a) = modes[i] {
+                        let s = atoms.get_bytes(a);
+                        if bytes_eq(s, b"write") { writable = true; }
+                        else if bytes_eq(s, b"append") { writable = true; append = true; }
+                        else if bytes_eq(s, b"binary") { binary_mode = true; }
+                    }
+                    i += 1;
+                }
+            }
+            let data = if writable && !append {
+                Vec::new()
+            } else {
+                match fs::read(String::from_utf8(copy_bytes(p.as_bytes())).unwrap()) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        if writable { Vec::new() } else { return BifResult::Ok(err_tuple(heap, atoms, b"enoent")); }
+                    }
+                }
+            };
+            let pos = if append { data.len() } else { 0 };
+            let id = self.alloc_id();
+            self.files.push(OpenFile { id, alive: true, path: p, writable, binary_mode, data, pos });
+            return BifResult::Ok(ok_tuple(heap, Term::Port(id)));
+        }
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+            if self.files[fi].writable {
+                let path_cp = String::from_utf8(copy_bytes(self.files[fi].path.as_bytes())).unwrap();
+                let data_cp = copy_bytes(self.files[fi].data.as_slice());
+                let _ = fs::write(path_cp, data_cp);
+            }
+            self.files[fi].alive = false;
+            self.files[fi].data.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"read") {
+            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let pos = self.files[fi].pos;
+            if pos >= self.files[fi].data.len() {
+                return BifResult::Ok(Term::Atom(atoms.intern(b"eof")));
+            }
+            let end = if pos + n > self.files[fi].data.len() { self.files[fi].data.len() } else { pos + n };
+            let mut slice = Vec::new();
+            let mut k = pos;
+            while k < end { slice.push(self.files[fi].data[k]); k += 1; }
+            self.files[fi].pos = end;
+            let val = if self.files[fi].binary_mode {
+                heap.alloc_binary(slice)
+            } else {
+                bytes_to_charlist(heap, slice.as_slice())
+            };
+            return BifResult::Ok(ok_tuple(heap, val));
+        }
+        if args.len() == 3 && bytes_eq(f, b"pread") {
+            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let off = match args[1] { Term::Small(o) if o >= 0 => o as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let n = match args[2] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            if off >= self.files[fi].data.len() {
+                return BifResult::Ok(Term::Atom(atoms.intern(b"eof")));
+            }
+            let end = if off + n > self.files[fi].data.len() { self.files[fi].data.len() } else { off + n };
+            let mut slice = Vec::new();
+            let mut k = off;
+            while k < end { slice.push(self.files[fi].data[k]); k += 1; }
+            let val = if self.files[fi].binary_mode {
+                heap.alloc_binary(slice)
+            } else {
+                bytes_to_charlist(heap, slice.as_slice())
+            };
+            return BifResult::Ok(ok_tuple(heap, val));
+        }
+        if args.len() == 2 && bytes_eq(f, b"write") {
+            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            let pos = self.files[fi].pos;
+            while self.files[fi].data.len() < pos + chunk.len() {
+                self.files[fi].data.push(0);
+            }
+            let mut i: usize = 0;
+            while i < chunk.len() {
+                self.files[fi].data[pos + i] = chunk[i];
+                i += 1;
+            }
+            self.files[fi].pos = pos + chunk.len();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"position") {
+            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let cur_len = self.files[fi].data.len() as i64;
+            let cur_pos = self.files[fi].pos as i64;
+            let new_pos: i64 = match args[1] {
+                Term::Small(n) => n,
+                Term::Atom(a) => {
+                    let s = atoms.get_bytes(a);
+                    if bytes_eq(s, b"bof") { 0 } else if bytes_eq(s, b"eof") { cur_len } else { cur_pos }
+                }
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                        (Term::Atom(a), Term::Small(off)) => {
+                            let s = atoms.get_bytes(a);
+                            if bytes_eq(s, b"bof") { off }
+                            else if bytes_eq(s, b"eof") { cur_len + off }
+                            else { cur_pos + off }
+                        }
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            if new_pos < 0 { return BifResult::Ok(err_tuple(heap, atoms, b"einval")); }
+            self.files[fi].pos = new_pos as usize;
+            return BifResult::Ok(ok_tuple(heap, Term::Small(new_pos)));
+        }
+        BifResult::NotFound
+    }
+
+    fn opts_is_binary(heap: &Heap, atoms: &AtomTable, opts_t: Term) -> bool {
+        if let Some(items) = list_to_vec(heap, opts_t) {
+            let mut i: usize = 0;
+            while i < items.len() {
+                if let Term::Atom(a) = items[i] {
+                    if bytes_eq(atoms.get_bytes(a), b"binary") { return true; }
+                }
+                i += 1;
+            }
+        }
+        false
+    }
+
+    fn find_stream_idx(&self, id: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.tcp_streams.len() {
+            if self.tcp_streams[i].alive && self.tcp_streams[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    /// In-VM loopback `gen_tcp:{listen/2, accept/1,2, connect/3,4, send/2, recv/2,3, close/1}`.
+    pub fn dispatch_gen_tcp(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 2 && bytes_eq(f, b"listen") {
+            let req = match args[0] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => return BifResult::Err(ATOM_BADARG) };
+            let port = self.alloc_port(req);
+            let bin_mode = Self::opts_is_binary(heap, atoms, args[1]);
+            let id = self.alloc_id();
+            self.tcp_listeners.push(LoopTcpListener { id, alive: true, port, binary_mode: bin_mode, pending_accepts: Vec::new() });
+            return BifResult::Ok(ok_tuple(heap, Term::Port(id)));
+        }
+        if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"connect") {
+            let port = match args[1] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => return BifResult::Err(ATOM_BADARG) };
+            let bin_mode = Self::opts_is_binary(heap, atoms, args[2]);
+            let mut li_opt: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < self.tcp_listeners.len() {
+                if self.tcp_listeners[i].alive && self.tcp_listeners[i].port == port { li_opt = Some(i); break; }
+                i += 1;
+            }
+            let li = match li_opt { Some(v) => v, None => return BifResult::Ok(err_tuple(heap, atoms, b"econnrefused")) };
+            let srv_bin = self.tcp_listeners[li].binary_mode;
+            let client_id = self.alloc_id();
+            let server_id = self.alloc_id();
+            let cport = self.alloc_port(0);
+            self.tcp_streams.push(LoopTcpStream { id: client_id, peer_id: server_id, alive: true, local_port: cport, binary_mode: bin_mode, rx_buf: Vec::new() });
+            self.tcp_streams.push(LoopTcpStream { id: server_id, peer_id: client_id, alive: true, local_port: port, binary_mode: srv_bin, rx_buf: Vec::new() });
+            self.tcp_listeners[li].pending_accepts.push(server_id);
+            return BifResult::Ok(ok_tuple(heap, Term::Port(client_id)));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"accept") {
+            let lid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < self.tcp_listeners.len() {
+                if self.tcp_listeners[i].alive && self.tcp_listeners[i].id == lid {
+                    if !self.tcp_listeners[i].pending_accepts.is_empty() {
+                        let sid = self.tcp_listeners[i].pending_accepts.remove(0);
+                        return BifResult::Ok(ok_tuple(heap, Term::Port(sid)));
+                    }
+                    return BifResult::Ok(err_tuple(heap, atoms, b"timeout"));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(err_tuple(heap, atoms, b"closed"));
+        }
+        if args.len() == 2 && bytes_eq(f, b"send") {
+            let sid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut bytes = Vec::new();
+            if !collect_iolist(heap, args[1], &mut bytes) { return BifResult::Err(ATOM_BADARG); }
+            let si = match self.find_stream_idx(sid) { Some(v) => v, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let peer = self.tcp_streams[si].peer_id;
+            let pi = match self.find_stream_idx(peer) { Some(v) => v, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let mut k: usize = 0;
+            while k < bytes.len() { self.tcp_streams[pi].rx_buf.push(bytes[k]); k += 1; }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"recv") {
+            let sid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let want = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let si = match self.find_stream_idx(sid) { Some(v) => v, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let avail = self.tcp_streams[si].rx_buf.len();
+            if avail == 0 {
+                return BifResult::Ok(err_tuple(heap, atoms, b"closed"));
+            }
+            let take = if want == 0 || want > avail { avail } else { want };
+            let mut out = Vec::new();
+            let mut k: usize = 0;
+            while k < take { out.push(self.tcp_streams[si].rx_buf[k]); k += 1; }
+            let mut rem = Vec::new();
+            while k < avail { rem.push(self.tcp_streams[si].rx_buf[k]); k += 1; }
+            self.tcp_streams[si].rx_buf = rem;
+            let val = if self.tcp_streams[si].binary_mode {
+                heap.alloc_binary(out)
+            } else {
+                bytes_to_charlist(heap, out.as_slice())
+            };
+            return BifResult::Ok(ok_tuple(heap, val));
+        }
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+            let mut i: usize = 0;
+            while i < self.tcp_listeners.len() { if self.tcp_listeners[i].id == id { self.tcp_listeners[i].alive = false; } i += 1; }
+            let mut j: usize = 0;
+            while j < self.tcp_streams.len() { if self.tcp_streams[j].id == id { self.tcp_streams[j].alive = false; } j += 1; }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    /// In-VM loopback `gen_udp:{open/1,2, send/4, recv/2,3, close/1}`.
+    pub fn dispatch_gen_udp(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"open") {
+            let req = match args[0] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => return BifResult::Err(ATOM_BADARG) };
+            let port = self.alloc_port(req);
+            let bin_mode = if args.len() == 2 { Self::opts_is_binary(heap, atoms, args[1]) } else { false };
+            let id = self.alloc_id();
+            self.udp_socks.push(LoopUdpSock { id, alive: true, port, binary_mode: bin_mode, rx_queue: Vec::new() });
+            return BifResult::Ok(ok_tuple(heap, Term::Port(id)));
+        }
+        if args.len() == 4 && bytes_eq(f, b"send") {
+            let sid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let dst_port = match args[2] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut bytes = Vec::new();
+            if !collect_iolist(heap, args[3], &mut bytes) { return BifResult::Err(ATOM_BADARG); }
+            let mut src_port: u16 = 0;
+            let mut i: usize = 0;
+            while i < self.udp_socks.len() {
+                if self.udp_socks[i].alive && self.udp_socks[i].id == sid { src_port = self.udp_socks[i].port; break; }
+                i += 1;
+            }
+            let mut j: usize = 0;
+            while j < self.udp_socks.len() {
+                if self.udp_socks[j].alive && self.udp_socks[j].port == dst_port {
+                    self.udp_socks[j].rx_queue.push(LoopUdpPacket { src_port, data: bytes });
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                j += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"recv") {
+            let sid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < self.udp_socks.len() {
+                if self.udp_socks[i].alive && self.udp_socks[i].id == sid {
+                    if self.udp_socks[i].rx_queue.is_empty() {
+                        return BifResult::Ok(err_tuple(heap, atoms, b"timeout"));
+                    }
+                    let pkt = self.udp_socks[i].rx_queue.remove(0);
+                    let mut ip_v = Vec::new();
+                    ip_v.push(Term::Small(127)); ip_v.push(Term::Small(0)); ip_v.push(Term::Small(0)); ip_v.push(Term::Small(1));
+                    let ip_t = heap.alloc_tuple(ip_v);
+                    let payload = if self.udp_socks[i].binary_mode {
+                        heap.alloc_binary(pkt.data)
+                    } else {
+                        bytes_to_charlist(heap, pkt.data.as_slice())
+                    };
+                    let mut tup = Vec::new();
+                    tup.push(ip_t);
+                    tup.push(Term::Small(pkt.src_port as i64));
+                    tup.push(payload);
+                    return BifResult::Ok(ok_tuple(heap, heap.alloc_tuple(tup)));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(err_tuple(heap, atoms, b"closed"));
+        }
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+            let mut i: usize = 0;
+            while i < self.udp_socks.len() { if self.udp_socks[i].id == id { self.udp_socks[i].alive = false; } i += 1; }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    pub fn dispatch_inet_port(&self, heap: &mut Heap, _atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 1 && (bytes_eq(f, b"port") || bytes_eq(f, b"sockname")) {
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::NotFound };
+            let mut port_opt: Option<u16> = None;
+            let mut i: usize = 0;
+            while i < self.tcp_listeners.len() {
+                if self.tcp_listeners[i].alive && self.tcp_listeners[i].id == id { port_opt = Some(self.tcp_listeners[i].port); break; }
+                i += 1;
+            }
+            let mut j: usize = 0;
+            while port_opt.is_none() && j < self.tcp_streams.len() {
+                if self.tcp_streams[j].alive && self.tcp_streams[j].id == id { port_opt = Some(self.tcp_streams[j].local_port); break; }
+                j += 1;
+            }
+            let mut k: usize = 0;
+            while port_opt.is_none() && k < self.udp_socks.len() {
+                if self.udp_socks[k].alive && self.udp_socks[k].id == id { port_opt = Some(self.udp_socks[k].port); break; }
+                k += 1;
+            }
+            if let Some(p) = port_opt {
+                if bytes_eq(f, b"port") {
+                    return BifResult::Ok(ok_tuple(heap, Term::Small(p as i64)));
+                }
+                let mut ip_v = Vec::new();
+                ip_v.push(Term::Small(127)); ip_v.push(Term::Small(0)); ip_v.push(Term::Small(0)); ip_v.push(Term::Small(1));
+                let ip_t = heap.alloc_tuple(ip_v);
+                let mut pair = Vec::new();
+                pair.push(ip_t);
+                pair.push(Term::Small(p as i64));
+                return BifResult::Ok(ok_tuple(heap, heap.alloc_tuple(pair)));
+            }
+        }
+        BifResult::NotFound
+    }
+}

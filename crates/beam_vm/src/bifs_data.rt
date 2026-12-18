@@ -9,7 +9,7 @@ use crate::atom::{
 };
 use crate::bifs_math::{BifResult, bool_term};
 use crate::bs::{BitWriter, slice_binary_bits};
-use crate::etf::decode_etf;
+use crate::etf::{decode_etf, encode_etf};
 use crate::heap::{FunObj, Heap, HeapObj, Term};
 use crate::term::{
     map_find, map_put_sorted, push_i64, read_bit, term_eq_arith, term_eq_exact,
@@ -500,6 +500,15 @@ pub fn dispatch_erlang_data_bif(
                 None => BifResult::Err(ATOM_BADARG),
             };
         }
+        if bytes_eq(name, b"term_to_binary") {
+            let enc = encode_etf(a, heap, atoms);
+            return BifResult::Ok(heap.alloc_binary(enc));
+        }
+        if bytes_eq(name, b"term_to_iovec") {
+            let enc = encode_etf(a, heap, atoms);
+            let b = heap.alloc_binary(enc);
+            return BifResult::Ok(heap.alloc_cons(b, Term::Nil));
+        }
         if bytes_eq(name, b"phash2") {
             return BifResult::Ok(Term::Small((hash_term(heap, atoms, a) & 0x7FF_FFFF) as i64));
         }
@@ -520,6 +529,23 @@ fn dispatch_erlang_data_bif2(
     a: Term,
     b: Term,
 ) -> BifResult {
+    if bytes_eq(name, b"binary_to_term") {
+        let mut raw = Vec::new();
+        if !collect_iolist(heap, a, &mut raw) { return BifResult::Err(ATOM_BADARG); }
+        return match decode_etf(raw.as_slice(), heap, atoms) {
+            Some(t) => BifResult::Ok(t),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if bytes_eq(name, b"term_to_binary") {
+        let enc = encode_etf(a, heap, atoms);
+        return BifResult::Ok(heap.alloc_binary(enc));
+    }
+    if bytes_eq(name, b"term_to_iovec") {
+        let enc = encode_etf(a, heap, atoms);
+        let bin = heap.alloc_binary(enc);
+        return BifResult::Ok(heap.alloc_cons(bin, Term::Nil));
+    }
     if bytes_eq(name, b"++") {
         let lhs = match list_to_vec(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
         let mut acc = b;

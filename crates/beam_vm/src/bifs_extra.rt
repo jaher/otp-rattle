@@ -15,6 +15,7 @@ use crate::bifs_data::{collect_iolist, hash_term, list_to_vec};
 use crate::bifs_math::{BifResult, bool_term};
 use crate::bigint::{bigint_add, bigint_div_rem, bigint_mul, term_to_bigint};
 use crate::bs::{BitWriter, read_utf8};
+use crate::crypto_hash::{adler32_update, crc32_update, md5_digest};
 use crate::heap::{BigIntObj, Heap, HeapObj, Term};
 use crate::softfloat::{f64_add, f64_div, f64_format, f64_from_i64, f64_mul, f64_neg};
 use crate::term::{bigint_to_term, map_put_sorted, term_cmp};
@@ -851,6 +852,30 @@ pub fn dispatch_erlang_extra_bif(
     f: &[u8],
     args: &[Term],
 ) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"md5") {
+        let mut data = Vec::new();
+        if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+        return BifResult::Ok(heap.alloc_binary(md5_digest(data.as_slice())));
+    }
+    if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"crc32") || bytes_eq(f, b"adler32")) {
+        let is_crc = bytes_eq(f, b"crc32");
+        let (init_v, d_arg) = if args.len() == 1 {
+            (if is_crc { 0u32 } else { 1u32 }, args[0])
+        } else {
+            let iv = match args[0] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+            (iv, args[1])
+        };
+        let mut data = Vec::new();
+        if !collect_iolist(heap, d_arg, &mut data) { return BifResult::Err(ATOM_BADARG); }
+        let res = if is_crc { crc32_update(init_v, data.as_slice()) } else { adler32_update(init_v, data.as_slice()) };
+        return BifResult::Ok(Term::Small(res as i64));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"dt_spread_tag") || bytes_eq(f, b"dt_restore_tag") || bytes_eq(f, b"dt_put_tag")) {
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    if args.is_empty() && (bytes_eq(f, b"dt_get_tag") || bytes_eq(f, b"dt_get_tag_data")) {
+        return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+    }
     if args.len() == 2 && bytes_eq(f, b"phash") {
         let range = match args[1] { Term::Small(r) if r > 0 => r as u64, _ => return BifResult::Err(ATOM_BADARG) };
         let h = hash_term(heap, atoms, args[0]);

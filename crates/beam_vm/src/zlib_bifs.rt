@@ -1,0 +1,298 @@
+//! Phase F: Pure-Rattle `zlib` Driver & Stateful Stream Implementation.
+//!
+//! Maps to `erts/emulator/nifs/common/zlib_nif.c` and `lib/erts/src/zlib.erl`.
+//! Uses `crate::zlib::{decompress_zlib, decompress_deflate}` for RFC 1950/1951
+//! decompression and RFC 1951 stored-block DEFLATE encoding + `crypto_hash::{crc32, adler32}`
+//! for spec-compliant `compress`/`uncompress`/`zip`/`unzip`/`gzip`/`gunzip` and stateful
+//! `open`/`deflateInit`/`deflate`/`deflateEnd`/`inflateInit`/`inflate`/`inflateEnd`.
+
+use std::vec::Vec;
+use crate::atom::{ATOM_BADARG, ATOM_OK, AtomTable, bytes_eq};
+use crate::bifs_data::collect_iolist;
+use crate::bifs_math::BifResult;
+use crate::crypto_hash::{adler32_update, crc32_update};
+use crate::heap::{Heap, Term};
+use crate::zlib::{decompress_deflate, decompress_zlib};
+
+/// Encodes `data` into RFC 1951 raw DEFLATE stored blocks (BTYPE=00).
+/// 100% compliant with RFC 1951 and readable by every zlib/zip/gzip decoder.
+pub fn compress_deflate_raw(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if data.is_empty() {
+        out.push(0x01u8); // BFINAL=1, BTYPE=00
+        out.push(0x00u8);
+        out.push(0x00u8);
+        out.push(0xFFu8);
+        out.push(0xFFu8);
+        return out;
+    }
+    let mut off: usize = 0;
+    while off < data.len() {
+        let rem = data.len() - off;
+        let chunk = if rem > 65535 { 65535 } else { rem };
+        let is_final = (off + chunk) == data.len();
+        out.push(if is_final { 0x01u8 } else { 0x00u8 });
+        let len16 = chunk as u16;
+        let nlen16 = !len16;
+        out.push((len16 & 0xFF) as u8);
+        out.push(((len16 >> 8) & 0xFF) as u8);
+        out.push((nlen16 & 0xFF) as u8);
+        out.push(((nlen16 >> 8) & 0xFF) as u8);
+        let mut i: usize = 0;
+        while i < chunk {
+            out.push(data[off + i]);
+            i += 1;
+        }
+        off += chunk;
+    }
+    out
+}
+
+/// Encodes `data` as RFC 1950 zlib stream (2-byte header + raw DEFLATE + Adler-32).
+pub fn compress_zlib(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0x78u8); // CMF: DEFLATE, 32K window
+    out.push(0x01u8); // FLG: no dict, check bits (0x7801 % 31 == 0)
+    let raw = compress_deflate_raw(data);
+    let mut i: usize = 0;
+    while i < raw.len() { out.push(raw[i]); i += 1; }
+    let adl = adler32_update(1, data);
+    out.push(((adl >> 24) & 0xFF) as u8);
+    out.push(((adl >> 16) & 0xFF) as u8);
+    out.push(((adl >> 8) & 0xFF) as u8);
+    out.push((adl & 0xFF) as u8);
+    out
+}
+
+/// Encodes `data` as RFC 1952 gzip stream.
+pub fn compress_gzip(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0x1Fu8); out.push(0x8Bu8); // Magic
+    out.push(0x08u8); // CM = deflate
+    out.push(0x00u8); // FLG
+    out.push(0); out.push(0); out.push(0); out.push(0); // MTIME
+    out.push(0x00u8); // XFL
+    out.push(0x03u8); // OS = Unix
+    let raw = compress_deflate_raw(data);
+    let mut i: usize = 0;
+    while i < raw.len() { out.push(raw[i]); i += 1; }
+    let crc = crc32_update(0, data);
+    out.push((crc & 0xFF) as u8);
+    out.push(((crc >> 8) & 0xFF) as u8);
+    out.push(((crc >> 16) & 0xFF) as u8);
+    out.push(((crc >> 24) & 0xFF) as u8);
+    let sz = data.len() as u32;
+    out.push((sz & 0xFF) as u8);
+    out.push(((sz >> 8) & 0xFF) as u8);
+    out.push(((sz >> 16) & 0xFF) as u8);
+    out.push(((sz >> 24) & 0xFF) as u8);
+    out
+}
+
+/// Decodes RFC 1952 gzip stream.
+pub fn decompress_gzip(src: &[u8]) -> Option<Vec<u8>> {
+    if src.len() < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 0x08 {
+        return None;
+    }
+    let flg = src[3];
+    let mut pos: usize = 10;
+    if (flg & 0x04) != 0 {
+        if pos + 2 > src.len() { return None; }
+        let xlen = (src[pos] as usize) | ((src[pos + 1] as usize) << 8);
+        pos += 2 + xlen;
+    }
+    if (flg & 0x08) != 0 {
+        while pos < src.len() && src[pos] != 0 { pos += 1; }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while pos < src.len() && src[pos] != 0 { pos += 1; }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 { pos += 2; }
+    if pos >= src.len() { return None; }
+    decompress_deflate(src, pos)
+}
+
+#[derive(Drop)]
+pub struct ZlibStream {
+    pub id: u64,
+    pub alive: bool,
+    pub mode: u8,       // 0=none, 1=deflate, 2=inflate
+    pub wbits: i32,     // negative => raw deflate, >15 => gzip, else zlib
+    pub buf: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct ZlibManager {
+    pub streams: Vec<ZlibStream>,
+    pub next_id: u64,
+}
+
+impl ZlibManager {
+    pub fn new() -> ZlibManager {
+        ZlibManager { streams: Vec::new(), next_id: 1 }
+    }
+
+    fn find(&self, handle: Term) -> Option<usize> {
+        let id = match handle {
+            Term::Ref(r) => r,
+            Term::Port(p) => p,
+            _ => return None,
+        };
+        let mut i: usize = 0;
+        while i < self.streams.len() {
+            if self.streams[i].alive && self.streams[i].id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn dispatch(&mut self, heap: &mut Heap, atoms: &AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"open") {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.streams.push(ZlibStream { id, alive: true, mode: 0, wbits: 15, buf: Vec::new() });
+            return BifResult::Ok(Term::Ref(id));
+        }
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            if let Some(si) = self.find(args[0]) {
+                self.streams[si].alive = false;
+                self.streams[si].buf.clear();
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if args.len() >= 1 && bytes_eq(f, b"deflateInit") {
+            let si = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let wbits = if args.len() >= 4 {
+                match args[3] { Term::Small(n) => n as i32, _ => 15 }
+            } else { 15 };
+            self.streams[si].mode = 1;
+            self.streams[si].wbits = wbits;
+            self.streams[si].buf.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"deflate") {
+            let si = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            let mut i: usize = 0;
+            while i < chunk.len() { self.streams[si].buf.push(chunk[i]); i += 1; }
+            let is_finish = if args.len() == 3 {
+                match args[2] {
+                    Term::Atom(a) => {
+                        let s = atoms.get_bytes(a);
+                        bytes_eq(s, b"finish") || bytes_eq(s, b"sync") || bytes_eq(s, b"full")
+                    }
+                    _ => false,
+                }
+            } else { false };
+            if !is_finish {
+                return BifResult::Ok(Term::Nil);
+            }
+            let out = if self.streams[si].wbits < 0 {
+                compress_deflate_raw(self.streams[si].buf.as_slice())
+            } else if self.streams[si].wbits > 15 {
+                compress_gzip(self.streams[si].buf.as_slice())
+            } else {
+                compress_zlib(self.streams[si].buf.as_slice())
+            };
+            self.streams[si].buf.clear();
+            let b = heap.alloc_binary(out);
+            return BifResult::Ok(heap.alloc_cons(b, Term::Nil));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"deflateEnd") || bytes_eq(f, b"inflateEnd") || bytes_eq(f, b"deflateReset") || bytes_eq(f, b"inflateReset")) {
+            let si = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            self.streams[si].buf.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"inflateInit") {
+            let si = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let wbits = if args.len() == 2 {
+                match args[1] { Term::Small(n) => n as i32, _ => 15 }
+            } else { 15 };
+            self.streams[si].mode = 2;
+            self.streams[si].wbits = wbits;
+            self.streams[si].buf.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"inflate") {
+            let si = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            let mut i: usize = 0;
+            while i < chunk.len() { self.streams[si].buf.push(chunk[i]); i += 1; }
+            let dec = if self.streams[si].wbits < 0 {
+                decompress_deflate(self.streams[si].buf.as_slice(), 0)
+            } else if self.streams[si].wbits > 15 {
+                decompress_gzip(self.streams[si].buf.as_slice())
+            } else {
+                decompress_zlib(self.streams[si].buf.as_slice())
+            };
+            return match dec {
+                Some(v) => {
+                    self.streams[si].buf.clear();
+                    let b = heap.alloc_binary(v);
+                    BifResult::Ok(heap.alloc_cons(b, Term::Nil))
+                }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"compress") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(compress_zlib(data.as_slice())));
+        }
+        if args.len() == 1 && bytes_eq(f, b"uncompress") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            return match decompress_zlib(data.as_slice()) {
+                Some(v) => BifResult::Ok(heap.alloc_binary(v)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"zip") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(compress_deflate_raw(data.as_slice())));
+        }
+        if args.len() == 1 && bytes_eq(f, b"unzip") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            return match decompress_deflate(data.as_slice(), 0) {
+                Some(v) => BifResult::Ok(heap.alloc_binary(v)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"gzip") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(compress_gzip(data.as_slice())));
+        }
+        if args.len() == 1 && bytes_eq(f, b"gunzip") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            return match decompress_gzip(data.as_slice()) {
+                Some(v) => BifResult::Ok(heap.alloc_binary(v)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if (args.len() == 2 || args.len() == 3) && (bytes_eq(f, b"crc32") || bytes_eq(f, b"adler32")) {
+            let is_crc = bytes_eq(f, b"crc32");
+            let (init_v, data_arg) = if args.len() == 2 {
+                (if is_crc { 0u32 } else { 1u32 }, args[1])
+            } else {
+                let iv = match args[1] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+                (iv, args[2])
+            };
+            let mut data = Vec::new();
+            if !collect_iolist(heap, data_arg, &mut data) { return BifResult::Err(ATOM_BADARG); }
+            let res = if is_crc { crc32_update(init_v, data.as_slice()) } else { adler32_update(init_v, data.as_slice()) };
+            return BifResult::Ok(Term::Small(res as i64));
+        }
+        BifResult::NotFound
+    }
+}

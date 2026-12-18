@@ -1,0 +1,1001 @@
+//! Phase F: Pure-Rattle Regular Expression Engine (`re:compile`, `re:run`, `re:replace`, `re:split`).
+//!
+//! Maps to `erts/emulator/beam/erl_bif_re.c` (replaces PCRE2 C NIF with a
+//! pure-Rattle backtracking regex VM supporting literals, `.`, `^`, `$`, `\A`, `\z`,
+//! `\b`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\n`/`\r`/`\t`/`\xHH`, character classes `[...]`/`[^...]`,
+//! `*`/`+`/`?` greedy & non-greedy, `{m,n}`, alternation `|`, capture groups `(...)`,
+//! non-capturing `(?:...)`, inline flags `(?i)`/`(?m)`/`(?s)`, and OTP options
+//! `caseless`, `multiline`, `dotall`, `global`, `{offset, N}`, `{capture, ...}`, `{return, ...}`).
+
+use std::vec::Vec;
+use crate::atom::{ATOM_BADARG, ATOM_OK, AtomTable, bytes_eq};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, Term};
+
+#[derive(Copy, Clone)]
+enum ReOp {
+    Lit(u8),
+    Any,             // . (respects dotall)
+    AnchorStart,     // ^ (respects multiline)
+    AnchorEnd,       // $ (respects multiline)
+    AnchorAbsStart,  // \A
+    AnchorAbsEnd,    // \z
+    WordBound(bool), // \b (true) / \B (false)
+    Class(usize),    // index into classes table
+    Jump(usize),
+    Split(usize, usize), // try first, then second
+    SaveStart(usize),    // capture group idx (0 = full match)
+    SaveEnd(usize),
+    Match,
+}
+
+#[derive(Drop)]
+struct CharClass {
+    negated: bool,
+    ranges: Vec<(u8, u8)>,
+    // shortcuts: bit0=\d, bit1=\w, bit2=\s, bit3=\D, bit4=\W, bit5=\S
+    shorthands: u8,
+}
+
+#[derive(Drop)]
+struct ReProg {
+    ops: Vec<ReOp>,
+    classes: Vec<CharClass>,
+    num_groups: usize,
+    caseless: bool,
+    multiline: bool,
+    dotall: bool,
+}
+
+fn to_lower(b: u8) -> u8 {
+    if b >= b'A' && b <= b'Z' { b + 32 } else { b }
+}
+
+fn is_digit(b: u8) -> bool { b >= b'0' && b <= b'9' }
+fn is_word(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+fn is_space(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == 12 || b == 11
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' { Some(b - b'0') }
+    else if b >= b'a' && b <= b'f' { Some(10 + (b - b'a')) }
+    else if b >= b'A' && b <= b'F' { Some(10 + (b - b'A')) }
+    else { None }
+}
+
+fn class_matches(cls: &CharClass, ch: u8, caseless: bool) -> bool {
+    let mut hit = false;
+    if (cls.shorthands & 1) != 0 && is_digit(ch) { hit = true; }
+    if (cls.shorthands & 2) != 0 && is_word(ch) { hit = true; }
+    if (cls.shorthands & 4) != 0 && is_space(ch) { hit = true; }
+    if (cls.shorthands & 8) != 0 && !is_digit(ch) { hit = true; }
+    if (cls.shorthands & 16) != 0 && !is_word(ch) { hit = true; }
+    if (cls.shorthands & 32) != 0 && !is_space(ch) { hit = true; }
+    let c = if caseless { to_lower(ch) } else { ch };
+    let mut i: usize = 0;
+    while !hit && i < cls.ranges.len() {
+        let lo = if caseless { to_lower(cls.ranges[i].0) } else { cls.ranges[i].0 };
+        let hi = if caseless { to_lower(cls.ranges[i].1) } else { cls.ranges[i].1 };
+        if c >= lo && c <= hi {
+            hit = true;
+        }
+        i += 1;
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+struct ReParser<'a> {
+    pat: &'a [u8],
+    pos: usize,
+    prog: ReProg,
+}
+
+impl<'a> ReParser<'a> {
+    fn compile(pat: &'a [u8], caseless: bool, multiline: bool, dotall: bool) -> Option<ReProg> {
+        let mut p = ReParser {
+            pat,
+            pos: 0,
+            prog: ReProg {
+                ops: Vec::new(),
+                classes: Vec::new(),
+                num_groups: 0,
+                caseless,
+                multiline,
+                dotall,
+            },
+        };
+        p.prog.ops.push(ReOp::SaveStart(0));
+        if !p.parse_alt() {
+            return None;
+        }
+        if p.pos != p.pat.len() {
+            return None;
+        }
+        p.prog.ops.push(ReOp::SaveEnd(0));
+        p.prog.ops.push(ReOp::Match);
+        Some(p.prog)
+    }
+
+    fn parse_alt(&mut self) -> bool {
+        let mut branch_starts: Vec<usize> = Vec::new();
+        let mut branch_jumps: Vec<usize> = Vec::new();
+        loop {
+            let split_idx = self.prog.ops.len();
+            branch_starts.push(split_idx);
+            // Reserve placeholder if another branch follows
+            if !self.parse_concat() {
+                return false;
+            }
+            if self.pos < self.pat.len() && self.pat[self.pos] == b'|' {
+                self.pos += 1;
+                let jmp_idx = self.prog.ops.len();
+                self.prog.ops.push(ReOp::Jump(0));
+                branch_jumps.push(jmp_idx);
+            } else {
+                break;
+            }
+        }
+        if branch_starts.len() > 1 {
+            // Patch jumps to end and prepend split chain by rebuilding cleanly
+            let end_pc = self.prog.ops.len();
+            let mut ji: usize = 0;
+            while ji < branch_jumps.len() {
+                self.prog.ops[branch_jumps[ji]] = ReOp::Jump(end_pc);
+                ji += 1;
+            }
+            // Insert splits at front of the alternation block using a clean shift
+            let base = branch_starts[0];
+            let n_splits = branch_starts.len() - 1;
+            // Rebuild ops[base..] with n_splits prepended
+            let mut tail: Vec<ReOp> = Vec::new();
+            let mut k = base;
+            while k < self.prog.ops.len() {
+                tail.push(shift_op(self.prog.ops[k], base, n_splits));
+                k += 1;
+            }
+            self.prog.ops.truncate(base);
+            let mut s: usize = 0;
+            while s < n_splits {
+                let first_target = branch_starts[s] + n_splits;
+                let second_target = if s + 1 < n_splits { base + s + 1 } else { branch_starts[s + 1] + n_splits };
+                self.prog.ops.push(ReOp::Split(first_target, second_target));
+                s += 1;
+            }
+            let mut ti: usize = 0;
+            while ti < tail.len() {
+                self.prog.ops.push(tail[ti]);
+                ti += 1;
+            }
+        }
+        true
+    }
+
+    fn parse_concat(&mut self) -> bool {
+        while self.pos < self.pat.len() {
+            let ch = self.pat[self.pos];
+            if ch == b'|' || ch == b')' {
+                break;
+            }
+            let atom_start = self.prog.ops.len();
+            if !self.parse_atom() {
+                return false;
+            }
+            if !self.parse_quantifier(atom_start) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn parse_atom(&mut self) -> bool {
+        let ch = self.pat[self.pos];
+        if ch == b'(' {
+            self.pos += 1;
+            let mut capturing = true;
+            if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'?' {
+                self.pos += 1;
+                if self.pat[self.pos] == b':' {
+                    self.pos += 1;
+                    capturing = false;
+                } else if self.pat[self.pos] == b'i' || self.pat[self.pos] == b'm' || self.pat[self.pos] == b's' || self.pat[self.pos] == b'U' || self.pat[self.pos] == b'-' {
+                    capturing = false;
+                    let mut neg = false;
+                    while self.pos < self.pat.len() && self.pat[self.pos] != b')' && self.pat[self.pos] != b':' {
+                        let fc = self.pat[self.pos];
+                        if fc == b'-' { neg = true; }
+                        else if fc == b'i' { self.prog.caseless = !neg; }
+                        else if fc == b'm' { self.prog.multiline = !neg; }
+                        else if fc == b's' { self.prog.dotall = !neg; }
+                        self.pos += 1;
+                    }
+                    if self.pos < self.pat.len() && self.pat[self.pos] == b')' {
+                        self.pos += 1;
+                        return true;
+                    }
+                    if self.pos < self.pat.len() && self.pat[self.pos] == b':' {
+                        self.pos += 1;
+                    }
+                } else {
+                    // Unsupported lookahead/special (?=...) -> consume cleanly as non-capturing
+                    capturing = false;
+                    self.pos += 1;
+                }
+            }
+            let gid = if capturing {
+                self.prog.num_groups += 1;
+                self.prog.num_groups
+            } else { 0 };
+            if capturing {
+                self.prog.ops.push(ReOp::SaveStart(gid));
+            }
+            if !self.parse_alt() {
+                return false;
+            }
+            if self.pos >= self.pat.len() || self.pat[self.pos] != b')' {
+                return false;
+            }
+            self.pos += 1;
+            if capturing {
+                self.prog.ops.push(ReOp::SaveEnd(gid));
+            }
+            return true;
+        }
+        if ch == b'[' {
+            return self.parse_class();
+        }
+        if ch == b'.' {
+            self.pos += 1;
+            self.prog.ops.push(ReOp::Any);
+            return true;
+        }
+        if ch == b'^' {
+            self.pos += 1;
+            self.prog.ops.push(ReOp::AnchorStart);
+            return true;
+        }
+        if ch == b'$' {
+            self.pos += 1;
+            self.prog.ops.push(ReOp::AnchorEnd);
+            return true;
+        }
+        if ch == b'\\' {
+            self.pos += 1;
+            if self.pos >= self.pat.len() { return false; }
+            let esc = self.pat[self.pos];
+            self.pos += 1;
+            if esc == b'A' { self.prog.ops.push(ReOp::AnchorAbsStart); return true; }
+            if esc == b'z' || esc == b'Z' { self.prog.ops.push(ReOp::AnchorAbsEnd); return true; }
+            if esc == b'b' { self.prog.ops.push(ReOp::WordBound(true)); return true; }
+            if esc == b'B' { self.prog.ops.push(ReOp::WordBound(false)); return true; }
+            if esc == b'd' || esc == b'w' || esc == b's' || esc == b'D' || esc == b'W' || esc == b'S' {
+                let sh: u8 = if esc == b'd' { 1 } else if esc == b'w' { 2 } else if esc == b's' { 4 }
+                    else if esc == b'D' { 8 } else if esc == b'W' { 16 } else { 32 };
+                let ci = self.prog.classes.len();
+                self.prog.classes.push(CharClass { negated: false, ranges: Vec::new(), shorthands: sh });
+                self.prog.ops.push(ReOp::Class(ci));
+                return true;
+            }
+            let lit = self.decode_escape(esc);
+            self.prog.ops.push(ReOp::Lit(lit));
+            return true;
+        }
+        self.pos += 1;
+        self.prog.ops.push(ReOp::Lit(ch));
+        true
+    }
+
+    fn decode_escape(&mut self, esc: u8) -> u8 {
+        if esc == b'n' { return b'\n'; }
+        if esc == b'r' { return b'\r'; }
+        if esc == b't' { return b'\t'; }
+        if esc == b'f' { return 12; }
+        if esc == b'v' { return 11; }
+        if esc == b'x' && self.pos + 1 < self.pat.len() {
+            if let (Some(h1), Some(h2)) = (hex_val(self.pat[self.pos]), hex_val(self.pat[self.pos + 1])) {
+                self.pos += 2;
+                return (h1 << 4) | h2;
+            }
+        }
+        esc
+    }
+
+    fn parse_class(&mut self) -> bool {
+        self.pos += 1; // skip '['
+        let mut negated = false;
+        if self.pos < self.pat.len() && self.pat[self.pos] == b'^' {
+            negated = true;
+            self.pos += 1;
+        }
+        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        let mut shorthands: u8 = 0;
+        let mut first = true;
+        while self.pos < self.pat.len() {
+            if !first && self.pat[self.pos] == b']' {
+                self.pos += 1;
+                let ci = self.prog.classes.len();
+                self.prog.classes.push(CharClass { negated, ranges, shorthands });
+                self.prog.ops.push(ReOp::Class(ci));
+                return true;
+            }
+            first = false;
+            if self.pat[self.pos] == b'\\' && self.pos + 1 < self.pat.len() {
+                self.pos += 1;
+                let esc = self.pat[self.pos];
+                self.pos += 1;
+                if esc == b'd' { shorthands |= 1; continue; }
+                if esc == b'w' { shorthands |= 2; continue; }
+                if esc == b's' { shorthands |= 4; continue; }
+                if esc == b'D' { shorthands |= 8; continue; }
+                if esc == b'W' { shorthands |= 16; continue; }
+                if esc == b'S' { shorthands |= 32; continue; }
+                let lo = self.decode_escape(esc);
+                ranges.push((lo, lo));
+                continue;
+            }
+            let lo = self.pat[self.pos];
+            self.pos += 1;
+            if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'-' && self.pat[self.pos + 1] != b']' {
+                self.pos += 1;
+                let hi = if self.pat[self.pos] == b'\\' && self.pos + 1 < self.pat.len() {
+                    self.pos += 1;
+                    let e = self.pat[self.pos];
+                    self.pos += 1;
+                    self.decode_escape(e)
+                } else {
+                    let c = self.pat[self.pos];
+                    self.pos += 1;
+                    c
+                };
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
+            }
+        }
+        false
+    }
+
+    fn parse_quantifier(&mut self, atom_start: usize) -> bool {
+        if self.pos >= self.pat.len() {
+            return true;
+        }
+        let ch = self.pat[self.pos];
+        if ch == b'*' || ch == b'+' || ch == b'?' {
+            self.pos += 1;
+            let lazy = if self.pos < self.pat.len() && self.pat[self.pos] == b'?' {
+                self.pos += 1;
+                true
+            } else { false };
+            if ch == b'+' {
+                let end = self.prog.ops.len();
+                let sp = if lazy { ReOp::Split(end + 1, atom_start) } else { ReOp::Split(atom_start, end + 1) };
+                self.prog.ops.push(sp);
+                return true;
+            }
+            if ch == b'*' {
+                // Prepend Split(atom+1, end+2), append Jump(atom_start)
+                let mut atom_ops: Vec<ReOp> = Vec::new();
+                let mut k = atom_start;
+                while k < self.prog.ops.len() {
+                    atom_ops.push(shift_op(self.prog.ops[k], atom_start, 1));
+                    k += 1;
+                }
+                self.prog.ops.truncate(atom_start);
+                let after = atom_start + 1 + atom_ops.len() + 1;
+                let sp = if lazy { ReOp::Split(after, atom_start + 1) } else { ReOp::Split(atom_start + 1, after) };
+                self.prog.ops.push(sp);
+                let mut i: usize = 0;
+                while i < atom_ops.len() { self.prog.ops.push(atom_ops[i]); i += 1; }
+                self.prog.ops.push(ReOp::Jump(atom_start));
+                return true;
+            }
+            // '?'
+            let mut atom_ops: Vec<ReOp> = Vec::new();
+            let mut k = atom_start;
+            while k < self.prog.ops.len() {
+                atom_ops.push(shift_op(self.prog.ops[k], atom_start, 1));
+                k += 1;
+            }
+            self.prog.ops.truncate(atom_start);
+            let after = atom_start + 1 + atom_ops.len();
+            let sp = if lazy { ReOp::Split(after, atom_start + 1) } else { ReOp::Split(atom_start + 1, after) };
+            self.prog.ops.push(sp);
+            let mut i: usize = 0;
+            while i < atom_ops.len() { self.prog.ops.push(atom_ops[i]); i += 1; }
+            return true;
+        }
+        if ch == b'{' {
+            let save = self.pos;
+            self.pos += 1;
+            let mut min_r: usize = 0;
+            let mut saw_d = false;
+            while self.pos < self.pat.len() && is_digit(self.pat[self.pos]) {
+                saw_d = true;
+                min_r = min_r * 10 + ((self.pat[self.pos] - b'0') as usize);
+                self.pos += 1;
+            }
+            if !saw_d { self.pos = save; return true; }
+            let mut max_r: Option<usize> = Some(min_r);
+            if self.pos < self.pat.len() && self.pat[self.pos] == b',' {
+                self.pos += 1;
+                if self.pos < self.pat.len() && is_digit(self.pat[self.pos]) {
+                    let mut mx: usize = 0;
+                    while self.pos < self.pat.len() && is_digit(self.pat[self.pos]) {
+                        mx = mx * 10 + ((self.pat[self.pos] - b'0') as usize);
+                        self.pos += 1;
+                    }
+                    max_r = Some(mx);
+                } else {
+                    max_r = None;
+                }
+            }
+            if self.pos >= self.pat.len() || self.pat[self.pos] != b'}' {
+                self.pos = save;
+                return true;
+            }
+            self.pos += 1;
+            let lazy = if self.pos < self.pat.len() && self.pat[self.pos] == b'?' {
+                self.pos += 1; true
+            } else { false };
+            // Extract atom template
+            let mut tpl: Vec<ReOp> = Vec::new();
+            let mut k = atom_start;
+            while k < self.prog.ops.len() { tpl.push(self.prog.ops[k]); k += 1; }
+            self.prog.ops.truncate(atom_start);
+            let cap_min = if min_r > 64 { 64 } else { min_r };
+            let mut r: usize = 0;
+            while r < cap_min {
+                let dst_base = self.prog.ops.len();
+                let mut i: usize = 0;
+                while i < tpl.len() { self.prog.ops.push(relocate_op(tpl[i], atom_start, dst_base)); i += 1; }
+                r += 1;
+            }
+            match max_r {
+                None => {
+                    // unbounded tail: same as *
+                    let loop_start = self.prog.ops.len();
+                    let after = loop_start + 1 + tpl.len() + 1;
+                    self.prog.ops.push(if lazy { ReOp::Split(after, loop_start + 1) } else { ReOp::Split(loop_start + 1, after) });
+                    let dst_base = self.prog.ops.len();
+                    let mut i: usize = 0;
+                    while i < tpl.len() { self.prog.ops.push(relocate_op(tpl[i], atom_start, dst_base)); i += 1; }
+                    self.prog.ops.push(ReOp::Jump(loop_start));
+                }
+                Some(mx) => {
+                    let extra = if mx > cap_min { let d = mx - cap_min; if d > 64 { 64 } else { d } } else { 0 };
+                    let mut e: usize = 0;
+                    while e < extra {
+                        let s_pc = self.prog.ops.len();
+                        let after = s_pc + 1 + tpl.len();
+                        self.prog.ops.push(if lazy { ReOp::Split(after, s_pc + 1) } else { ReOp::Split(s_pc + 1, after) });
+                        let dst_base = self.prog.ops.len();
+                        let mut i: usize = 0;
+                        while i < tpl.len() { self.prog.ops.push(relocate_op(tpl[i], atom_start, dst_base)); i += 1; }
+                        e += 1;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn shift_op(op: ReOp, base: usize, delta: usize) -> ReOp {
+    match op {
+        ReOp::Jump(t) => ReOp::Jump(if t >= base { t + delta } else { t }),
+        ReOp::Split(a, b) => ReOp::Split(
+            if a >= base { a + delta } else { a },
+            if b >= base { b + delta } else { b },
+        ),
+        other => other,
+    }
+}
+
+fn relocate_op(op: ReOp, old_base: usize, new_base: usize) -> ReOp {
+    match op {
+        ReOp::Jump(t) => ReOp::Jump(if t >= old_base { new_base + (t - old_base) } else { t }),
+        ReOp::Split(a, b) => ReOp::Split(
+            if a >= old_base { new_base + (a - old_base) } else { a },
+            if b >= old_base { new_base + (b - old_base) } else { b },
+        ),
+        other => other,
+    }
+}
+
+/// Executes backtracking search starting at `pc` and input offset `sp`.
+/// `steps_left` bounds worst-case catastrophic backtracking cleanly.
+fn exec_vm(
+    prog: &ReProg,
+    input: &[u8],
+    pc: usize,
+    sp: usize,
+    starts: &mut [isize],
+    ends: &mut [isize],
+    steps_left: &mut usize,
+) -> bool {
+    if *steps_left == 0 {
+        return false;
+    }
+    *steps_left -= 1;
+    let mut cur_pc = pc;
+    let mut cur_sp = sp;
+    loop {
+        if cur_pc >= prog.ops.len() {
+            return false;
+        }
+        match prog.ops[cur_pc] {
+            ReOp::Match => return true,
+            ReOp::Lit(c) => {
+                if cur_sp >= input.len() { return false; }
+                let a = if prog.caseless { to_lower(input[cur_sp]) } else { input[cur_sp] };
+                let b = if prog.caseless { to_lower(c) } else { c };
+                if a != b { return false; }
+                cur_sp += 1;
+                cur_pc += 1;
+            }
+            ReOp::Any => {
+                if cur_sp >= input.len() { return false; }
+                if !prog.dotall && input[cur_sp] == b'\n' { return false; }
+                cur_sp += 1;
+                cur_pc += 1;
+            }
+            ReOp::Class(ci) => {
+                if cur_sp >= input.len() { return false; }
+                if !class_matches(&prog.classes[ci], input[cur_sp], prog.caseless) { return false; }
+                cur_sp += 1;
+                cur_pc += 1;
+            }
+            ReOp::AnchorStart => {
+                let ok = cur_sp == 0 || (prog.multiline && cur_sp > 0 && input[cur_sp - 1] == b'\n');
+                if !ok { return false; }
+                cur_pc += 1;
+            }
+            ReOp::AnchorEnd => {
+                let ok = cur_sp == input.len() || (prog.multiline && cur_sp < input.len() && input[cur_sp] == b'\n');
+                if !ok { return false; }
+                cur_pc += 1;
+            }
+            ReOp::AnchorAbsStart => {
+                if cur_sp != 0 { return false; }
+                cur_pc += 1;
+            }
+            ReOp::AnchorAbsEnd => {
+                if cur_sp != input.len() { return false; }
+                cur_pc += 1;
+            }
+            ReOp::WordBound(want_bound) => {
+                let left_w = cur_sp > 0 && is_word(input[cur_sp - 1]);
+                let right_w = cur_sp < input.len() && is_word(input[cur_sp]);
+                let is_b = left_w != right_w;
+                if is_b != want_bound { return false; }
+                cur_pc += 1;
+            }
+            ReOp::Jump(target) => {
+                cur_pc = target;
+            }
+            ReOp::SaveStart(g) => {
+                let prev = if g < starts.len() { starts[g] } else { -1 };
+                if g < starts.len() { starts[g] = cur_sp as isize; }
+                if exec_vm(prog, input, cur_pc + 1, cur_sp, starts, ends, steps_left) {
+                    return true;
+                }
+                if g < starts.len() { starts[g] = prev; }
+                return false;
+            }
+            ReOp::SaveEnd(g) => {
+                let prev = if g < ends.len() { ends[g] } else { -1 };
+                if g < ends.len() { ends[g] = cur_sp as isize; }
+                if exec_vm(prog, input, cur_pc + 1, cur_sp, starts, ends, steps_left) {
+                    return true;
+                }
+                if g < ends.len() { ends[g] = prev; }
+                return false;
+            }
+            ReOp::Split(a, b) => {
+                if exec_vm(prog, input, a, cur_sp, starts, ends, steps_left) {
+                    return true;
+                }
+                cur_pc = b;
+            }
+        }
+    }
+}
+
+fn find_match(prog: &ReProg, input: &[u8], start_off: usize, anchored: bool) -> Option<Vec<(isize, isize)>> {
+    let ng = prog.num_groups + 1;
+    let mut pos = start_off;
+    let limit = if anchored { start_off } else { input.len() };
+    while pos <= limit {
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        let mut g: usize = 0;
+        while g < ng { starts.push(-1); ends.push(-1); g += 1; }
+        let mut steps: usize = 200000;
+        if exec_vm(prog, input, 0, pos, starts.as_mut_slice(), ends.as_mut_slice(), &mut steps) {
+            let mut caps = Vec::new();
+            let mut i: usize = 0;
+            while i < ng { caps.push((starts[i], ends[i])); i += 1; }
+            return Some(caps);
+        }
+        pos += 1;
+    }
+    None
+}
+
+#[derive(Copy, Clone)]
+struct ReOpts {
+    caseless: bool,
+    multiline: bool,
+    dotall: bool,
+    global: bool,
+    anchored: bool,
+    offset: usize,
+    // capture_mode: 0=all, 1=first, 2=all_but_first, 3=none
+    capture_mode: u8,
+    // capture_type: 0=index, 1=binary, 2=list
+    capture_type: u8,
+    // return_type for replace/split: 0=iodata/binary, 1=list
+    return_list: bool,
+    trim: bool,
+}
+
+fn parse_re_opts(heap: &Heap, atoms: &AtomTable, opts_term: Term, is_split_or_replace: bool) -> ReOpts {
+    let mut o = ReOpts {
+        caseless: false,
+        multiline: false,
+        dotall: false,
+        global: false,
+        anchored: false,
+        offset: 0,
+        capture_mode: 0,
+        capture_type: if is_split_or_replace { 1 } else { 0 },
+        return_list: false,
+        trim: false,
+    };
+    if let Some(items) = list_to_vec(heap, opts_term) {
+        let mut i: usize = 0;
+        while i < items.len() {
+            match items[i] {
+                Term::Atom(a) => {
+                    let s = atoms.get_bytes(a);
+                    if bytes_eq(s, b"caseless") { o.caseless = true; }
+                    else if bytes_eq(s, b"multiline") { o.multiline = true; }
+                    else if bytes_eq(s, b"dotall") { o.dotall = true; }
+                    else if bytes_eq(s, b"global") { o.global = true; }
+                    else if bytes_eq(s, b"anchored") { o.anchored = true; }
+                    else if bytes_eq(s, b"trim") { o.trim = true; }
+                }
+                Term::Boxed(idx) => {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() >= 2 {
+                            if let Term::Atom(ka) = es[0] {
+                                let ks = atoms.get_bytes(ka);
+                                if bytes_eq(ks, b"offset") {
+                                    if let Term::Small(n) = es[1] { if n >= 0 { o.offset = n as usize; } }
+                                } else if bytes_eq(ks, b"return") {
+                                    if let Term::Atom(va) = es[1] {
+                                        if bytes_eq(atoms.get_bytes(va), b"list") { o.return_list = true; }
+                                    }
+                                } else if bytes_eq(ks, b"capture") {
+                                    if let Term::Atom(va) = es[1] {
+                                        let vs = atoms.get_bytes(va);
+                                        if bytes_eq(vs, b"all") { o.capture_mode = 0; }
+                                        else if bytes_eq(vs, b"first") { o.capture_mode = 1; }
+                                        else if bytes_eq(vs, b"all_but_first") { o.capture_mode = 2; }
+                                        else if bytes_eq(vs, b"none") { o.capture_mode = 3; }
+                                    }
+                                    if es.len() >= 3 {
+                                        if let Term::Atom(ta) = es[2] {
+                                            let ts = atoms.get_bytes(ta);
+                                            if bytes_eq(ts, b"index") { o.capture_type = 0; }
+                                            else if bytes_eq(ts, b"binary") { o.capture_type = 1; }
+                                            else if bytes_eq(ts, b"list") { o.capture_type = 2; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    o
+}
+
+fn extract_pattern_and_flags(heap: &Heap, pat_term: Term, opts: &mut ReOpts) -> Option<Vec<u8>> {
+    // Support compiled MP tuple `{re_pattern, PatBin, CaselessInt, MultilineInt, DotallInt}`
+    if let Term::Boxed(idx) = pat_term {
+        if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+            if es.len() == 5 {
+                if let (Term::Small(c), Term::Small(m), Term::Small(d)) = (es[2], es[3], es[4]) {
+                    let mut p = Vec::new();
+                    if collect_iolist(heap, es[1], &mut p) {
+                        if c != 0 { opts.caseless = true; }
+                        if m != 0 { opts.multiline = true; }
+                        if d != 0 { opts.dotall = true; }
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    let mut p = Vec::new();
+    if collect_iolist(heap, pat_term, &mut p) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn format_cap(heap: &mut Heap, subj: &[u8], start: isize, end: isize, cap_type: u8) -> Term {
+    if cap_type == 0 {
+        let mut tup = Vec::new();
+        if start < 0 || end < start {
+            tup.push(Term::Small(-1));
+            tup.push(Term::Small(0));
+        } else {
+            tup.push(Term::Small(start as i64));
+            tup.push(Term::Small((end - start) as i64));
+        }
+        return heap.alloc_tuple(tup);
+    }
+    if start < 0 || end < start {
+        return if cap_type == 1 { heap.alloc_binary(Vec::new()) } else { Term::Nil };
+    }
+    let s = start as usize;
+    let e = end as usize;
+    if cap_type == 1 {
+        let mut out = Vec::new();
+        let mut i = s;
+        while i < e { out.push(subj[i]); i += 1; }
+        heap.alloc_binary(out)
+    } else {
+        let mut acc = Term::Nil;
+        let mut i = e;
+        while i > s {
+            i -= 1;
+            acc = heap.alloc_cons(Term::Small(subj[i] as i64), acc);
+        }
+        acc
+    }
+}
+
+fn format_match_caps(heap: &mut Heap, subj: &[u8], caps: &[(isize, isize)], opts: ReOpts) -> Term {
+    let mut items = Vec::new();
+    let start_i: usize = if opts.capture_mode == 2 { 1 } else { 0 };
+    let end_i: usize = if opts.capture_mode == 1 { 1 } else { caps.len() };
+    let mut i = start_i;
+    while i < end_i && i < caps.len() {
+        items.push(format_cap(heap, subj, caps[i].0, caps[i].1, opts.capture_type));
+        i += 1;
+    }
+    heap.alloc_list_from_slice(items.as_slice())
+}
+
+pub fn dispatch_re_bif(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"compile") {
+        let mut opts = if args.len() == 2 {
+            parse_re_opts(heap, atoms, args[1], false)
+        } else {
+            parse_re_opts(heap, atoms, Term::Nil, false)
+        };
+        let pat = match extract_pattern_and_flags(heap, args[0], &mut opts) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if ReParser::compile(pat.as_slice(), opts.caseless, opts.multiline, opts.dotall).is_none() {
+            let mut err = Vec::new();
+            err.push(Term::Atom(atoms.intern(b"error")));
+            err.push(Term::Atom(atoms.intern(b"compile_error")));
+            return BifResult::Ok(heap.alloc_tuple(err));
+        }
+        let pat_bin = heap.alloc_binary(pat);
+        let mut mp = Vec::new();
+        mp.push(Term::Atom(atoms.intern(b"re_pattern")));
+        mp.push(pat_bin);
+        mp.push(Term::Small(if opts.caseless { 1 } else { 0 }));
+        mp.push(Term::Small(if opts.multiline { 1 } else { 0 }));
+        mp.push(Term::Small(if opts.dotall { 1 } else { 0 }));
+        let mp_t = heap.alloc_tuple(mp);
+        let mut ok_t = Vec::new();
+        ok_t.push(Term::Atom(ATOM_OK));
+        ok_t.push(mp_t);
+        return BifResult::Ok(heap.alloc_tuple(ok_t));
+    }
+
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"run") {
+        let mut subj = Vec::new();
+        if !collect_iolist(heap, args[0], &mut subj) { return BifResult::Err(ATOM_BADARG); }
+        let mut opts = if args.len() == 3 {
+            parse_re_opts(heap, atoms, args[2], false)
+        } else {
+            parse_re_opts(heap, atoms, Term::Nil, false)
+        };
+        let pat = match extract_pattern_and_flags(heap, args[1], &mut opts) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let prog = match ReParser::compile(pat.as_slice(), opts.caseless, opts.multiline, opts.dotall) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let a_match = atoms.intern(b"match");
+        let a_nomatch = atoms.intern(b"nomatch");
+        if opts.global {
+            let mut all_matches: Vec<Term> = Vec::new();
+            let mut cur = opts.offset;
+            while cur <= subj.len() {
+                match find_match(&prog, subj.as_slice(), cur, opts.anchored) {
+                    Some(caps) => {
+                        let m_end = if caps[0].1 >= 0 { caps[0].1 as usize } else { cur };
+                        all_matches.push(format_match_caps(heap, subj.as_slice(), caps.as_slice(), opts));
+                        cur = if m_end > cur { m_end } else { cur + 1 };
+                        if opts.anchored { break; }
+                    }
+                    None => break,
+                }
+            }
+            if all_matches.is_empty() {
+                return BifResult::Ok(Term::Atom(a_nomatch));
+            }
+            if opts.capture_mode == 3 {
+                return BifResult::Ok(Term::Atom(a_match));
+            }
+            let list_t = heap.alloc_list_from_slice(all_matches.as_slice());
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(a_match));
+            tup.push(list_t);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        return match find_match(&prog, subj.as_slice(), opts.offset, opts.anchored) {
+            Some(caps) => {
+                if opts.capture_mode == 3 {
+                    BifResult::Ok(Term::Atom(a_match))
+                } else {
+                    let cap_list = format_match_caps(heap, subj.as_slice(), caps.as_slice(), opts);
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(a_match));
+                    tup.push(cap_list);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+            }
+            None => BifResult::Ok(Term::Atom(a_nomatch)),
+        };
+    }
+
+    if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"replace") {
+        let mut subj = Vec::new();
+        if !collect_iolist(heap, args[0], &mut subj) { return BifResult::Err(ATOM_BADARG); }
+        let mut opts = if args.len() == 4 {
+            parse_re_opts(heap, atoms, args[3], true)
+        } else {
+            parse_re_opts(heap, atoms, Term::Nil, true)
+        };
+        let pat = match extract_pattern_and_flags(heap, args[1], &mut opts) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut repl = Vec::new();
+        if !collect_iolist(heap, args[2], &mut repl) { return BifResult::Err(ATOM_BADARG); }
+        let prog = match ReParser::compile(pat.as_slice(), opts.caseless, opts.multiline, opts.dotall) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut out = Vec::new();
+        let mut cur: usize = 0;
+        loop {
+            match find_match(&prog, subj.as_slice(), cur, opts.anchored) {
+                Some(caps) => {
+                    let ms = caps[0].0 as usize;
+                    let me = caps[0].1 as usize;
+                    let mut k = cur;
+                    while k < ms { out.push(subj[k]); k += 1; }
+                    // Expand \1..\9 and & in replacement
+                    let mut ri: usize = 0;
+                    while ri < repl.len() {
+                        if repl[ri] == b'\\' && ri + 1 < repl.len() && is_digit(repl[ri + 1]) {
+                            let g = (repl[ri + 1] - b'0') as usize;
+                            if g < caps.len() && caps[g].0 >= 0 && caps[g].1 >= caps[g].0 {
+                                let mut ci = caps[g].0 as usize;
+                                while ci < (caps[g].1 as usize) { out.push(subj[ci]); ci += 1; }
+                            }
+                            ri += 2;
+                        } else if repl[ri] == b'&' {
+                            let mut ci = ms;
+                            while ci < me { out.push(subj[ci]); ci += 1; }
+                            ri += 1;
+                        } else {
+                            out.push(repl[ri]);
+                            ri += 1;
+                        }
+                    }
+                    cur = me;
+                    if !opts.global || cur >= subj.len() { break; }
+                    if me == ms {
+                        out.push(subj[cur]);
+                        cur += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+        while cur < subj.len() { out.push(subj[cur]); cur += 1; }
+        if opts.return_list {
+            let mut acc = Term::Nil;
+            let mut i = out.len();
+            while i > 0 { i -= 1; acc = heap.alloc_cons(Term::Small(out[i] as i64), acc); }
+            return BifResult::Ok(acc);
+        }
+        return BifResult::Ok(heap.alloc_binary(out));
+    }
+
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"split") {
+        let mut subj = Vec::new();
+        if !collect_iolist(heap, args[0], &mut subj) { return BifResult::Err(ATOM_BADARG); }
+        let mut opts = if args.len() == 3 {
+            parse_re_opts(heap, atoms, args[2], true)
+        } else {
+            parse_re_opts(heap, atoms, Term::Nil, true)
+        };
+        let pat = match extract_pattern_and_flags(heap, args[1], &mut opts) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let prog = match ReParser::compile(pat.as_slice(), opts.caseless, opts.multiline, opts.dotall) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut parts: Vec<Vec<u8>> = Vec::new();
+        let mut cur: usize = 0;
+        loop {
+            match find_match(&prog, subj.as_slice(), cur, false) {
+                Some(caps) => {
+                    let ms = caps[0].0 as usize;
+                    let me = caps[0].1 as usize;
+                    let mut seg = Vec::new();
+                    let mut k = cur;
+                    while k < ms { seg.push(subj[k]); k += 1; }
+                    parts.push(seg);
+                    cur = if me > ms { me } else { ms + 1 };
+                    if cur > subj.len() { break; }
+                }
+                None => break,
+            }
+        }
+        let mut tail = Vec::new();
+        let mut k = cur;
+        while k < subj.len() { tail.push(subj[k]); k += 1; }
+        parts.push(tail);
+        if opts.trim {
+            while !parts.is_empty() && parts[parts.len() - 1].is_empty() {
+                let _ = parts.pop();
+            }
+        }
+        let mut acc = Term::Nil;
+        let mut i = parts.len();
+        while i > 0 {
+            i -= 1;
+            let p_term = if opts.return_list {
+                let mut l = Term::Nil;
+                let mut j = parts[i].len();
+                while j > 0 { j -= 1; l = heap.alloc_cons(Term::Small(parts[i][j] as i64), l); }
+                l
+            } else {
+                let mut cp = Vec::new();
+                let mut j: usize = 0;
+                while j < parts[i].len() { cp.push(parts[i][j]); j += 1; }
+                heap.alloc_binary(cp)
+            };
+            acc = heap.alloc_cons(p_term, acc);
+        }
+        return BifResult::Ok(acc);
+    }
+
+    BifResult::NotFound
+}
