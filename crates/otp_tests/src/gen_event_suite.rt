@@ -1,0 +1,51 @@
+//! OTP `gen_event_SUITE` conformance tests.
+//! Returns 0 if all pass, or failing test ID (41).
+
+use otp_behaviours::gen_event::{CallOutcome, EventManager, EventOutcome, GenEventCallback, HandlerId};
+
+#[derive(Copy, Clone)]
+struct SampleEventCb;
+
+impl GenEventCallback for SampleEventCb {
+    fn handle_event(&self, id: HandlerId, event: u64, state: u64) -> EventOutcome {
+        if id == 1 && event == 999 {
+            EventOutcome::Remove
+        } else {
+            EventOutcome::Ok(state + event)
+        }
+    }
+
+    fn handle_call(&self, _id: HandlerId, req: u64, state: u64) -> CallOutcome {
+        if req == 0 {
+            CallOutcome::Ok(state, state)
+        } else {
+            CallOutcome::Remove(state)
+        }
+    }
+}
+
+fn test_41_gen_event_lifecycle() -> bool {
+    let cb = SampleEventCb;
+    let mut mgr = EventManager::new();
+    let _ = mgr.add_handler(1, 0);
+    let _ = mgr.add_handler(2, 10);
+    mgr.notify(&cb, 5);   // h1=5, h2=15
+    mgr.notify(&cb, 999); // h1 removed, h2=1014
+
+    let r1 = mgr.call_handler(&cb, 1, 0);
+    let r2 = mgr.call_handler(&cb, 2, 0);
+    let _ = mgr.swap_handler(2, 3, 42);
+
+    let r2_ok = match r2 { Some(v) => v == 1014, None => false };
+    r1.is_none()
+        && r2_ok
+        && !mgr.has_handler(1)
+        && !mgr.has_handler(2)
+        && mgr.has_handler(3)
+        && mgr.handler_count() == 1
+}
+
+pub fn run_all() -> u8 {
+    if !test_41_gen_event_lifecycle() { return 41; }
+    0
+}

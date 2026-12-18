@@ -1,0 +1,84 @@
+//! OTP `gen_statem_SUITE` conformance tests (ported from `lib/stdlib/test/gen_statem_SUITE.erl`).
+//! Returns 0 if all pass, or failing test ID (31..33).
+
+use otp_behaviours::gen_statem::{
+    ActionList, CallbackMode, EventType, GenStatem, GenStatemHandler, StatemAction, StatemEvent,
+    Transition,
+};
+use otp_runtime::types::ExitReason;
+
+#[derive(Copy, Clone)]
+struct DoorStatem;
+
+impl GenStatemHandler for DoorStatem {
+    fn handle_event(&self, state: u64, ev_type: EventType, content: u64, data: u64) -> Transition {
+        if state == 0 {
+            // locked
+            if content == 99 {
+                Transition::NextState(
+                    1,
+                    data,
+                    ActionList::one(StatemAction::StateTimeout(10, 0)),
+                )
+            } else {
+                Transition::KeepState(data, ActionList::one(StatemAction::Postpone))
+            }
+        } else {
+            // open
+            if content == 50 {
+                Transition::NextState(0, data, ActionList::empty())
+            } else if content == 77 {
+                match ev_type {
+                    EventType::Call(p, r) => Transition::Stop(
+                        ExitReason::Normal,
+                        data,
+                        ActionList::one(StatemAction::Reply(p, r, data)),
+                    ),
+                    _ => Transition::Stop(ExitReason::Normal, data, ActionList::empty()),
+                }
+            } else {
+                Transition::KeepState(data + content, ActionList::empty())
+            }
+        }
+    }
+}
+
+/// OTP `gen_statem_SUITE`: postpone while locked -> unlock replays postponed FIFO + sets state_timeout
+/// -> drain_queue processes postponed events -> re-locking cancels state_timeout!
+fn test_31_postpone_replay_and_state_timeout() -> bool {
+    let h = DoorStatem;
+    let mut sm = GenStatem::init(CallbackMode::StateFunctions, false, 0, 0);
+    sm.step(&h, StatemEvent { ev_type: EventType::Cast, content: 7 });
+    sm.step(&h, StatemEvent { ev_type: EventType::Cast, content: 8 });
+    if sm.postponed_len() != 2 || sm.data != 0 {
+        return false;
+    }
+    sm.step(&h, StatemEvent { ev_type: EventType::Cast, content: 99 }); // unlock
+    if sm.cur_state != 1 || sm.postponed_len() != 0 || sm.queue_len() != 2 || sm.state_timeout.is_none() {
+        return false;
+    }
+    sm.drain_queue(&h, 10);
+    if sm.data != 15 || sm.queue_len() != 0 {
+        return false;
+    }
+    sm.step(&h, StatemEvent { ev_type: EventType::Cast, content: 50 }); // lock -> cancels state_timeout
+    sm.cur_state == 0 && sm.state_timeout.is_none()
+}
+
+/// OTP `gen_statem_SUITE`: stop with reply action delivers reply and terminates.
+fn test_32_stop_with_reply() -> bool {
+    let h = DoorStatem;
+    let mut sm = GenStatem::init(CallbackMode::HandleEventFunction, false, 1, 42);
+    sm.step(&h, StatemEvent { ev_type: EventType::Call(5, 88), content: 77 });
+    let rep_ok = match sm.reply_at(0) {
+        Some(r) => r.to_pid == 5 && r.tag == 88 && r.value == 42,
+        None => false,
+    };
+    !sm.alive && rep_ok
+}
+
+pub fn run_all() -> u8 {
+    if !test_31_postpone_replay_and_state_timeout() { return 31; }
+    if !test_32_stop_with_reply() { return 32; }
+    0
+}

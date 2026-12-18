@@ -1,0 +1,202 @@
+//! Erlang/OTP runtime core conformance tests (ERTS process/mailbox/link/monitor/registry/timer).
+//! Returns 0 if all tests pass, or the failing test ID (1..8).
+
+use otp_runtime::mailbox::{Mailbox, MsgFilter};
+use otp_runtime::runtime::World;
+use otp_runtime::types::{Envelope, ExitReason, MsgPayload};
+
+/// OTP: FIFO per sender pair & selective receive skips unmatched messages while preserving order.
+fn test_1_selective_receive_fifo() -> bool {
+    let mut mb = Mailbox::new();
+    let _ = mb.enqueue(Envelope::new(1, 1, MsgPayload::Raw(10, 100)));
+    let _ = mb.enqueue(Envelope::new(2, 2, MsgPayload::Raw(20, 200)));
+    let _ = mb.enqueue(Envelope::new(1, 3, MsgPayload::Raw(10, 300)));
+
+    let hit = match mb.selective_recv(MsgFilter::ByTag(20)) {
+        Some(e) => e,
+        None => return false,
+    };
+    let ok_hit = match hit.payload {
+        MsgPayload::Raw(20, 200) => hit.sender == 2,
+        _ => false,
+    };
+    if !ok_hit || mb.len() != 2 {
+        return false;
+    }
+    let first_rem = match mb.selective_recv(MsgFilter::Any) {
+        Some(e) => e,
+        None => return false,
+    };
+    let second_rem = match mb.selective_recv(MsgFilter::Any) {
+        Some(e) => e,
+        None => return false,
+    };
+    let ok1 = match first_rem.payload { MsgPayload::Raw(10, 100) => true, _ => false };
+    let ok2 = match second_rem.payload { MsgPayload::Raw(10, 300) => true, _ => false };
+    ok1 && ok2 && mb.is_empty()
+}
+
+/// OTP: Linked process normal exit does NOT kill non-trapping peer; abnormal exit DOES.
+fn test_2_link_normal_vs_crash() -> bool {
+    let mut w = World::new();
+    let p1 = match w.spawn() { Some(p) => p, None => return false };
+    let p2 = match w.spawn_link(p1) { Some(p) => p, None => return false };
+    w.exit_proc(p2, ExitReason::Normal);
+    if !w.is_alive(p1) || w.is_alive(p2) {
+        return false;
+    }
+
+    let p3 = match w.spawn_link(p1) { Some(p) => p, None => return false };
+    w.exit_proc(p3, ExitReason::Custom(7));
+    !w.is_alive(p1) && !w.is_alive(p3)
+}
+
+/// OTP: `exit(Pid, kill)` is untrappable even with `trap_exit = true`, and propagates `killed`
+/// (which a linked trapping process DOES trap as `{'EXIT', Pid, killed}`).
+fn test_3_untrappable_kill_propagates_killed() -> bool {
+    let mut w = World::new();
+    let p1 = match w.spawn() { Some(p) => p, None => return false };
+    let p2 = match w.spawn_link(p1) { Some(p) => p, None => return false };
+    w.set_trap_exit(p1, true);
+    w.set_trap_exit(p2, true);
+
+    w.send_exit_signal(99, p2, ExitReason::Kill);
+    if !w.is_alive(p1) || w.is_alive(p2) {
+        return false;
+    }
+    let p2_killed = match w.exit_reason_of(p2) {
+        Some(r) => r.equals(ExitReason::Killed),
+        None => false,
+    };
+    let got_exit = match w.recv_selective(p1, MsgFilter::ExitFrom(p2)) {
+        Some(e) => match e.payload {
+            MsgPayload::ExitSig(fp, r) => fp == p2 && r.equals(ExitReason::Killed),
+            _ => false,
+        },
+        None => false,
+    };
+    p2_killed && got_exit
+}
+
+/// OTP: Monitor delivers DOWN exactly once on exit; monitoring dead proc delivers `noproc` immediately.
+fn test_4_monitor_down_and_noproc() -> bool {
+    let mut w = World::new();
+    let watcher = match w.spawn() { Some(p) => p, None => return false };
+    let worker = match w.spawn() { Some(p) => p, None => return false };
+
+    let r1 = w.monitor(watcher, worker);
+    w.exit_proc(worker, ExitReason::Custom(42));
+    // Re-exiting dead process must NOT deliver a second DOWN.
+    w.exit_proc(worker, ExitReason::Custom(99));
+    if w.count_monitors_for(worker) != 0 || w.mailbox_len(watcher) != 1 {
+        return false;
+    }
+
+    let down1 = match w.recv_selective(watcher, MsgFilter::DownFor(r1)) {
+        Some(e) => match e.payload {
+            MsgPayload::Down(r, p, reason) => r == r1 && p == worker && reason.equals(ExitReason::Custom(42)),
+            _ => false,
+        },
+        None => false,
+    };
+
+    // Monitor an already-dead process: delivers DOWN(_, noproc) immediately with zero dangling monitors.
+    let r2 = w.monitor(watcher, worker);
+    let down2 = match w.recv_selective(watcher, MsgFilter::DownFor(r2)) {
+        Some(e) => match e.payload {
+            MsgPayload::Down(r, p, reason) => r == r2 && p == worker && reason.equals(ExitReason::NoProc),
+            _ => false,
+        },
+        None => false,
+    };
+    down1 && down2 && w.count_monitors_for(worker) == 0
+}
+
+/// OTP: `demonitor/1` suppresses subsequent DOWN delivery.
+fn test_5_demonitor_suppresses_down() -> bool {
+    let mut w = World::new();
+    let watcher = match w.spawn() { Some(p) => p, None => return false };
+    let worker = match w.spawn() { Some(p) => p, None => return false };
+    let r = w.monitor(watcher, worker);
+    w.demonitor(r);
+    w.exit_proc(worker, ExitReason::Custom(5));
+    w.mailbox_len(watcher) == 0
+}
+
+/// OTP: Registry enforces unique name & pid bijection and auto-unregisters on process exit.
+fn test_6_registry_lifecycle() -> bool {
+    let mut w = World::new();
+    let p1 = match w.spawn() { Some(p) => p, None => return false };
+    let p2 = match w.spawn() { Some(p) => p, None => return false };
+    if !w.register(10, p1) {
+        return false;
+    }
+    // Duplicate name rejected; second name for same pid rejected.
+    if w.register(10, p2) || w.register(20, p1) {
+        return false;
+    }
+    w.exit_proc(p1, ExitReason::Normal);
+    if w.whereis(10).is_some() {
+        return false;
+    }
+    if !w.register(10, p2) {
+        return false;
+    }
+    match w.whereis(10) {
+        Some(p) => p == p2,
+        None => false,
+    }
+}
+
+/// OTP: Timers fire when logical clock reaches `fire_at`; cancelled timers never fire.
+fn test_7_timers_and_cancel() -> bool {
+    let mut w = World::new();
+    let p1 = match w.spawn() { Some(p) => p, None => return false };
+    let r1 = w.start_timer(p1, 5, 101);
+    let r2 = w.start_timer(p1, 8, 202);
+    let r3 = w.start_timer(p1, 12, 303);
+    let _ = w.cancel_timer(r2);
+
+    w.advance_clock(5);
+    if w.mailbox_len(p1) != 1 || w.active_timer_count() != 1 {
+        return false;
+    }
+    let got1 = match w.recv_selective(p1, MsgFilter::TimeoutFor(r1)) {
+        Some(e) => match e.payload { MsgPayload::Timeout(r, 101) => r == r1, _ => false },
+        None => false,
+    };
+    w.advance_clock(7);
+    if w.mailbox_len(p1) != 1 || w.active_timer_count() != 0 {
+        return false;
+    }
+    let got3 = match w.recv_selective(p1, MsgFilter::TimeoutFor(r3)) {
+        Some(e) => match e.payload { MsgPayload::Timeout(r, 303) => r == r3, _ => false },
+        None => false,
+    };
+    got1 && got3
+}
+
+/// OTP: `unlink/1` prevents exit propagation; transitive 3-process chain propagates crashes.
+fn test_8_unlink_and_transitive_links() -> bool {
+    let mut w = World::new();
+    let p1 = match w.spawn() { Some(p) => p, None => return false };
+    let p2 = match w.spawn_link(p1) { Some(p) => p, None => return false };
+    let p3 = match w.spawn_link(p2) { Some(p) => p, None => return false };
+    let p4 = match w.spawn_link(p3) { Some(p) => p, None => return false };
+    w.unlink(p3, p4);
+
+    w.exit_proc(p1, ExitReason::Custom(11));
+    !w.is_alive(p1) && !w.is_alive(p2) && !w.is_alive(p3) && w.is_alive(p4)
+}
+
+pub fn run_all() -> u8 {
+    if !test_1_selective_receive_fifo() { return 1; }
+    if !test_2_link_normal_vs_crash() { return 2; }
+    if !test_3_untrappable_kill_propagates_killed() { return 3; }
+    if !test_4_monitor_down_and_noproc() { return 4; }
+    if !test_5_demonitor_suppresses_down() { return 5; }
+    if !test_6_registry_lifecycle() { return 6; }
+    if !test_7_timers_and_cancel() { return 7; }
+    if !test_8_unlink_and_transitive_links() { return 8; }
+    0
+}

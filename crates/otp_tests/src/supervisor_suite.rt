@@ -1,0 +1,113 @@
+//! OTP `supervisor_SUITE` conformance tests (ported from `lib/stdlib/test/supervisor_SUITE.erl`).
+//! Returns 0 if all pass, or failing test ID (21..25).
+
+use otp_behaviours::supervisor::{
+    ChildEntry, MAX_INTENSITY_CODE, RestartType, ShutdownType, Strategy, SupFlags, Supervisor,
+    shutdown_signal,
+};
+use otp_runtime::types::ExitReason;
+
+/// OTP `supervisor_SUITE`: one_for_one restarts only crashed permanent child;
+/// transient ignores normal exit; temporary never restarts.
+fn test_21_one_for_one_restart_types() -> bool {
+    let mut sup = Supervisor::new(
+        SupFlags { strategy: Strategy::OneForOne, intensity: 3, period: 5 },
+        100,
+    );
+    let _ = sup.add_child(ChildEntry::running(1, 10, RestartType::Permanent, ShutdownType::Timeout(5000)));
+    let _ = sup.add_child(ChildEntry::running(2, 20, RestartType::Transient, ShutdownType::Timeout(5000)));
+    let _ = sup.add_child(ChildEntry::running(3, 30, RestartType::Temporary, ShutdownType::BrutalKill));
+
+    sup.handle_child_exit(1, 1, ExitReason::Custom(1)); // restarts as 100
+    sup.handle_child_exit(2, 2, ExitReason::Normal);    // transient normal -> NOT restarted
+    sup.handle_child_exit(3, 3, ExitReason::Custom(2)); // temporary crash -> NOT restarted
+
+    let p1 = match sup.child_pid(1) { Some(p) => p == 100, None => false };
+    let p2 = sup.child_pid(2).is_none();
+    let p3 = sup.child_pid(3).is_none();
+    sup.alive && p1 && p2 && p3 && shutdown_signal(ShutdownType::BrutalKill).equals(ExitReason::Kill)
+}
+
+/// OTP `supervisor_SUITE`: rest_for_one leaves prefix untouched, stops suffix in reverse,
+/// and restarts failed child + suffix in forward start order.
+fn test_22_rest_for_one() -> bool {
+    let mut sup = Supervisor::new(
+        SupFlags { strategy: Strategy::RestForOne, intensity: 3, period: 5 },
+        100,
+    );
+    let _ = sup.add_child(ChildEntry::running(1, 10, RestartType::Permanent, ShutdownType::Timeout(5000)));
+    let _ = sup.add_child(ChildEntry::running(2, 20, RestartType::Permanent, ShutdownType::Timeout(5000)));
+    let _ = sup.add_child(ChildEntry::running(3, 30, RestartType::Permanent, ShutdownType::Timeout(5000)));
+
+    sup.handle_child_exit(1, 2, ExitReason::Custom(1));
+    let p1 = match sup.child_pid(1) { Some(p) => p == 10, None => false };
+    let p2 = match sup.child_pid(2) { Some(p) => p == 100, None => false };
+    let p3 = match sup.child_pid(3) { Some(p) => p == 101, None => false };
+    // Verify reverse shutdown order: child 3 stopped before child 2.
+    let rev_ok = sup.last_stopped_len == 2 && sup.last_stopped[0] == 3 && sup.last_stopped[1] == 2;
+    p1 && p2 && p3 && rev_ok
+}
+
+/// OTP `supervisor_SUITE`: one_for_all stops all children in reverse and restarts all forward.
+fn test_23_one_for_all() -> bool {
+    let mut sup = Supervisor::new(
+        SupFlags { strategy: Strategy::OneForAll, intensity: 3, period: 5 },
+        200,
+    );
+    let _ = sup.add_child(ChildEntry::running(1, 10, RestartType::Permanent, ShutdownType::Timeout(5000)));
+    let _ = sup.add_child(ChildEntry::running(2, 20, RestartType::Permanent, ShutdownType::Timeout(5000)));
+
+    sup.handle_child_exit(1, 2, ExitReason::Custom(1));
+    let p1 = match sup.child_pid(1) { Some(p) => p == 200, None => false };
+    let p2 = match sup.child_pid(2) { Some(p) => p == 201, None => false };
+    let rev_ok = sup.last_stopped_len == 2 && sup.last_stopped[0] == 2 && sup.last_stopped[1] == 1;
+    p1 && p2 && rev_ok
+}
+
+/// OTP `supervisor_SUITE`: sliding restart intensity window.
+fn test_24_intensity_sliding_window() -> bool {
+    let mut sup_ok = Supervisor::new(
+        SupFlags { strategy: Strategy::OneForOne, intensity: 2, period: 5 },
+        100,
+    );
+    let _ = sup_ok.add_child(ChildEntry::running(1, 10, RestartType::Permanent, ShutdownType::Infinity));
+    sup_ok.handle_child_exit(1, 1, ExitReason::Custom(1));
+    sup_ok.handle_child_exit(2, 1, ExitReason::Custom(1));
+    sup_ok.handle_child_exit(10, 1, ExitReason::Custom(1)); // t=1,2 expired outside period 5
+
+    let mut sup_dead = Supervisor::new(
+        SupFlags { strategy: Strategy::OneForOne, intensity: 2, period: 5 },
+        100,
+    );
+    let _ = sup_dead.add_child(ChildEntry::running(1, 10, RestartType::Permanent, ShutdownType::Infinity));
+    sup_dead.handle_child_exit(1, 1, ExitReason::Custom(1));
+    sup_dead.handle_child_exit(2, 1, ExitReason::Custom(1));
+    sup_dead.handle_child_exit(3, 1, ExitReason::Custom(1)); // 3 > intensity 2 within period 5
+
+    let reason_ok = match sup_dead.shutdown_reason {
+        Some(r) => r.equals(ExitReason::Custom(MAX_INTENSITY_CODE)),
+        None => false,
+    };
+    sup_ok.alive && !sup_dead.alive && reason_ok && sup_dead.child_pid(1).is_none()
+}
+
+/// OTP `supervisor_SUITE`: simple_one_for_one removes exited temporary child from table.
+fn test_25_simple_one_for_one_temp() -> bool {
+    let mut sup = Supervisor::new(
+        SupFlags { strategy: Strategy::SimpleOneForOne, intensity: 3, period: 5 },
+        100,
+    );
+    let _ = sup.add_child(ChildEntry::running(1, 10, RestartType::Temporary, ShutdownType::BrutalKill));
+    let _ = sup.add_child(ChildEntry::running(2, 20, RestartType::Temporary, ShutdownType::BrutalKill));
+    sup.handle_child_exit(1, 1, ExitReason::Normal);
+    sup.child_count() == 1 && sup.child_pid(1).is_none() && sup.child_pid(2).is_some()
+}
+
+pub fn run_all() -> u8 {
+    if !test_21_one_for_one_restart_types() { return 21; }
+    if !test_22_rest_for_one() { return 22; }
+    if !test_23_one_for_all() { return 23; }
+    if !test_24_intensity_sliding_window() { return 24; }
+    if !test_25_simple_one_for_one_temp() { return 25; }
+    0
+}

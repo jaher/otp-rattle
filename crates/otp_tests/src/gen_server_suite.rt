@@ -1,0 +1,98 @@
+//! OTP `gen_server_SUITE` conformance tests (ported from `lib/stdlib/test/gen_server_SUITE.erl`).
+//! Returns 0 if all pass, or failing test ID (11..14).
+
+use otp_behaviours::gen_server::{
+    CallResult, CastInfoResult, GenServer, GenServerHandler, InitResult, TimeoutSpec,
+};
+use otp_runtime::types::{ExitReason, MsgPayload};
+
+#[derive(Copy, Clone)]
+struct CounterServer;
+
+impl GenServerHandler for CounterServer {
+    fn handle_call(&self, req: u64, state: u64) -> CallResult {
+        if req == 1 {
+            // get + set timeout 10
+            CallResult::Reply(state, state, TimeoutSpec::After(10))
+        } else if req == 2 {
+            // inc + hibernate
+            CallResult::Reply(state + 1, state + 1, TimeoutSpec::Hibernate)
+        } else if req == 3 {
+            // deferred reply (noreply)
+            CallResult::NoReply(state + 10, TimeoutSpec::None)
+        } else {
+            // stop with reply
+            CallResult::StopReply(ExitReason::Normal, state, state)
+        }
+    }
+
+    fn handle_cast(&self, req: u64, state: u64) -> CastInfoResult {
+        if req == 999 {
+            CastInfoResult::Stop(ExitReason::Shutdown, state)
+        } else {
+            CastInfoResult::NoReply(state + req, TimeoutSpec::None)
+        }
+    }
+
+    fn handle_info(&self, _msg: MsgPayload, state: u64) -> CastInfoResult {
+        CastInfoResult::NoReply(state + 100, TimeoutSpec::None)
+    }
+}
+
+/// OTP `gen_server_SUITE`: init ignore / init stop semantics.
+fn test_11_init_ignore_and_stop() -> bool {
+    let s_ign = GenServer::start(1, InitResult::Ignore);
+    let s_stop = GenServer::start(2, InitResult::Stop(ExitReason::Custom(33)));
+    let ok_stop = match s_stop.last_terminate {
+        Some(r) => r.equals(ExitReason::Custom(33)),
+        None => false,
+    };
+    !s_ign.alive && s_ign.last_terminate.is_none() && !s_stop.alive && ok_stop
+}
+
+/// OTP `gen_server_SUITE`: call, cast, hibernate, wakeup, timeout, deferred reply, stop_reply.
+fn test_12_full_lifecycle() -> bool {
+    let h = CounterServer;
+    let mut srv = GenServer::start(1, InitResult::Ok(0, TimeoutSpec::None));
+    srv.handle_cast(&h, 5);
+    srv.handle_call(&h, 2, 10, 2); // inc -> 6, hibernate=true
+    if !srv.hibernating || srv.state != 6 {
+        return false;
+    }
+    srv.handle_call(&h, 2, 11, 1); // get -> 6, wakes up, sets timeout 10
+    if srv.hibernating || srv.pending_timeout.is_none() {
+        return false;
+    }
+    srv.fire_timeout(&h); // +100 -> 106
+    if srv.state != 106 || srv.pending_timeout.is_some() {
+        return false;
+    }
+    srv.handle_call(&h, 2, 12, 3); // noreply -> 116
+    if srv.reply_count() != 2 || srv.state != 116 {
+        return false;
+    }
+    srv.explicit_reply(2, 12, 116);
+    srv.handle_call(&h, 2, 13, 4); // stop_reply normal 116
+    let stopped_normal = match srv.last_terminate {
+        Some(r) => r.equals(ExitReason::Normal),
+        None => false,
+    };
+    !srv.alive && stopped_normal && srv.reply_count() == 4
+}
+
+/// OTP `gen_server_SUITE`: messages arriving after stop are ignored.
+fn test_13_dead_server_ignores() -> bool {
+    let h = CounterServer;
+    let mut srv = GenServer::start(1, InitResult::Ok(10, TimeoutSpec::None));
+    srv.handle_cast(&h, 999); // Stop(Shutdown)
+    srv.handle_cast(&h, 50);
+    srv.handle_call(&h, 2, 1, 2);
+    !srv.alive && srv.state == 10 && srv.reply_count() == 0
+}
+
+pub fn run_all() -> u8 {
+    if !test_11_init_ignore_and_stop() { return 11; }
+    if !test_12_full_lifecycle() { return 12; }
+    if !test_13_dead_server_ignores() { return 13; }
+    0
+}

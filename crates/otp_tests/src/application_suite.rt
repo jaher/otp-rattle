@@ -1,0 +1,53 @@
+//! OTP `application_SUITE` conformance tests.
+//! Returns 0 if all pass, or failing test ID (51..52).
+
+use otp_behaviours::application::{AppController, AppSpec, AppStartType};
+use otp_runtime::types::ExitReason;
+
+fn test_51_deps_and_start_types() -> bool {
+    let mut ctrl = AppController::new();
+    let _ = ctrl.load_app(AppSpec::new(1));
+    let _ = ctrl.load_app(AppSpec::new(2).with_dep(1));
+
+    // App 2 depends on App 1 -> must fail with MissingDep.
+    if !ctrl.start_app(2, AppStartType::Permanent).is_missing_dep() {
+        return false;
+    }
+    if !ctrl.start_app(1, AppStartType::Temporary).is_started() {
+        return false;
+    }
+    if !ctrl.start_app(2, AppStartType::Transient).is_started() {
+        return false;
+    }
+    // Temporary app crashes -> node stays alive!
+    ctrl.on_app_exit(1, ExitReason::Custom(5));
+    if !ctrl.node_alive || ctrl.is_running(1) {
+        return false;
+    }
+    // Transient app crashes -> node halts!
+    ctrl.on_app_exit(2, ExitReason::Custom(9));
+    let halt_ok = match ctrl.halt_reason {
+        Some(r) => r.equals(ExitReason::Custom(9)),
+        None => false,
+    };
+    !ctrl.node_alive && halt_ok
+}
+
+fn test_52_permanent_normal_halts_node() -> bool {
+    let mut ctrl = AppController::new();
+    let _ = ctrl.load_app(AppSpec::new(10));
+    let _ = ctrl.start_app(10, AppStartType::Permanent);
+    // OTP rule: even a `normal` exit of a `permanent` application halts the node!
+    ctrl.on_app_exit(10, ExitReason::Normal);
+    let halt_ok = match ctrl.halt_reason {
+        Some(r) => r.equals(ExitReason::Normal),
+        None => false,
+    };
+    !ctrl.node_alive && halt_ok
+}
+
+pub fn run_all() -> u8 {
+    if !test_51_deps_and_start_types() { return 51; }
+    if !test_52_permanent_normal_halts_node() { return 52; }
+    0
+}

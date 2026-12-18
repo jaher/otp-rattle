@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "otp_tests",
+    deps = [
+        "@rattle//library/core",
+        "//crates/otp_runtime",
+        "//crates/otp_behaviours",
+    ],
+)

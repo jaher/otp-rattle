@@ -1,0 +1,34 @@
+//! Executable Erlang/OTP conformance test runner in Rattle.
+//! Exits with status 0 iff all 21 conformance tests across runtime + all 5 OTP behaviours pass;
+//! otherwise returns the failing test ID (1..52).
+
+#![targets("x86_64-linux")]
+
+mod application_suite;
+mod gen_event_suite;
+mod gen_server_suite;
+mod gen_statem_suite;
+mod runtime_suite;
+mod supervisor_suite;
+
+fn main() -> u8 {
+    let rc = runtime_suite::run_all();
+    if rc != 0 { return rc; }
+
+    let rc = gen_server_suite::run_all();
+    if rc != 0 { return rc; }
+
+    let rc = supervisor_suite::run_all();
+    if rc != 0 { return rc; }
+
+    let rc = gen_statem_suite::run_all();
+    if rc != 0 { return rc; }
+
+    let rc = gen_event_suite::run_all();
+    if rc != 0 { return rc; }
+
+    let rc = application_suite::run_all();
+    if rc != 0 { return rc; }
+
+    0
+}
