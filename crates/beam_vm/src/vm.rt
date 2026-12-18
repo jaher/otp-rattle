@@ -1,0 +1,2315 @@
+//! Phase B/C/D: Full OTP 29.2 BEAM Bytecode Interpreter & Preemptive Reduction Scheduler.
+//!
+//! Maps verbatim to:
+//! - `erts/emulator/beam/beam_emu.c` (instruction dispatch, calls, tail calls, exceptions, selective receive)
+//! - `erts/emulator/beam/erl_process.c` (preemptive reduction-budget round-robin scheduler, links/monitors/exit signals)
+//! - `erts/emulator/beam/register.c` (process registry)
+//! - `erts/emulator/beam/time.c` (logical timers)
+//! - `erts/emulator/beam/erl_db.c` (ETS BIFs)
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
+    ATOM_BADMATCH, ATOM_BADRECORD, ATOM_BINARY, ATOM_CASE_CLAUSE, ATOM_DOWN_SIG, ATOM_ERLANG,
+    ATOM_ERROR, ATOM_ETS, ATOM_EXIT, ATOM_EXIT_SIG, ATOM_FALSE, ATOM_FUNCTION_CLAUSE,
+    ATOM_IF_CLAUSE, ATOM_KILL, ATOM_KILLED, ATOM_LISTS, ATOM_MAPS, ATOM_MATH, ATOM_NONODE,
+    ATOM_NOPROC, ATOM_NORMAL, ATOM_OK, ATOM_PROCESS, ATOM_SHUTDOWN, ATOM_THROW, ATOM_TRAP_EXIT,
+    ATOM_TRUE, ATOM_TRY_CLAUSE, ATOM_UNDEF, ATOM_UNDEFINED, AtomId, AtomTable, bytes_eq,
+};
+use crate::bifs_data::{
+    dispatch_binary_bif, dispatch_erlang_data_bif, dispatch_lists_bif, dispatch_maps_bif,
+    list_to_vec,
+};
+use crate::bifs_math::{
+    BifResult, bool_term, dispatch_erlang_guard_bif, dispatch_math_bif, is_binary, is_bitstring,
+    is_fun, is_fun_arity, is_list, is_map, is_tuple, matches_atom,
+    matches_bool, matches_pid, matches_port, matches_ref,
+};
+use crate::bs::slice_binary_bits;
+use crate::code_server::CodeServer;
+use crate::ets::{EtsManager, EtsType};
+use crate::heap::{FunObj, HeapObj, Term};
+use crate::loader::{BeamModule, Operand};
+use crate::process::{
+    CatchEntry, CodePos, DEFAULT_REDUCTIONS, MonitorLink, ProcStatus, Process, StackTraceEntry,
+};
+use crate::softfloat::{f64_add, f64_div, f64_mul, f64_neg, f64_sub};
+use crate::term::{
+    is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
+    term_eq_exact, term_to_f64_bits,
+};
+use crate::vm_ops_bs::{
+    exec_bs_create_bin, exec_bs_legacy_op, exec_bs_match, exec_bs_start_match, resolve_operand,
+    write_operand,
+};
+
+#[derive(Copy, Clone)]
+pub struct RegEntry {
+    pub name: AtomId,
+    pub pid: u64,
+}
+
+#[derive(Drop)]
+pub struct TimerItem {
+    pub tref: u64,
+    pub dest_pid: u64,
+    pub fire_tick: u64,
+    pub msg_heap_idx: usize,
+    pub is_start_timer: bool,
+    pub active: bool,
+}
+
+#[derive(Drop)]
+pub struct BeamVm {
+    pub atoms: AtomTable,
+    pub code: CodeServer,
+    pub procs: Vec<Process>,
+    pub run_queue: Vec<usize>,
+    pub monitors: Vec<MonitorLink>,
+    pub registry: Vec<RegEntry>,
+    pub ets: EtsManager,
+    pub next_pid: u64,
+    pub next_ref: u64,
+    pub ticks: u64,
+    pub unique_seq: i64,
+    pub total_steps: u64,
+    pub last_unhandled_op: u8,
+    pub last_unhandled_bif_mod: AtomId,
+    pub last_unhandled_bif_fun: AtomId,
+    pub last_unhandled_bif_arity: usize,
+}
+
+impl BeamVm {
+    pub fn new() -> BeamVm {
+        BeamVm {
+            atoms: AtomTable::new(),
+            code: CodeServer::new(),
+            procs: Vec::new(),
+            run_queue: Vec::new(),
+            monitors: Vec::new(),
+            registry: Vec::new(),
+            ets: EtsManager::new(),
+            next_pid: 1,
+            next_ref: 1,
+            ticks: 0,
+            unique_seq: 1,
+            total_steps: 0,
+            last_unhandled_op: 0,
+            last_unhandled_bif_mod: 0,
+            last_unhandled_bif_fun: 0,
+            last_unhandled_bif_arity: 0,
+        }
+    }
+
+    pub fn find_proc_idx(&self, pid: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.procs.len() {
+            if self.procs[i].pid == pid {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn spawn_mfa(&mut self, mod_atom: AtomId, fun_atom: AtomId, args: &[Term], src_proc: Option<usize>) -> Option<usize> {
+        let mod_id = match self.code.ensure_loaded(mod_atom, &mut self.atoms) {
+            Some(id) => id,
+            None => return None,
+        };
+        let ip = match self.code.get_mod(mod_id) {
+            Some(m) => match m.find_export(fun_atom, args.len()) {
+                Some(entry) => entry,
+                None => return None,
+            },
+            None => return None,
+        };
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut proc = Process::new(pid, CodePos { mod_id, ip });
+        proc.current_mfa = StackTraceEntry { mod_atom, fun_atom, arity: args.len() };
+        let mut i: usize = 0;
+        while i < args.len() {
+            let arg_t = match src_proc {
+                Some(si) => proc.heap.import_term(&self.procs[si].heap, args[i]),
+                None => args[i],
+            };
+            proc.x_regs[i] = arg_t;
+            i += 1;
+        }
+        let p_idx = self.procs.len();
+        self.procs.push(proc);
+        self.run_queue.push(p_idx);
+        Some(p_idx)
+    }
+
+    pub fn spawn_fun(&mut self, src_proc: usize, fun_term: Term) -> Option<usize> {
+        let fun_info = match fun_term {
+            Term::Boxed(idx) => match self.procs[src_proc].heap.get(idx) {
+                Some(HeapObj::Fun(f)) => {
+                    if f.arity != 0 {
+                        return None;
+                    }
+                    let mut env_copy = Vec::new();
+                    let mut i: usize = 0;
+                    while i < f.env.len() {
+                        env_copy.push(f.env[i]);
+                        i += 1;
+                    }
+                    Some((f.is_export, f.mod_atom, f.fun_atom, f.fun_idx, env_copy))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (is_export, mod_atom, fun_atom, fidx, env_copy) = match fun_info {
+            Some(v) => v,
+            None => return None,
+        };
+        if is_export {
+            return self.spawn_mfa(mod_atom, fun_atom, &[], Some(src_proc));
+        }
+        let mod_id = match self.code.ensure_loaded(mod_atom, &mut self.atoms) {
+            Some(id) => id,
+            None => return None,
+        };
+        let ip = match self.code.get_mod(mod_id) {
+            Some(bm) if fidx < bm.funs.len() => match bm.label_ip(bm.funs[fidx].label) {
+                Some(entry) => entry,
+                None => return None,
+            },
+            _ => return None,
+        };
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        let mut proc = Process::new(pid, CodePos { mod_id, ip });
+        proc.current_mfa = StackTraceEntry { mod_atom, fun_atom, arity: 0 };
+        let mut i: usize = 0;
+        while i < env_copy.len() {
+            let v = proc.heap.import_term(&self.procs[src_proc].heap, env_copy[i]);
+            proc.x_regs[i] = v;
+            i += 1;
+        }
+        let p_idx = self.procs.len();
+        self.procs.push(proc);
+        self.run_queue.push(p_idx);
+        Some(p_idx)
+    }
+
+    /// Runs the preemptive reduction-budget round-robin scheduler until `root_idx` exits
+    /// or `max_steps` instructions have executed. Returns `(completed, result_or_exit_reason)`.
+    pub fn run_until_proc_exits(&mut self, root_idx: usize, max_steps: u64) -> bool {
+        let mut steps: u64 = 0;
+        while steps < max_steps {
+            match self.procs[root_idx].status {
+                ProcStatus::Exited => return true,
+                _ => {}
+            }
+            if self.run_queue.is_empty() {
+                // Advance logical clock to wake any waiting process with a deadline.
+                if !self.wake_next_waiting() {
+                    return false;
+                }
+            }
+            let pidx = self.run_queue.remove(0);
+            match self.procs[pidx].status {
+                ProcStatus::Runnable => {}
+                _ => continue,
+            }
+            self.procs[pidx].reductions = DEFAULT_REDUCTIONS;
+            while steps < max_steps && self.procs[pidx].reductions > 0 {
+                match self.procs[pidx].status {
+                    ProcStatus::Runnable => {}
+                    _ => break,
+                }
+                self.step_process(pidx);
+                steps += 1;
+                self.total_steps += 1;
+                if self.procs[pidx].heap.needs_gc() {
+                    self.procs[pidx].run_gc();
+                }
+            }
+            match self.procs[pidx].status {
+                ProcStatus::Runnable => self.run_queue.push(pidx),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn wake_next_waiting(&mut self) -> bool {
+        let mut best: Option<u64> = None;
+        let mut i: usize = 0;
+        while i < self.procs.len() {
+            match self.procs[i].status {
+                ProcStatus::Waiting => {
+                    if let Some(dl) = self.procs[i].wait_deadline {
+                        best = match best {
+                            None => Some(dl),
+                            Some(cur) => Some(if dl < cur { dl } else { cur }),
+                        };
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let target = match best { Some(t) => t, None => return false };
+        if target > self.ticks {
+            self.ticks = target;
+        }
+        let mut woke = false;
+        let mut j: usize = 0;
+        while j < self.procs.len() {
+            match self.procs[j].status {
+                ProcStatus::Waiting => {
+                    if let Some(dl) = self.procs[j].wait_deadline {
+                        if dl <= self.ticks {
+                            self.procs[j].wait_deadline = None;
+                            self.procs[j].status = ProcStatus::Runnable;
+                            self.procs[j].pc.ip += 1; // fall through past wait_timeout to timeout
+                            self.run_queue.push(j);
+                            woke = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        woke
+    }
+
+    fn send_msg_from(&mut self, src_idx: usize, dst_pid: u64, msg: Term) {
+        let dst_idx = match self.find_proc_idx(dst_pid) {
+            Some(i) => i,
+            None => return,
+        };
+        match self.procs[dst_idx].status {
+            ProcStatus::Exited => return,
+            _ => {}
+        }
+        let copied = if src_idx == dst_idx {
+            msg
+        } else {
+            let tmp = self.procs[src_idx].heap.import_term(&self.procs[src_idx].heap, msg);
+            // Copy from src to dst safely via index split
+            let mut scratch = crate::heap::Heap::new();
+            let mid = scratch.import_term(&self.procs[src_idx].heap, tmp);
+            self.procs[dst_idx].heap.import_term(&scratch, mid)
+        };
+        self.procs[dst_idx].mailbox.enqueue(copied);
+        match self.procs[dst_idx].status {
+            ProcStatus::Waiting => {
+                self.procs[dst_idx].status = ProcStatus::Runnable;
+                self.procs[dst_idx].wait_deadline = None;
+                self.run_queue.push(dst_idx);
+            }
+            _ => {}
+        }
+    }
+
+    fn exit_process(&mut self, pidx: usize, reason: Term) {
+        match self.procs[pidx].status {
+            ProcStatus::Exited => return,
+            _ => {}
+        }
+        let pid = self.procs[pidx].pid;
+        let prop_reason = match reason {
+            Term::Atom(ATOM_KILL) => Term::Atom(ATOM_KILLED),
+            other => other,
+        };
+        self.procs[pidx].status = ProcStatus::Exited;
+        self.procs[pidx].exit_reason = prop_reason;
+        // Auto-unregister any name bound to `pid`.
+        let mut ri: usize = 0;
+        while ri < self.registry.len() {
+            if self.registry[ri].pid == pid {
+                let _ = self.registry.remove(ri);
+            } else {
+                ri += 1;
+            }
+        }
+        // Reclaim owned ETS tables (`BeamSched.antt` invariant).
+        self.ets.reclaim_owner(pid);
+
+        // Fire all monitors watching `pid` once and remove them.
+        let mut mi: usize = 0;
+        while mi < self.monitors.len() {
+            if self.monitors[mi].target == pid {
+                let m = self.monitors.remove(mi);
+                if let Some(wi) = self.find_proc_idx(m.watcher) {
+                    let mut scratch = crate::heap::Heap::new();
+                    let r_mid = scratch.import_term(&self.procs[pidx].heap, prop_reason);
+                    let r_dst = self.procs[wi].heap.import_term(&scratch, r_mid);
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(ATOM_DOWN_SIG));
+                    tup.push(Term::Ref(m.mon_ref));
+                    tup.push(Term::Atom(ATOM_PROCESS));
+                    tup.push(Term::Pid(pid));
+                    tup.push(r_dst);
+                    let down = self.procs[wi].heap.alloc_tuple(tup);
+                    self.procs[wi].mailbox.enqueue(down);
+                    match self.procs[wi].status {
+                        ProcStatus::Waiting => {
+                            self.procs[wi].status = ProcStatus::Runnable;
+                            self.run_queue.push(wi);
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                mi += 1;
+            }
+        }
+
+        // Propagate exit signals to all linked peers.
+        let mut peers = Vec::new();
+        let mut li: usize = 0;
+        while li < self.procs[pidx].links.len() {
+            peers.push(self.procs[pidx].links[li]);
+            li += 1;
+        }
+        self.procs[pidx].links.clear();
+        let mut pi: usize = 0;
+        while pi < peers.len() {
+            self.deliver_exit_signal(pidx, pid, peers[pi], prop_reason);
+            pi += 1;
+        }
+    }
+
+    fn deliver_exit_signal(&mut self, src_idx: usize, from_pid: u64, target_pid: u64, reason: Term) {
+        let tidx = match self.find_proc_idx(target_pid) {
+            Some(i) => i,
+            None => return,
+        };
+        self.procs[tidx].remove_link(from_pid);
+        match self.procs[tidx].status {
+            ProcStatus::Exited => return,
+            _ => {}
+        }
+        let is_kill = match reason { Term::Atom(ATOM_KILL) => true, _ => false };
+        let is_normal = match reason { Term::Atom(ATOM_NORMAL) => true, _ => false };
+        if is_kill {
+            self.exit_process(tidx, Term::Atom(ATOM_KILL));
+            return;
+        }
+        if self.procs[tidx].trap_exit {
+            let mut scratch = crate::heap::Heap::new();
+            let r_mid = scratch.import_term(&self.procs[src_idx].heap, reason);
+            let r_dst = self.procs[tidx].heap.import_term(&scratch, r_mid);
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_EXIT_SIG));
+            tup.push(Term::Pid(from_pid));
+            tup.push(r_dst);
+            let msg = self.procs[tidx].heap.alloc_tuple(tup);
+            self.procs[tidx].mailbox.enqueue(msg);
+            match self.procs[tidx].status {
+                ProcStatus::Waiting => {
+                    self.procs[tidx].status = ProcStatus::Runnable;
+                    self.run_queue.push(tidx);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if !is_normal || from_pid == target_pid {
+            let mut scratch = crate::heap::Heap::new();
+            let r_mid = scratch.import_term(&self.procs[src_idx].heap, reason);
+            let r_dst = self.procs[tidx].heap.import_term(&scratch, r_mid);
+            self.exit_process(tidx, r_dst);
+        }
+    }
+
+    /// Raises an Erlang exception `(class, reason)` on process `pidx`, unwinding to
+    /// the nearest `try` or `catch` handler, or terminating the process if uncaught.
+    fn raise_exception(&mut self, pidx: usize, class: AtomId, reason: Term) {
+        let mfa = self.procs[pidx].current_mfa;
+        self.procs[pidx].stacktrace.clear();
+        self.procs[pidx].stacktrace.push(mfa);
+        self.procs[pidx].exc_class = class;
+        self.procs[pidx].exc_reason = reason;
+
+        if let Some(entry) = self.procs[pidx].catches.pop() {
+            self.procs[pidx].frames.truncate(entry.frame_depth);
+            self.procs[pidx].y_stack.truncate(entry.y_depth);
+            self.procs[pidx].pc = entry.handler_pos;
+            if entry.is_try {
+                // OTP BEAM try_case convention: x(0)=Class, x(1)=Reason, x(2)=RawStacktrace
+                self.procs[pidx].x_regs[0] = Term::Atom(class);
+                self.procs[pidx].x_regs[1] = reason;
+                self.procs[pidx].x_regs[2] = Term::Nil;
+            } else {
+                // Legacy `catch`: x(0)=None sentinel, x(1)=Class, x(2)=Reason (handled by catch_end)
+                self.procs[pidx].x_regs[0] = Term::None;
+                self.procs[pidx].x_regs[1] = Term::Atom(class);
+                self.procs[pidx].x_regs[2] = reason;
+            }
+            return;
+        }
+        // Uncaught exception terminates the process!
+        let exit_val = if class == ATOM_THROW {
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(self.atoms.intern(b"nocatch")));
+            tup.push(reason);
+            self.procs[pidx].heap.alloc_tuple(tup)
+        } else {
+            reason
+        };
+        self.exit_process(pidx, exit_val);
+    }
+
+    fn jump_label(&mut self, pidx: usize, mod_id: usize, lbl_op: &Operand) -> bool {
+        let lbl = match lbl_op {
+            Operand::Label(l) => *l,
+            Operand::U(l) => *l as usize,
+            _ => 0,
+        };
+        if lbl == 0 {
+            return false;
+        }
+        if let Some(m) = self.code.get_mod(mod_id) {
+            if let Some(ip) = m.label_ip(lbl) {
+                self.procs[pidx].pc = CodePos { mod_id, ip };
+                return true;
+            }
+        }
+        false
+    }
+
+    fn call_mfa(&mut self, pidx: usize, mod_atom: AtomId, fun_atom: AtomId, arity: usize, is_tail: bool) {
+        if self.procs[pidx].reductions > 0 {
+            self.procs[pidx].reductions -= 1;
+        }
+        self.procs[pidx].total_reductions += 1;
+
+        // 0. Special control-flow BIFs: erlang:apply/2 and erlang:apply/3
+        if mod_atom == ATOM_ERLANG && bytes_eq(self.atoms.get_bytes(fun_atom), b"apply") {
+            if arity == 3 {
+                let m = match self.procs[pidx].x_regs[0] {
+                    Term::Atom(a) => a,
+                    _ => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG)); return; }
+                };
+                let f = match self.procs[pidx].x_regs[1] {
+                    Term::Atom(a) => a,
+                    _ => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG)); return; }
+                };
+                let arg_vec = match list_to_vec(&self.procs[pidx].heap, self.procs[pidx].x_regs[2]) {
+                    Some(v) => v,
+                    None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG)); return; }
+                };
+                let mut k: usize = 0;
+                while k < arg_vec.len() {
+                    self.procs[pidx].x_regs[k] = arg_vec[k];
+                    k += 1;
+                }
+                self.call_mfa(pidx, m, f, arg_vec.len(), is_tail);
+                return;
+            }
+            if arity == 2 {
+                let fun_term = self.procs[pidx].x_regs[0];
+                let arg_vec = match list_to_vec(&self.procs[pidx].heap, self.procs[pidx].x_regs[1]) {
+                    Some(v) => v,
+                    None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG)); return; }
+                };
+                let fun_info = match fun_term {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Fun(f)) => {
+                            let mut env_copy = Vec::new();
+                            let mut ei: usize = 0;
+                            while ei < f.env.len() { env_copy.push(f.env[ei]); ei += 1; }
+                            Some((f.is_export, f.mod_atom, f.fun_atom, f.fun_idx, f.arity, env_copy))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (is_export, fm, ff, fidx, exp_arity, env_copy) = match fun_info {
+                    Some(v) => v,
+                    None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADFUN)); return; }
+                };
+                if exp_arity != arg_vec.len() {
+                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARITY));
+                    return;
+                }
+                let mut k: usize = 0;
+                while k < arg_vec.len() {
+                    self.procs[pidx].x_regs[k] = arg_vec[k];
+                    k += 1;
+                }
+                if is_export {
+                    self.call_mfa(pidx, fm, ff, exp_arity, is_tail);
+                    return;
+                }
+                let mut ei: usize = 0;
+                while ei < env_copy.len() {
+                    self.procs[pidx].x_regs[exp_arity + ei] = env_copy[ei];
+                    ei += 1;
+                }
+                let target_mod = match self.code.ensure_loaded(fm, &mut self.atoms) {
+                    Some(id) => id,
+                    None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF)); return; }
+                };
+                let target_ip = {
+                    let bm = &self.code.modules[target_mod].module;
+                    if fidx < bm.funs.len() { bm.label_ip(bm.funs[fidx].label) } else { None }
+                };
+                match target_ip {
+                    Some(ip) => {
+                        if !is_tail {
+                            self.procs[pidx].cp = Some(CodePos {
+                                mod_id: self.procs[pidx].pc.mod_id,
+                                ip: self.procs[pidx].pc.ip + 1,
+                            });
+                        }
+                        self.procs[pidx].pc = CodePos { mod_id: target_mod, ip };
+                    }
+                    None => self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF)),
+                }
+                return;
+            }
+        }
+
+        // 1. Check built-in BIFs FIRST (exact BEAM semantics for erlang:*, lists:reverse/2, maps:*, etc.)!
+        let mut args: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < arity {
+            args.push(self.procs[pidx].x_regs[i]);
+            i += 1;
+        }
+        match self.dispatch_bif(pidx, mod_atom, fun_atom, args.as_slice()) {
+            BifResult::Ok(res) => {
+                self.procs[pidx].x_regs[0] = res;
+                if is_tail {
+                    self.do_return(pidx);
+                } else {
+                    self.procs[pidx].pc.ip += 1;
+                }
+                return;
+            }
+            BifResult::Err(err_atom) => {
+                if err_atom != u32::MAX {
+                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(err_atom));
+                }
+                return;
+            }
+            BifResult::NotFound => {}
+        }
+
+        // 2. Look up loaded / auto-loaded BEAM module export!
+        let mod_id = match self.code.ensure_loaded(mod_atom, &mut self.atoms) {
+            Some(id) => id,
+            None => {
+                self.last_unhandled_bif_mod = mod_atom;
+                self.last_unhandled_bif_fun = fun_atom;
+                self.last_unhandled_bif_arity = arity;
+                self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF));
+                return;
+            }
+        };
+        let target_ip = match self.code.get_mod(mod_id) {
+            Some(m) => m.find_export(fun_atom, arity),
+            None => None,
+        };
+        match target_ip {
+            Some(ip) => {
+                if !is_tail {
+                    self.procs[pidx].cp = Some(CodePos {
+                        mod_id: self.procs[pidx].pc.mod_id,
+                        ip: self.procs[pidx].pc.ip + 1,
+                    });
+                }
+                self.procs[pidx].current_mfa = StackTraceEntry { mod_atom, fun_atom, arity };
+                self.procs[pidx].pc = CodePos { mod_id, ip };
+            }
+            None => {
+                self.last_unhandled_bif_mod = mod_atom;
+                self.last_unhandled_bif_fun = fun_atom;
+                self.last_unhandled_bif_arity = arity;
+                self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF));
+            }
+        }
+    }
+
+    fn do_return(&mut self, pidx: usize) {
+        if let Some(ret) = self.procs[pidx].cp {
+            self.procs[pidx].cp = None;
+            self.procs[pidx].pc = ret;
+        } else {
+            // Top-level return: process exits normally with return value in x(0)!
+            let ret_val = self.procs[pidx].x_regs[0];
+            self.procs[pidx].exit_reason = ret_val;
+            self.exit_process(pidx, Term::Atom(ATOM_NORMAL));
+            // Keep return value accessible in x(0) for CLI runner.
+            self.procs[pidx].x_regs[0] = ret_val;
+        }
+    }
+
+    /// Dispatches all BIFs (pure guard/math/data BIFs + stateful VM/process/ETS/code BIFs).
+    fn dispatch_bif(&mut self, pidx: usize, mod_atom: AtomId, fun_atom: AtomId, args: &[Term]) -> BifResult {
+        let mbytes = crate::atom::copy_bytes(self.atoms.get_bytes(mod_atom));
+        let fbytes = crate::atom::copy_bytes(self.atoms.get_bytes(fun_atom));
+        let m = mbytes.as_slice();
+        let f = fbytes.as_slice();
+
+        if mod_atom == ATOM_ERLANG || bytes_eq(m, b"erlang") {
+            let r1 = dispatch_erlang_guard_bif(&mut self.procs[pidx].heap, &self.atoms, f, args);
+            match r1 { BifResult::NotFound => {} other => return other }
+            let r2 = dispatch_erlang_data_bif(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r2 { BifResult::NotFound => {} other => return other }
+            return self.dispatch_erlang_runtime_bif(pidx, f, args);
+        }
+        if mod_atom == ATOM_LISTS || bytes_eq(m, b"lists") {
+            return dispatch_lists_bif(&mut self.procs[pidx].heap, &self.atoms, f, args);
+        }
+        if mod_atom == ATOM_MAPS || bytes_eq(m, b"maps") {
+            return dispatch_maps_bif(&mut self.procs[pidx].heap, &self.atoms, f, args);
+        }
+        if mod_atom == ATOM_MATH || bytes_eq(m, b"math") {
+            return dispatch_math_bif(&mut self.procs[pidx].heap, f, args);
+        }
+        if mod_atom == ATOM_BINARY || bytes_eq(m, b"binary") {
+            return dispatch_binary_bif(&mut self.procs[pidx].heap, f, args);
+        }
+        if mod_atom == ATOM_ETS || bytes_eq(m, b"ets") {
+            return self.dispatch_ets_bif(pidx, f, args);
+        }
+        if bytes_eq(m, b"code") {
+            return self.dispatch_code_bif(pidx, f, args);
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_erlang_runtime_bif(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() {
+            if bytes_eq(f, b"self") { return BifResult::Ok(Term::Pid(self.procs[pidx].pid)); }
+            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(ATOM_NONODE)); }
+            if bytes_eq(f, b"make_ref") {
+                let r = self.next_ref;
+                self.next_ref += 1;
+                return BifResult::Ok(Term::Ref(r));
+            }
+            if bytes_eq(f, b"monotonic_time") { return BifResult::Ok(Term::Small(self.ticks as i64)); }
+            if bytes_eq(f, b"unique_integer") {
+                let u = self.unique_seq;
+                self.unique_seq += 1;
+                return BifResult::Ok(Term::Small(u));
+            }
+            if bytes_eq(f, b"get") {
+                let mut pairs = Vec::new();
+                let mut i: usize = 0;
+                while i < self.procs[pidx].dict.len() {
+                    let mut tup = Vec::new();
+                    tup.push(self.procs[pidx].dict[i].0);
+                    tup.push(self.procs[pidx].dict[i].1);
+                    pairs.push(self.procs[pidx].heap.alloc_tuple(tup));
+                    i += 1;
+                }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(pairs.as_slice()));
+            }
+            if bytes_eq(f, b"registered") {
+                let mut ns = Vec::new();
+                let mut i: usize = 0;
+                while i < self.registry.len() { ns.push(Term::Atom(self.registry[i].name)); i += 1; }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(ns.as_slice()));
+            }
+            if bytes_eq(f, b"processes") {
+                let mut ps = Vec::new();
+                let mut i: usize = 0;
+                while i < self.procs.len() {
+                    match self.procs[i].status {
+                        ProcStatus::Exited => {}
+                        _ => ps.push(Term::Pid(self.procs[i].pid)),
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(ps.as_slice()));
+            }
+        }
+        if args.len() == 1 {
+            if bytes_eq(f, b"error") || bytes_eq(f, b"nif_error") {
+                self.raise_exception(pidx, ATOM_ERROR, args[0]);
+                return BifResult::Err(u32::MAX);
+            }
+            if bytes_eq(f, b"throw") {
+                self.raise_exception(pidx, ATOM_THROW, args[0]);
+                return BifResult::Err(u32::MAX);
+            }
+            if bytes_eq(f, b"exit") {
+                self.raise_exception(pidx, ATOM_EXIT, args[0]);
+                return BifResult::Err(u32::MAX);
+            }
+            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(ATOM_NONODE)); }
+            if bytes_eq(f, b"monotonic_time") { return BifResult::Ok(Term::Small(self.ticks as i64)); }
+            if bytes_eq(f, b"unique_integer") {
+                let u = self.unique_seq;
+                self.unique_seq += 1;
+                return BifResult::Ok(Term::Small(u));
+            }
+            if bytes_eq(f, b"get") {
+                let mut i: usize = 0;
+                while i < self.procs[pidx].dict.len() {
+                    if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].0, args[0]) {
+                        return BifResult::Ok(self.procs[pidx].dict[i].1);
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            }
+            if bytes_eq(f, b"erase") {
+                let mut i: usize = 0;
+                while i < self.procs[pidx].dict.len() {
+                    if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].0, args[0]) {
+                        let old = self.procs[pidx].dict.remove(i).1;
+                        return BifResult::Ok(old);
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            }
+            if bytes_eq(f, b"is_process_alive") {
+                let p = match args[0] { Term::Pid(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+                let alive = match self.find_proc_idx(p) {
+                    Some(idx) => match self.procs[idx].status { ProcStatus::Exited => false, _ => true },
+                    None => false,
+                };
+                return BifResult::Ok(bool_term(alive));
+            }
+            if bytes_eq(f, b"whereis") {
+                let name = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+                let mut i: usize = 0;
+                while i < self.registry.len() {
+                    if self.registry[i].name == name {
+                        return BifResult::Ok(Term::Pid(self.registry[i].pid));
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            }
+            if bytes_eq(f, b"unregister") {
+                let name = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+                let mut i: usize = 0;
+                while i < self.registry.len() {
+                    if self.registry[i].name == name {
+                        let _ = self.registry.remove(i);
+                        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                    }
+                    i += 1;
+                }
+                return BifResult::Err(ATOM_BADARG);
+            }
+            if bytes_eq(f, b"link") {
+                let target = match args[0] { Term::Pid(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+                let me = self.procs[pidx].pid;
+                if target != me {
+                    if let Some(ti) = self.find_proc_idx(target) {
+                        match self.procs[ti].status {
+                            ProcStatus::Exited => {
+                                self.deliver_exit_signal(ti, target, me, Term::Atom(ATOM_NOPROC));
+                            }
+                            _ => {
+                                self.procs[pidx].add_link(target);
+                                self.procs[ti].add_link(me);
+                            }
+                        }
+                    } else {
+                        self.deliver_exit_signal(pidx, target, me, Term::Atom(ATOM_NOPROC));
+                    }
+                }
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            if bytes_eq(f, b"unlink") {
+                let target = match args[0] { Term::Pid(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+                let me = self.procs[pidx].pid;
+                self.procs[pidx].remove_link(target);
+                if let Some(ti) = self.find_proc_idx(target) {
+                    self.procs[ti].remove_link(me);
+                }
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            if bytes_eq(f, b"demonitor") {
+                let r = match args[0] { Term::Ref(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+                let mut i: usize = 0;
+                while i < self.monitors.len() {
+                    if self.monitors[i].mon_ref == r {
+                        let _ = self.monitors.remove(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            if bytes_eq(f, b"module_loaded") {
+                let m = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+                return BifResult::Ok(bool_term(self.code.find_current(m).is_some()));
+            }
+            if bytes_eq(f, b"spawn") || bytes_eq(f, b"spawn_link") || bytes_eq(f, b"spawn_monitor") {
+                let child_idx = match self.spawn_fun(pidx, args[0]) {
+                    Some(ci) => ci,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                let child_pid = self.procs[child_idx].pid;
+                if bytes_eq(f, b"spawn_link") {
+                    let me = self.procs[pidx].pid;
+                    self.procs[pidx].add_link(child_pid);
+                    self.procs[child_idx].add_link(me);
+                }
+                if bytes_eq(f, b"spawn_monitor") {
+                    let mref = self.next_ref;
+                    self.next_ref += 1;
+                    let me = self.procs[pidx].pid;
+                    self.monitors.push(MonitorLink { mon_ref: mref, watcher: me, target: child_pid });
+                    let mut tup = Vec::new();
+                    tup.push(Term::Pid(child_pid));
+                    tup.push(Term::Ref(mref));
+                    return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+                }
+                return BifResult::Ok(Term::Pid(child_pid));
+            }
+            if bytes_eq(f, b"unique_integer") {
+                let u = self.unique_seq;
+                self.unique_seq += 1;
+                return BifResult::Ok(Term::Small(u));
+            }
+            if bytes_eq(f, b"monotonic_time") || bytes_eq(f, b"system_time") {
+                return BifResult::Ok(Term::Small(self.ticks as i64));
+            }
+        }
+        if args.len() == 2 {
+            return self.dispatch_erlang_runtime_bif2(pidx, f, args[0], args[1]);
+        }
+        if args.len() == 3 {
+            return self.dispatch_erlang_runtime_bif3(pidx, f, args[0], args[1], args[2]);
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_erlang_runtime_bif2(&mut self, pidx: usize, f: &[u8], a: Term, b: Term) -> BifResult {
+        if bytes_eq(f, b"error") || bytes_eq(f, b"nif_error") {
+            self.raise_exception(pidx, ATOM_ERROR, a);
+            return BifResult::Err(u32::MAX);
+        }
+        if bytes_eq(f, b"put") {
+            let mut i: usize = 0;
+            while i < self.procs[pidx].dict.len() {
+                if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].0, a) {
+                    let old = self.procs[pidx].dict[i].1;
+                    self.procs[pidx].dict[i].1 = b;
+                    return BifResult::Ok(old);
+                }
+                i += 1;
+            }
+            self.procs[pidx].dict.push((a, b));
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        if bytes_eq(f, b"process_flag") {
+            if let Term::Atom(ATOM_TRAP_EXIT) = a {
+                let flag = match b {
+                    Term::Atom(ATOM_TRUE) => true,
+                    Term::Atom(ATOM_FALSE) => false,
+                    _ => return BifResult::Err(ATOM_BADARG),
+                };
+                let old = self.procs[pidx].trap_exit;
+                self.procs[pidx].trap_exit = flag;
+                return BifResult::Ok(bool_term(old));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        if bytes_eq(f, b"register") {
+            let name = match a { Term::Atom(id) if id != ATOM_UNDEFINED => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let pid = match b { Term::Pid(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let alive = match self.find_proc_idx(pid) {
+                Some(i) => match self.procs[i].status { ProcStatus::Exited => false, _ => true },
+                None => false,
+            };
+            if !alive { return BifResult::Err(ATOM_BADARG); }
+            let mut i: usize = 0;
+            while i < self.registry.len() {
+                if self.registry[i].name == name || self.registry[i].pid == pid {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                i += 1;
+            }
+            self.registry.push(RegEntry { name, pid });
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"monitor") {
+            let target_pid = match b {
+                Term::Pid(p) => Some(p),
+                Term::Atom(name) => {
+                    let mut found: Option<u64> = None;
+                    let mut i: usize = 0;
+                    while i < self.registry.len() {
+                        if self.registry[i].name == name { found = Some(self.registry[i].pid); break; }
+                        i += 1;
+                    }
+                    found
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mref = self.next_ref;
+            self.next_ref += 1;
+            let watcher = self.procs[pidx].pid;
+            let alive = match target_pid {
+                Some(tp) => match self.find_proc_idx(tp) {
+                    Some(ti) => match self.procs[ti].status { ProcStatus::Exited => false, _ => true },
+                    None => false,
+                },
+                None => false,
+            };
+            if alive {
+                self.monitors.push(MonitorLink { mon_ref: mref, watcher, target: target_pid.unwrap_or(0) });
+            } else {
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(ATOM_DOWN_SIG));
+                tup.push(Term::Ref(mref));
+                tup.push(Term::Atom(ATOM_PROCESS));
+                tup.push(b);
+                tup.push(Term::Atom(ATOM_NOPROC));
+                let down = self.procs[pidx].heap.alloc_tuple(tup);
+                self.procs[pidx].mailbox.enqueue(down);
+            }
+            return BifResult::Ok(Term::Ref(mref));
+        }
+        if bytes_eq(f, b"demonitor") {
+            let r = match a { Term::Ref(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < self.monitors.len() {
+                if self.monitors[i].mon_ref == r {
+                    let _ = self.monitors.remove(i);
+                    break;
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"exit") {
+            let target = match a { Term::Pid(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let from_pid = self.procs[pidx].pid;
+            self.deliver_exit_signal(pidx, from_pid, target, b);
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"send") || bytes_eq(f, b"!") {
+            let dst_pid = match a {
+                Term::Pid(p) => Some(p),
+                Term::Atom(name) => {
+                    let mut found: Option<u64> = None;
+                    let mut i: usize = 0;
+                    while i < self.registry.len() {
+                        if self.registry[i].name == name { found = Some(self.registry[i].pid); break; }
+                        i += 1;
+                    }
+                    found
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            if let Some(dp) = dst_pid {
+                self.send_msg_from(pidx, dp, b);
+                return BifResult::Ok(b);
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_erlang_runtime_bif3(&mut self, pidx: usize, f: &[u8], a: Term, b: Term, c: Term) -> BifResult {
+        if bytes_eq(f, b"error") {
+            self.raise_exception(pidx, ATOM_ERROR, a);
+            return BifResult::Err(u32::MAX);
+        }
+        if bytes_eq(f, b"raise") {
+            let cls = match a { Term::Atom(id) => id, _ => ATOM_ERROR };
+            self.raise_exception(pidx, cls, b);
+            return BifResult::Err(u32::MAX);
+        }
+        if bytes_eq(f, b"spawn") || bytes_eq(f, b"spawn_link") || bytes_eq(f, b"spawn_monitor") {
+            let m = match a { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let fun = match b { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let arg_vec = match list_to_vec(&self.procs[pidx].heap, c) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let child_idx = match self.spawn_mfa(m, fun, arg_vec.as_slice(), Some(pidx)) {
+                Some(ci) => ci,
+                None => return BifResult::Err(ATOM_UNDEF),
+            };
+            let child_pid = self.procs[child_idx].pid;
+            if bytes_eq(f, b"spawn_link") {
+                let me = self.procs[pidx].pid;
+                self.procs[pidx].add_link(child_pid);
+                self.procs[child_idx].add_link(me);
+            }
+            if bytes_eq(f, b"spawn_monitor") {
+                let mref = self.next_ref;
+                self.next_ref += 1;
+                let me = self.procs[pidx].pid;
+                self.monitors.push(MonitorLink { mon_ref: mref, watcher: me, target: child_pid });
+                let mut tup = Vec::new();
+                tup.push(Term::Pid(child_pid));
+                tup.push(Term::Ref(mref));
+                return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+            }
+            return BifResult::Ok(Term::Pid(child_pid));
+        }
+        if bytes_eq(f, b"function_exported") {
+            let m = match a { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let fun = match b { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let ar = match c { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let ok = match self.code.find_current(m) {
+                Some(mid) => match self.code.get_mod(mid) {
+                    Some(bm) => bm.find_export(fun, ar).is_some(),
+                    None => false,
+                },
+                None => false,
+            };
+            return BifResult::Ok(bool_term(ok));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_ets_bif(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 2 && bytes_eq(f, b"new") {
+            let name = match args[0] { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let opts = match list_to_vec(&self.procs[pidx].heap, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut kind = EtsType::Set;
+            let mut named = false;
+            let mut keypos: usize = 1;
+            let mut i: usize = 0;
+            while i < opts.len() {
+                match opts[i] {
+                    Term::Atom(a) => {
+                        let s = self.atoms.get_bytes(a);
+                        if bytes_eq(s, b"set") { kind = EtsType::Set; }
+                        else if bytes_eq(s, b"ordered_set") { kind = EtsType::OrderedSet; }
+                        else if bytes_eq(s, b"bag") { kind = EtsType::Bag; }
+                        else if bytes_eq(s, b"duplicate_bag") { kind = EtsType::DuplicateBag; }
+                        else if bytes_eq(s, b"named_table") { named = true; }
+                    }
+                    Term::Boxed(idx) => {
+                        if let Some(HeapObj::Tuple(es)) = self.procs[pidx].heap.get(idx) {
+                            if es.len() == 2 {
+                                if let (Term::Atom(k), Term::Small(pos)) = (es[0], es[1]) {
+                                    if bytes_eq(self.atoms.get_bytes(k), b"keypos") && pos >= 1 {
+                                        keypos = pos as usize;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let owner = self.procs[pidx].pid;
+            return match self.ets.create_table(name, named, owner, kind, keypos) {
+                Some(tid) => BifResult::Ok(if named { Term::Atom(name) } else { Term::Ref(tid) }),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 2 && (bytes_eq(f, b"insert") || bytes_eq(f, b"insert_new")) {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let only_new = bytes_eq(f, b"insert_new");
+            let ok = if is_list(&self.procs[pidx].heap, args[1]) {
+                let rows = match list_to_vec(&self.procs[pidx].heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let mut all_ok = true;
+                let mut i: usize = 0;
+                while i < rows.len() {
+                    if !self.ets.tables[ti].insert_row(&self.procs[pidx].heap, &self.atoms, rows[i], only_new) {
+                        all_ok = false;
+                    }
+                    i += 1;
+                }
+                all_ok
+            } else {
+                self.ets.tables[ti].insert_row(&self.procs[pidx].heap, &self.atoms, args[1], only_new)
+            };
+            return BifResult::Ok(bool_term(ok));
+        }
+        if args.len() == 2 && bytes_eq(f, b"lookup") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let res = self.ets.tables[ti].lookup(&mut self.procs[pidx].heap, &self.atoms, args[1]);
+            return BifResult::Ok(res);
+        }
+        if args.len() == 2 && bytes_eq(f, b"member") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let res = self.ets.tables[ti].lookup(&mut self.procs[pidx].heap, &self.atoms, args[1]);
+            let found = match res { Term::Nil => false, _ => true };
+            return BifResult::Ok(bool_term(found));
+        }
+        if args.len() == 1 && bytes_eq(f, b"tab2list") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let res = self.ets.tables[ti].tab2list(&mut self.procs[pidx].heap);
+            return BifResult::Ok(res);
+        }
+        if args.len() == 1 && bytes_eq(f, b"delete") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            self.ets.tables[ti].alive = false;
+            self.ets.tables[ti].rows.clear();
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && bytes_eq(f, b"delete") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            self.ets.tables[ti].delete_key(&self.procs[pidx].heap, &self.atoms, args[1]);
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_code_bif(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 1 && bytes_eq(f, b"soft_purge") {
+            let m = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+            let ok = self.code.soft_purge(m, self.procs.as_slice());
+            return BifResult::Ok(bool_term(ok));
+        }
+        if args.len() == 1 && bytes_eq(f, b"purge") {
+            let m = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+            let killed = self.code.purge(m, self.procs.as_mut_slice());
+            return BifResult::Ok(bool_term(killed));
+        }
+        if args.len() == 1 && bytes_eq(f, b"ensure_loaded") {
+            let m = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+            return match self.code.ensure_loaded(m, &mut self.atoms) {
+                Some(_) => {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(self.atoms.intern(b"module")));
+                    tup.push(Term::Atom(m));
+                    BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup))
+                }
+                None => {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(ATOM_ERROR));
+                    tup.push(Term::Atom(self.atoms.intern(b"nofile")));
+                    BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup))
+                }
+            };
+        }
+        BifResult::NotFound
+    }
+
+    /// Executes a single BEAM instruction on process `pidx` (verbatim to `beam_emu.c`).
+    fn step_process(&mut self, pidx: usize) {
+        let pos = self.procs[pidx].pc;
+        let op = match self.code.get_mod(pos.mod_id) {
+            Some(bm) if pos.ip < bm.code.len() => bm.code[pos.ip].opcode,
+            _ => {
+                self.exit_process(pidx, Term::Atom(ATOM_UNDEF));
+                return;
+            }
+        };
+
+        // Fast no-ops: label (1), line (153), executable_line (183), debug_line (184), on_load (149), nif_start (179)
+        if op == 1 || op == 153 || op == 183 || op == 184 || op == 149 || op == 179 {
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 2 {
+            // func_info Mod, Fun, Arity -> reached only on function_clause failure!
+            self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_FUNCTION_CLAUSE));
+            return;
+        }
+        if op == 3 {
+            // int_code_end
+            self.exit_process(pidx, Term::Atom(ATOM_NORMAL));
+            return;
+        }
+        if op <= 26 || op == 61 || op == 78 || op == 112 || op == 113 || op == 136 || op == 150 || op == 151 || (op >= 172 && op <= 176) {
+            self.exec_control_and_recv(pidx, pos, op);
+            return;
+        }
+        if (op >= 39 && op <= 60) || op == 77 || op == 114 || op == 115 || op == 129 || (op >= 156 && op <= 159) {
+            self.exec_tests(pidx, pos, op);
+            return;
+        }
+        if op == 64 || op == 65 || op == 66 || op == 67 || op == 69 || op == 128 || op == 154 || op == 155 || op == 162 || op == 163 || op == 164 || op == 169 || op == 181 {
+            self.exec_data(pidx, pos, op);
+            return;
+        }
+        if op == 75 || op == 103 || op == 171 || op == 178 {
+            self.exec_funs(pidx, pos, op);
+            return;
+        }
+        if op == 62 || op == 63 || (op >= 72 && op <= 74) || (op >= 104 && op <= 108) || op == 160 || op == 161 || op == 180 {
+            self.exec_exceptions(pidx, pos, op);
+            return;
+        }
+        if op == 124 || op == 125 || op == 152 || op == 185 {
+            self.exec_bifs(pidx, pos, op);
+            return;
+        }
+        if op >= 94 && op <= 102 {
+            self.exec_float(pidx, pos, op);
+            return;
+        }
+        if (op >= 117 && op <= 121) || op == 130 || op == 131 || op == 132 || op == 133 || (op >= 138 && op <= 143) || op == 165 || op == 166 || op == 167 || op == 168 || op == 170 || op == 177 || op == 182 {
+            self.exec_bs_ops(pidx, pos, op);
+            return;
+        }
+
+        // Unimplemented opcode -> record exact opcode number & raise undef cleanly!
+        self.last_unhandled_op = op;
+        self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF));
+    }
+
+    fn exec_control_and_recv(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        if op == 4 || op == 5 || op == 6 {
+            // call(4), call_last(5), call_only(6)
+            let lbl_ip = {
+                let bm = &self.code.modules[pos.mod_id].module;
+                let lbl = match &bm.code[pos.ip].args[1] { Operand::Label(l) => *l, Operand::U(l) => *l as usize, _ => 0 };
+                bm.label_ip(lbl)
+            };
+            if op == 5 {
+                let dealloc = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[2] { Operand::U(n) => *n as usize, _ => 0 };
+                self.procs[pidx].pop_frame(dealloc);
+            } else if op == 4 {
+                self.procs[pidx].cp = Some(CodePos { mod_id: pos.mod_id, ip: pos.ip + 1 });
+            }
+            if self.procs[pidx].reductions > 0 { self.procs[pidx].reductions -= 1; }
+            self.procs[pidx].total_reductions += 1;
+            if let Some(ip) = lbl_ip {
+                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+            } else {
+                self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF));
+            }
+            return;
+        }
+        if op == 7 || op == 8 || op == 78 {
+            // call_ext(7), call_ext_last(8), call_ext_only(78)
+            let (m_atom, f_atom, arity, dealloc) = {
+                let bm = &self.code.modules[pos.mod_id].module;
+                let imp_idx = match &bm.code[pos.ip].args[1] { Operand::U(u) => *u as usize, _ => 0 };
+                let imp = bm.imports[imp_idx];
+                let d = if op == 8 {
+                    match &bm.code[pos.ip].args[2] { Operand::U(u) => *u as usize, _ => 0 }
+                } else { 0 };
+                (imp.mod_atom, imp.fun_atom, imp.arity, d)
+            };
+            if op == 8 {
+                self.procs[pidx].pop_frame(dealloc);
+            }
+            self.call_mfa(pidx, m_atom, f_atom, arity, op == 8 || op == 78);
+            return;
+        }
+        if op == 9 || op == 10 || op == 11 {
+            self.exec_bifs(pidx, pos, op);
+            return;
+        }
+        if op == 12 || op == 13 || op == 14 || op == 15 {
+            // allocate(12), allocate_heap(13), allocate_zero(14), allocate_heap_zero(15)
+            let need = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::U(n) => *n as usize, _ => 0 };
+            self.procs[pidx].push_frame(need);
+            if op == 14 || op == 15 {
+                let mut i: usize = 0;
+                while i < need { self.procs[pidx].set_y(i, Term::Nil); i += 1; }
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 16 {
+            // test_heap -> dynamic Vec heap grows on demand
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 17 {
+            // init Y
+            let dst_y = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Y(y) => *y, _ => 0 };
+            self.procs[pidx].set_y(dst_y, Term::Nil);
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 172 {
+            // init_yregs List
+            let mut ys = Vec::new();
+            if let Operand::List(items) = &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] {
+                let mut i: usize = 0;
+                while i < items.len() {
+                    if let Operand::Y(y) = &items[i] { ys.push(*y); }
+                    i += 1;
+                }
+            }
+            let mut k: usize = 0;
+            while k < ys.len() { self.procs[pidx].set_y(ys[k], Term::Nil); k += 1; }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 18 {
+            // deallocate N
+            let n = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::U(u) => *u as usize, _ => 0 };
+            self.procs[pidx].pop_frame(n);
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 136 {
+            // trim N, Remaining
+            let n = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::U(u) => *u as usize, _ => 0 };
+            self.procs[pidx].trim_y(n);
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 19 {
+            // return
+            self.do_return(pidx);
+            return;
+        }
+        if op == 61 {
+            // jump Label
+            let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+            if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+            }
+            return;
+        }
+        if op == 112 || op == 113 {
+            // apply(112) Arity, apply_last(113) Arity Dealloc -> x(Arity)=Mod, x(Arity+1)=Fun
+            let arity = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::U(u) => *u as usize, _ => 0 };
+            if op == 113 {
+                let d = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[1] { Operand::U(u) => *u as usize, _ => 0 };
+                self.procs[pidx].pop_frame(d);
+            }
+            let m = match self.procs[pidx].x_regs[arity] { Term::Atom(a) => a, _ => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG)); return; } };
+            let f = match self.procs[pidx].x_regs[arity + 1] { Term::Atom(a) => a, _ => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG)); return; } };
+            self.call_mfa(pidx, m, f, arity, op == 113);
+            return;
+        }
+        // Concurrency & selective receive opcodes
+        if op == 20 {
+            // send: x(0)=Dest, x(1)=Msg -> x(0)=Msg
+            let dest = self.procs[pidx].x_regs[0];
+            let msg = self.procs[pidx].x_regs[1];
+            match self.dispatch_erlang_runtime_bif2(pidx, b"send", dest, msg) {
+                BifResult::Ok(v) => {
+                    self.procs[pidx].x_regs[0] = v;
+                    self.procs[pidx].pc.ip += 1;
+                }
+                BifResult::Err(e) => self.raise_exception(pidx, ATOM_ERROR, Term::Atom(e)),
+                BifResult::NotFound => self.procs[pidx].pc.ip += 1,
+            }
+            return;
+        }
+        if op == 21 {
+            // remove_message
+            let _ = self.procs[pidx].mailbox.remove_current();
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 22 {
+            // timeout
+            self.procs[pidx].mailbox.reset_save();
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 23 {
+            // loop_rec Fail, Dst
+            if let Some(msg) = self.procs[pidx].mailbox.peek_current() {
+                let bm = &self.code.modules[pos.mod_id].module;
+                write_operand(&mut self.procs[pidx], &bm.code[pos.ip].args[1], msg);
+                self.procs[pidx].pc.ip += 1;
+            } else {
+                let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+                if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                    self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                }
+            }
+            return;
+        }
+        if op == 24 {
+            // loop_rec_end Label
+            self.procs[pidx].mailbox.advance_save();
+            let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+            if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+            }
+            return;
+        }
+        if op == 25 {
+            // wait Label
+            let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+            if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+            }
+            self.procs[pidx].status = ProcStatus::Waiting;
+            self.procs[pidx].wait_deadline = None;
+            return;
+        }
+        if op == 26 {
+            // wait_timeout Label, Time
+            let t_val = resolve_operand(&mut self.procs[pidx], &self.code.modules[pos.mod_id].module, &self.code.modules[pos.mod_id].module.code[pos.ip].args[1]);
+            match t_val {
+                Term::Small(0) => {
+                    // Immediate timeout -> fall through to `timeout` instruction!
+                    self.procs[pidx].pc.ip += 1;
+                }
+                Term::Small(ms) if ms > 0 => {
+                    let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+                    if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                        self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                    }
+                    self.procs[pidx].status = ProcStatus::Waiting;
+                    self.procs[pidx].wait_deadline = Some(self.ticks + (ms as u64));
+                }
+                _ => {
+                    // `infinity`
+                    let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+                    if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                        self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                    }
+                    self.procs[pidx].status = ProcStatus::Waiting;
+                    self.procs[pidx].wait_deadline = None;
+                }
+            }
+            return;
+        }
+        // Recv marker opcodes (150, 151, 173..176)
+        if op == 175 {
+            // recv_marker_reserve Dst -> create unique marker ref
+            let r = self.next_ref;
+            self.next_ref += 1;
+            self.procs[pidx].mailbox.bind_marker(r);
+            let bm = &self.code.modules[pos.mod_id].module;
+            write_operand(&mut self.procs[pidx], &bm.code[pos.ip].args[0], Term::Ref(r));
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 173 {
+            // recv_marker_bind Marker, Ref
+            let bm = &self.code.modules[pos.mod_id].module;
+            let ref_t = resolve_operand(&mut self.procs[pidx], bm, &bm.code[pos.ip].args[1]);
+            if let Term::Ref(r) = ref_t {
+                self.procs[pidx].mailbox.bind_marker(r);
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 176 {
+            // recv_marker_use Ref
+            let bm = &self.code.modules[pos.mod_id].module;
+            let ref_t = resolve_operand(&mut self.procs[pidx], bm, &bm.code[pos.ip].args[0]);
+            if let Term::Ref(r) = ref_t {
+                self.procs[pidx].mailbox.use_marker(r);
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 174 {
+            // recv_marker_clear Ref
+            let bm = &self.code.modules[pos.mod_id].module;
+            let ref_t = resolve_operand(&mut self.procs[pidx], bm, &bm.code[pos.ip].args[0]);
+            if let Term::Ref(r) = ref_t {
+                self.procs[pidx].mailbox.clear_marker(r);
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        self.procs[pidx].pc.ip += 1;
+    }
+
+    fn exec_bifs(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        let (fail_lbl, imp_idx, arg_start, dst_idx) = if op == 9 {
+            (0usize, 0usize, 2usize, 1usize)
+        } else if op == 10 {
+            (1usize, 1usize, 2usize, 3usize)
+        } else if op == 11 {
+            (1usize, 1usize, 2usize, 4usize)
+        } else if op == 185 {
+            (1usize, 1usize, 2usize, 5usize)
+        } else if op == 124 {
+            (1usize, 2usize, 3usize, 4usize)
+        } else if op == 125 {
+            (1usize, 2usize, 3usize, 5usize)
+        } else {
+            // gc_bif3 (152)
+            (1usize, 2usize, 3usize, 6usize)
+        };
+        let (fail_target, m_atom, f_atom, args) = {
+            let bm = &self.code.modules[pos.mod_id].module;
+            let instr = &bm.code[pos.ip];
+            let fl = if fail_lbl == 0 {
+                0
+            } else {
+                match &instr.args[0] { Operand::Label(l) => *l, _ => 0 }
+            };
+            let ii = match &instr.args[imp_idx] { Operand::U(u) => *u as usize, _ => 0 };
+            let imp = bm.imports[ii];
+            let mut av = Vec::new();
+            let mut k = arg_start;
+            while k < dst_idx {
+                av.push(resolve_operand(&mut self.procs[pidx], bm, &instr.args[k]));
+                k += 1;
+            }
+            (fl, imp.mod_atom, imp.fun_atom, av)
+        };
+
+        match self.dispatch_bif(pidx, m_atom, f_atom, args.as_slice()) {
+            BifResult::Ok(res) => {
+                let bm = &self.code.modules[pos.mod_id].module;
+                write_operand(&mut self.procs[pidx], &bm.code[pos.ip].args[dst_idx], res);
+                self.procs[pidx].pc.ip += 1;
+            }
+            BifResult::Err(err_atom) => {
+                if fail_target != 0 {
+                    if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(fail_target) {
+                        self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                        return;
+                    }
+                }
+                if err_atom != u32::MAX {
+                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(err_atom));
+                }
+            }
+            BifResult::NotFound => {
+                self.last_unhandled_bif_mod = m_atom;
+                self.last_unhandled_bif_fun = f_atom;
+                self.last_unhandled_bif_arity = args.len();
+                if fail_target != 0 {
+                    if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(fail_target) {
+                        self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                        return;
+                    }
+                }
+                self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF));
+            }
+        }
+    }
+
+    fn exec_tests(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        let bm = &self.code.modules[pos.mod_id].module;
+        let instr = &bm.code[pos.ip];
+
+        if op == 59 {
+            // select_val Src, Fail, List(val1, lbl1, val2, lbl2, ...)
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            if let Operand::List(pairs) = &instr.args[2] {
+                let mut i: usize = 0;
+                while i + 1 < pairs.len() {
+                    let cand = resolve_operand(&mut self.procs[pidx], bm, &pairs[i]);
+                    if term_eq_exact(&self.procs[pidx].heap, &self.atoms, src, cand) {
+                        let lbl = match &pairs[i + 1] { Operand::Label(l) => *l, _ => 0 };
+                        if let Some(ip) = bm.label_ip(lbl) {
+                            self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                            return;
+                        }
+                    }
+                    i += 2;
+                }
+            }
+            let fail = match &instr.args[1] { Operand::Label(l) => *l, _ => 0 };
+            if let Some(ip) = bm.label_ip(fail) { self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip }; }
+            return;
+        }
+        if op == 60 {
+            // select_tuple_arity Src, Fail, List(arity1, lbl1, ...)
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let arity_opt = match src {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) => Some(es.len() as u64),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(ar) = arity_opt {
+                if let Operand::List(pairs) = &instr.args[2] {
+                    let mut i: usize = 0;
+                    while i + 1 < pairs.len() {
+                        let cand = match &pairs[i] { Operand::U(u) => *u, Operand::Int(n) => *n as u64, _ => u64::MAX };
+                        if cand == ar {
+                            let lbl = match &pairs[i + 1] { Operand::Label(l) => *l, _ => 0 };
+                            if let Some(ip) = bm.label_ip(lbl) {
+                                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                                return;
+                            }
+                        }
+                        i += 2;
+                    }
+                }
+            }
+            let fail = match &instr.args[1] { Operand::Label(l) => *l, _ => 0 };
+            if let Some(ip) = bm.label_ip(fail) { self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip }; }
+            return;
+        }
+        if op == 157 {
+            // has_map_fields Fail, Src, Keys(List)
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            let mut ok = false;
+            if let Term::Boxed(idx) = src {
+                if let Some(HeapObj::Map(pairs)) = self.procs[pidx].heap.get(idx) {
+                    let mut copy_p = Vec::new();
+                    let mut pi: usize = 0;
+                    while pi < pairs.len() { copy_p.push(pairs[pi]); pi += 1; }
+                    ok = true;
+                    if let Operand::List(keys) = &instr.args[2] {
+                        let mut ki: usize = 0;
+                        while ki < keys.len() {
+                            let k = resolve_operand(&mut self.procs[pidx], bm, &keys[ki]);
+                            if map_find(&self.procs[pidx].heap, &self.atoms, copy_p.as_slice(), k).is_none() {
+                                ok = false;
+                                break;
+                            }
+                            ki += 1;
+                        }
+                    }
+                }
+            }
+            self.branch_test(pidx, pos, ok);
+            return;
+        }
+        if op == 158 {
+            // get_map_elements Fail, Src, List(k1, dst1, ...)
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            let pairs_opt = match src {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Map(p)) => {
+                        let mut v = Vec::new();
+                        let mut i: usize = 0;
+                        while i < p.len() { v.push(p[i]); i += 1; }
+                        Some(v)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            let pairs = match pairs_opt {
+                Some(v) => v,
+                None => { self.branch_test(pidx, pos, false); return; }
+            };
+            let mut vals: Vec<Term> = Vec::new();
+            let mut ok = true;
+            if let Operand::List(items) = &instr.args[2] {
+                let mut i: usize = 0;
+                while i + 1 < items.len() {
+                    let k = resolve_operand(&mut self.procs[pidx], bm, &items[i]);
+                    match map_find(&self.procs[pidx].heap, &self.atoms, pairs.as_slice(), k) {
+                        Some(v) => vals.push(v),
+                        None => { ok = false; break; }
+                    }
+                    i += 2;
+                }
+                if ok {
+                    let mut j: usize = 0;
+                    while j * 2 + 1 < items.len() {
+                        write_operand(&mut self.procs[pidx], &items[j * 2 + 1], vals[j]);
+                        j += 1;
+                    }
+                }
+            }
+            self.branch_test(pidx, pos, ok);
+            return;
+        }
+
+        let a = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+        let passed: bool = if op >= 39 && op <= 44 {
+            let b = resolve_operand(&mut self.procs[pidx], bm, &instr.args[2]);
+            let c = term_cmp(&self.procs[pidx].heap, &self.atoms, a, b, op == 43 || op == 44);
+            if op == 39 { c < 0 }
+            else if op == 40 { c >= 0 }
+            else if op == 41 || op == 43 { c == 0 }
+            else { c != 0 }
+        } else if op == 45 { is_integer(&self.procs[pidx].heap, a) }
+        else if op == 46 { is_float(&self.procs[pidx].heap, a) }
+        else if op == 47 { is_number(&self.procs[pidx].heap, a) }
+        else if op == 48 { matches_atom(a) }
+        else if op == 49 { matches_pid(a) }
+        else if op == 50 { matches_ref(a) }
+        else if op == 51 { matches_port(a) }
+        else if op == 52 { match a { Term::Nil => true, _ => false } }
+        else if op == 53 { is_binary(&self.procs[pidx].heap, a) }
+        else if op == 55 { is_list(&self.procs[pidx].heap, a) }
+        else if op == 56 { match a { Term::Boxed(i) => match self.procs[pidx].heap.get(i) { Some(HeapObj::Cons(_, _)) => true, _ => false }, _ => false } }
+        else if op == 57 { is_tuple(&self.procs[pidx].heap, a) }
+        else if op == 58 {
+            let ar = match &instr.args[2] { Operand::U(u) => *u as usize, _ => usize::MAX };
+            match a { Term::Boxed(i) => match self.procs[pidx].heap.get(i) { Some(HeapObj::Tuple(es)) => es.len() == ar, _ => false }, _ => false }
+        } else if op == 77 { is_fun(&self.procs[pidx].heap, a) }
+        else if op == 114 { matches_bool(a) }
+        else if op == 115 {
+            let ar_t = resolve_operand(&mut self.procs[pidx], bm, &instr.args[2]);
+            match ar_t { Term::Small(n) if n >= 0 => is_fun_arity(&self.procs[pidx].heap, a, n as usize), _ => false }
+        } else if op == 129 { is_bitstring(&self.procs[pidx].heap, a) }
+        else if op == 156 { is_map(&self.procs[pidx].heap, a) }
+        else if op == 159 {
+            // is_tagged_tuple Fail, Reg, Arity, Tag
+            let ar = match &instr.args[2] { Operand::U(u) => *u as usize, _ => usize::MAX };
+            let tag = resolve_operand(&mut self.procs[pidx], bm, &instr.args[3]);
+            match a {
+                Term::Boxed(i) => match self.procs[pidx].heap.get(i) {
+                    Some(HeapObj::Tuple(es)) if es.len() == ar && ar >= 1 => term_eq_exact(&self.procs[pidx].heap, &self.atoms, es[0], tag),
+                    _ => false,
+                },
+                _ => false,
+            }
+        } else {
+            false
+        };
+        self.branch_test(pidx, pos, passed);
+    }
+
+    fn branch_test(&mut self, pidx: usize, pos: CodePos, passed: bool) {
+        if passed {
+            self.procs[pidx].pc.ip += 1;
+        } else {
+            let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
+            if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
+                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+            } else {
+                self.procs[pidx].pc.ip += 1;
+            }
+        }
+    }
+
+    fn exec_data(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        let bm = &self.code.modules[pos.mod_id].module;
+        let instr = &bm.code[pos.ip];
+        if op == 64 || op == 128 {
+            // move / put_literal Src, Dst
+            let v = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            write_operand(&mut self.procs[pidx], &instr.args[1], v);
+        } else if op == 169 {
+            // swap R1, R2
+            let v1 = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let v2 = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            write_operand(&mut self.procs[pidx], &instr.args[0], v2);
+            write_operand(&mut self.procs[pidx], &instr.args[1], v1);
+        } else if op == 65 {
+            // get_list Src, HdDst, TlDst
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            if let Term::Boxed(idx) = src {
+                if let Some(HeapObj::Cons(h, t)) = self.procs[pidx].heap.get(idx) {
+                    let hv = *h;
+                    let tv = *t;
+                    write_operand(&mut self.procs[pidx], &instr.args[1], hv);
+                    write_operand(&mut self.procs[pidx], &instr.args[2], tv);
+                }
+            }
+        } else if op == 162 || op == 163 {
+            // get_hd / get_tl Src, Dst
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            if let Term::Boxed(idx) = src {
+                if let Some(HeapObj::Cons(h, t)) = self.procs[pidx].heap.get(idx) {
+                    let v = if op == 162 { *h } else { *t };
+                    write_operand(&mut self.procs[pidx], &instr.args[1], v);
+                }
+            }
+        } else if op == 69 {
+            // put_list Hd, Tl, Dst
+            let h = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let t = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            let c = self.procs[pidx].heap.alloc_cons(h, t);
+            write_operand(&mut self.procs[pidx], &instr.args[2], c);
+        } else if op == 66 {
+            // get_tuple_element Src, Idx(0-based), Dst
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let ei = match &instr.args[1] { Operand::U(u) => *u as usize, _ => 0 };
+            if let Term::Boxed(idx) = src {
+                if let Some(HeapObj::Tuple(es)) = self.procs[pidx].heap.get(idx) {
+                    if ei < es.len() {
+                        let v = es[ei];
+                        write_operand(&mut self.procs[pidx], &instr.args[2], v);
+                    }
+                }
+            }
+        } else if op == 67 {
+            // set_tuple_element Val, TupleReg, Idx(0-based)
+            let val = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let tup = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            let ei = match &instr.args[2] { Operand::U(u) => *u as usize, _ => 0 };
+            if let Term::Boxed(idx) = tup {
+                if let Some(HeapObj::Tuple(es)) = self.procs[pidx].heap.get_mut(idx) {
+                    if ei < es.len() { es[ei] = val; }
+                }
+            }
+        } else if op == 164 {
+            // put_tuple2 Dst, Elems(List)
+            let mut es = Vec::new();
+            if let Operand::List(items) = &instr.args[1] {
+                let mut i: usize = 0;
+                while i < items.len() {
+                    es.push(resolve_operand(&mut self.procs[pidx], bm, &items[i]));
+                    i += 1;
+                }
+            }
+            let tup = self.procs[pidx].heap.alloc_tuple(es);
+            write_operand(&mut self.procs[pidx], &instr.args[0], tup);
+        } else if op == 181 {
+            // update_record Hint, Size, Src, Dst, List(1-based idx, val, ...)
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[2]);
+            let mut es = match src {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(old)) => {
+                        let mut v = Vec::new();
+                        let mut i: usize = 0;
+                        while i < old.len() { v.push(old[i]); i += 1; }
+                        v
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            if let Operand::List(pairs) = &instr.args[4] {
+                let mut i: usize = 0;
+                while i + 1 < pairs.len() {
+                    let idx1 = match &pairs[i] { Operand::U(u) => *u as usize, Operand::Int(n) => *n as usize, _ => 0 };
+                    let val = resolve_operand(&mut self.procs[pidx], bm, &pairs[i + 1]);
+                    if idx1 >= 1 && idx1 <= es.len() {
+                        es[idx1 - 1] = val;
+                    }
+                    i += 2;
+                }
+            }
+            let nt = self.procs[pidx].heap.alloc_tuple(es);
+            write_operand(&mut self.procs[pidx], &instr.args[3], nt);
+        } else if op == 154 || op == 155 {
+            // put_map_assoc(154) / put_map_exact(155): Fail, Src, Dst, Live, Pairs(List)
+            let src = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            let mut pairs = match src {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Map(old)) => {
+                        let mut v = Vec::new();
+                        let mut i: usize = 0;
+                        while i < old.len() { v.push(old[i]); i += 1; }
+                        v
+                    }
+                    _ => {
+                        self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADMAP));
+                        return;
+                    }
+                },
+                _ => {
+                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADMAP));
+                    return;
+                }
+            };
+            if let Operand::List(items) = &instr.args[4] {
+                let mut i: usize = 0;
+                while i + 1 < items.len() {
+                    let k = resolve_operand(&mut self.procs[pidx], bm, &items[i]);
+                    let v = resolve_operand(&mut self.procs[pidx], bm, &items[i + 1]);
+                    if op == 155 && map_find(&self.procs[pidx].heap, &self.atoms, pairs.as_slice(), k).is_none() {
+                        let lbl = match &instr.args[0] { Operand::Label(l) => *l, _ => 0 };
+                        if lbl != 0 {
+                            if let Some(ip) = bm.label_ip(lbl) {
+                                self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };
+                                return;
+                            }
+                        }
+                        self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADKEY));
+                        return;
+                    }
+                    map_put_sorted(&self.procs[pidx].heap, &self.atoms, &mut pairs, k, v);
+                    i += 2;
+                }
+            }
+            let nm = self.procs[pidx].heap.alloc_map(pairs);
+            write_operand(&mut self.procs[pidx], &instr.args[2], nm);
+        }
+        self.procs[pidx].pc.ip += 1;
+    }
+
+    fn exec_funs(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        if op == 103 || op == 171 {
+            // make_fun2(103) [FunIdx] -> free vars in x(0..num_free-1), dst=x(0)
+            // make_fun3(171) [FunIdx, Dst, FreeVars(List)]
+            let bm = &self.code.modules[pos.mod_id].module;
+            let instr = &bm.code[pos.ip];
+            let fidx = match &instr.args[0] { Operand::U(u) => *u as usize, _ => 0 };
+            let fe = bm.funs[fidx];
+            let mut env = Vec::new();
+            if op == 103 {
+                let mut i: usize = 0;
+                while i < fe.num_free { env.push(self.procs[pidx].x_regs[i]); i += 1; }
+            } else if let Operand::List(fvs) = &instr.args[2] {
+                let mut i: usize = 0;
+                while i < fvs.len() { env.push(resolve_operand(&mut self.procs[pidx], bm, &fvs[i])); i += 1; }
+            }
+            let fun_t = self.procs[pidx].heap.alloc_fun(FunObj {
+                is_export: false,
+                mod_atom: bm.mod_atom,
+                fun_atom: fe.fun_atom,
+                fun_idx: fidx,
+                arity: fe.arity - fe.num_free,
+                uniq: fe.old_uniq,
+                env,
+            });
+            if op == 103 {
+                self.procs[pidx].x_regs[0] = fun_t;
+            } else {
+                write_operand(&mut self.procs[pidx], &instr.args[1], fun_t);
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        // call_fun(75) [Arity] (fun in x(Arity)) | call_fun2(178) [Tag, Arity, FunReg]
+        let (arity, fun_term) = {
+            let bm = &self.code.modules[pos.mod_id].module;
+            let instr = &bm.code[pos.ip];
+            if op == 75 {
+                let ar = match &instr.args[0] { Operand::U(u) => *u as usize, _ => 0 };
+                (ar, self.procs[pidx].x_regs[ar])
+            } else {
+                let ar = match &instr.args[1] { Operand::U(u) => *u as usize, _ => 0 };
+                (ar, resolve_operand(&mut self.procs[pidx], bm, &instr.args[2]))
+            }
+        };
+        let fun_info = match fun_term {
+            Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                Some(HeapObj::Fun(f)) => {
+                    let mut env_copy = Vec::new();
+                    let mut i: usize = 0;
+                    while i < f.env.len() { env_copy.push(f.env[i]); i += 1; }
+                    Some((f.is_export, f.mod_atom, f.fun_atom, f.fun_idx, f.arity, env_copy))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (is_export, mod_atom, fun_atom, fidx, expected_arity, env_copy) = match fun_info {
+            Some(v) => v,
+            None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADFUN)); return; }
+        };
+        if expected_arity != arity {
+            self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARITY));
+            return;
+        }
+        if is_export {
+            self.call_mfa(pidx, mod_atom, fun_atom, arity, false);
+            return;
+        }
+        // Append captured free variables into x(arity .. arity + env.len()) and jump to fun's label!
+        let mut i: usize = 0;
+        while i < env_copy.len() {
+            self.procs[pidx].x_regs[arity + i] = env_copy[i];
+            i += 1;
+        }
+        let target_mod = match self.code.ensure_loaded(mod_atom, &mut self.atoms) {
+            Some(id) => id,
+            None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF)); return; }
+        };
+        let target_ip = {
+            let bm = &self.code.modules[target_mod].module;
+            if fidx < bm.funs.len() { bm.label_ip(bm.funs[fidx].label) } else { None }
+        };
+        match target_ip {
+            Some(ip) => {
+                self.procs[pidx].cp = Some(CodePos { mod_id: pos.mod_id, ip: pos.ip + 1 });
+                self.procs[pidx].pc = CodePos { mod_id: target_mod, ip };
+            }
+            None => self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF)),
+        }
+    }
+
+    fn exec_exceptions(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        let bm = &self.code.modules[pos.mod_id].module;
+        let instr = &bm.code[pos.ip];
+        if op == 104 || op == 62 {
+            // try(104) / catch(62): [DstY, HandlerLabel]
+            let lbl = match &instr.args[1] { Operand::Label(l) => *l, _ => 0 };
+            let handler_ip = bm.label_ip(lbl).unwrap_or(pos.ip + 1);
+            let fdepth = self.procs[pidx].frames.len();
+            let ydepth = self.procs[pidx].y_stack.len();
+            self.procs[pidx].catches.push(CatchEntry {
+                is_try: op == 104,
+                handler_pos: CodePos { mod_id: pos.mod_id, ip: handler_ip },
+                frame_depth: fdepth,
+                y_depth: ydepth,
+            });
+            write_operand(&mut self.procs[pidx], &instr.args[0], Term::Catch(pos.mod_id, handler_ip));
+            self.procs[pidx].pc.ip += 1;
+        } else if op == 105 {
+            // try_end Y
+            let _ = self.procs[pidx].catches.pop();
+            write_operand(&mut self.procs[pidx], &instr.args[0], Term::Nil);
+            self.procs[pidx].pc.ip += 1;
+        } else if op == 106 {
+            // try_case Y -> already popped catch & populated x(0..2) in raise_exception
+            write_operand(&mut self.procs[pidx], &instr.args[0], Term::Nil);
+            self.procs[pidx].pc.ip += 1;
+        } else if op == 63 {
+            // catch_end Y
+            let x0 = self.procs[pidx].x_regs[0];
+            match x0 {
+                Term::None => {
+                    // Exception occurred: x(1)=Class, x(2)=Reason
+                    let cls = self.procs[pidx].x_regs[1];
+                    let rsn = self.procs[pidx].x_regs[2];
+                    let out = match cls {
+                        Term::Atom(ATOM_THROW) => rsn,
+                        _ => {
+                            let mut tup = Vec::new();
+                            tup.push(Term::Atom(ATOM_EXIT_SIG));
+                            tup.push(rsn);
+                            self.procs[pidx].heap.alloc_tuple(tup)
+                        }
+                    };
+                    self.procs[pidx].x_regs[0] = out;
+                }
+                _ => {
+                    let _ = self.procs[pidx].catches.pop();
+                }
+            }
+            write_operand(&mut self.procs[pidx], &instr.args[0], Term::Nil);
+            self.procs[pidx].pc.ip += 1;
+        } else if op == 160 {
+            // build_stacktrace -> returns stacktrace list in x(0)
+            let mut frames_t = Vec::new();
+            let mut i: usize = 0;
+            while i < self.procs[pidx].stacktrace.len() {
+                let st = self.procs[pidx].stacktrace[i];
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(st.mod_atom));
+                tup.push(Term::Atom(st.fun_atom));
+                tup.push(Term::Small(st.arity as i64));
+                tup.push(Term::Nil);
+                frames_t.push(self.procs[pidx].heap.alloc_tuple(tup));
+                i += 1;
+            }
+            self.procs[pidx].x_regs[0] = self.procs[pidx].heap.alloc_list_from_slice(frames_t.as_slice());
+            self.procs[pidx].pc.ip += 1;
+        } else if op == 108 {
+            // raise Stacktrace, Reason
+            let r = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            self.raise_exception(pidx, ATOM_ERROR, r);
+        } else if op == 161 {
+            // raw_raise: x(0)=Class, x(1)=Reason, x(2)=Stacktrace
+            let cls = match self.procs[pidx].x_regs[0] { Term::Atom(a) => a, _ => ATOM_ERROR };
+            let r = self.procs[pidx].x_regs[1];
+            self.raise_exception(pidx, cls, r);
+        } else if op == 72 {
+            // badmatch Val
+            let v = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_BADMATCH));
+            tup.push(v);
+            let r = self.procs[pidx].heap.alloc_tuple(tup);
+            self.raise_exception(pidx, ATOM_ERROR, r);
+        } else if op == 73 {
+            self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_IF_CLAUSE));
+        } else if op == 74 {
+            let v = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_CASE_CLAUSE));
+            tup.push(v);
+            let r = self.procs[pidx].heap.alloc_tuple(tup);
+            self.raise_exception(pidx, ATOM_ERROR, r);
+        } else if op == 107 {
+            let v = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_TRY_CLAUSE));
+            tup.push(v);
+            let r = self.procs[pidx].heap.alloc_tuple(tup);
+            self.raise_exception(pidx, ATOM_ERROR, r);
+        } else if op == 180 {
+            let v = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_BADRECORD));
+            tup.push(v);
+            let r = self.procs[pidx].heap.alloc_tuple(tup);
+            self.raise_exception(pidx, ATOM_ERROR, r);
+        }
+    }
+
+    fn exec_float(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        let bm = &self.code.modules[pos.mod_id].module;
+        let instr = &bm.code[pos.ip];
+        if op == 94 {
+            self.procs[pidx].f_error = false;
+        } else if op == 95 {
+            if self.procs[pidx].f_error {
+                self.procs[pidx].f_error = false;
+                if !self.jump_label(pidx, pos.mod_id, &instr.args[0]) {
+                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARITH));
+                }
+                return;
+            }
+        } else if op == 96 {
+            // fmove Src, Dst (either X/Y <-> FR)
+            match (&instr.args[0], &instr.args[1]) {
+                (Operand::FloatReg(fi), dst) => {
+                    let bits = self.procs[pidx].f_regs[*fi];
+                    let t = self.procs[pidx].heap.alloc_float(bits);
+                    write_operand(&mut self.procs[pidx], dst, t);
+                }
+                (src, Operand::FloatReg(fi)) => {
+                    let t = resolve_operand(&mut self.procs[pidx], bm, src);
+                    if let Some(bits) = term_to_f64_bits(&self.procs[pidx].heap, t) {
+                        self.procs[pidx].f_regs[*fi] = bits;
+                    }
+                }
+                _ => {}
+            }
+        } else if op == 97 {
+            // fconv Src, FR
+            let t = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            if let Operand::FloatReg(fi) = &instr.args[1] {
+                match term_to_f64_bits(&self.procs[pidx].heap, t) {
+                    Some(bits) => self.procs[pidx].f_regs[*fi] = bits,
+                    None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARITH)); return; }
+                }
+            }
+        } else if op >= 98 && op <= 101 {
+            // fadd(98), fsub(99), fmul(100), fdiv(101): Fail, FR1, FR2, FRDst
+            let f1 = match &instr.args[1] { Operand::FloatReg(i) => self.procs[pidx].f_regs[*i], _ => 0 };
+            let f2 = match &instr.args[2] { Operand::FloatReg(i) => self.procs[pidx].f_regs[*i], _ => 0 };
+            let res_opt = if op == 98 { Some(f64_add(f1, f2)) }
+                else if op == 99 { Some(f64_sub(f1, f2)) }
+                else if op == 100 { Some(f64_mul(f1, f2)) }
+                else { f64_div(f1, f2) };
+            match res_opt {
+                Some(bits) => {
+                    if let Operand::FloatReg(dst) = &instr.args[3] { self.procs[pidx].f_regs[*dst] = bits; }
+                }
+                None => {
+                    self.procs[pidx].f_error = true;
+                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARITH));
+                    return;
+                }
+            }
+        } else if op == 102 {
+            // fnegate Fail, FR1, FRDst
+            let f1 = match &instr.args[1] { Operand::FloatReg(i) => self.procs[pidx].f_regs[*i], _ => 0 };
+            if let Operand::FloatReg(dst) = &instr.args[2] { self.procs[pidx].f_regs[*dst] = f64_neg(f1); }
+        }
+        self.procs[pidx].pc.ip += 1;
+    }
+
+    fn exec_bs_ops(&mut self, pidx: usize, pos: CodePos, op: u8) {
+        let bm = &self.code.modules[pos.mod_id].module;
+        let instr = &bm.code[pos.ip];
+        if op == 166 || op == 170 {
+            // bs_start_match3 / bs_start_match4: [Fail, Live, Src, Dst]
+            let ok = exec_bs_start_match(&mut self.procs[pidx], bm, &instr.args[2], &instr.args[3]);
+            if ok {
+                self.procs[pidx].pc.ip += 1;
+            } else {
+                let lbl = match &instr.args[0] { Operand::Label(l) => *l, _ => 0 };
+                if lbl != 0 {
+                    if let Some(ip) = bm.label_ip(lbl) { self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip }; return; }
+                }
+                self.procs[pidx].pc.ip += 1;
+            }
+            return;
+        }
+        if op == 182 {
+            // bs_match Fail, Ctx, Commands(List)
+            let ok = if let Operand::List(cmds) = &instr.args[2] {
+                exec_bs_match(&mut self.procs[pidx], bm, &self.atoms, &instr.args[1], cmds.as_slice())
+            } else { false };
+            self.branch_test(pidx, pos, ok);
+            return;
+        }
+        if op == 177 {
+            // bs_create_bin Fail, Alloc, Live, Unit, Dst, Segments(List)
+            let ok = if let Operand::List(segs) = &instr.args[5] {
+                exec_bs_create_bin(&mut self.procs[pidx], bm, &self.atoms, &instr.args[4], segs.as_slice())
+            } else { false };
+            if ok {
+                self.procs[pidx].pc.ip += 1;
+            } else {
+                let lbl = match &instr.args[0] { Operand::Label(l) => *l, _ => 0 };
+                if lbl != 0 {
+                    if let Some(ip) = bm.label_ip(lbl) { self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip }; return; }
+                }
+                self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG));
+            }
+            return;
+        }
+        if op == 167 {
+            // bs_get_position Ctx, Dst, Live
+            let ctx = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let bpos = match ctx {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::MatchCtx(mc)) => mc.bit_pos as i64,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            write_operand(&mut self.procs[pidx], &instr.args[1], Term::Small(bpos));
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 168 {
+            // bs_set_position Ctx, Pos
+            let ctx = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let bpos = match resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]) { Term::Small(n) if n >= 0 => n as usize, _ => 0 };
+            if let Term::Boxed(idx) = ctx {
+                if let Some(HeapObj::MatchCtx(mc)) = self.procs[pidx].heap.get_mut(idx) {
+                    mc.bit_pos = bpos;
+                }
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 165 {
+            // bs_get_tail Ctx, Dst, Live
+            let ctx = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let info = match ctx {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::MatchCtx(mc)) => Some((mc.data, mc.bit_pos)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((data_t, bpos)) = info {
+                let total = match data_t {
+                    Term::Boxed(bi) => match self.procs[pidx].heap.get(bi) { Some(HeapObj::Binary(b)) => b.bit_len, _ => 0 },
+                    _ => 0,
+                };
+                let rem = if total >= bpos { total - bpos } else { 0 };
+                if let Some(sub) = slice_binary_bits(&mut self.procs[pidx].heap, data_t, bpos, rem) {
+                    write_operand(&mut self.procs[pidx], &instr.args[1], sub);
+                }
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 121 || op == 131 {
+            // bs_test_tail2(121) Fail, Ctx, Bits | bs_test_unit(131) Fail, Ctx, Unit
+            let ctx = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
+            let want = match &instr.args[2] { Operand::U(u) => *u as usize, _ => 0 };
+            let rem = match ctx {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::MatchCtx(mc)) => {
+                        let total = match mc.data {
+                            Term::Boxed(bi) => match self.procs[pidx].heap.get(bi) { Some(HeapObj::Binary(b)) => b.bit_len, _ => 0 },
+                            _ => 0,
+                        };
+                        if total >= mc.bit_pos { total - mc.bit_pos } else { 0 }
+                    }
+                    _ => usize::MAX,
+                },
+                _ => usize::MAX,
+            };
+            let ok = if op == 121 { rem == want } else { want > 0 && rem != usize::MAX && (rem % want) == 0 };
+            self.branch_test(pidx, pos, ok);
+            return;
+        }
+        if (op >= 117 && op <= 120) || op == 132 || (op >= 138 && op <= 143) {
+            let ok = exec_bs_legacy_op(&mut self.procs[pidx], bm, &self.atoms, op, instr.args.as_slice());
+            self.branch_test(pidx, pos, ok);
+            return;
+        }
+        if op == 133 {
+            // bs_init_writable -> empty binary in x(0)
+            let b = self.procs[pidx].heap.alloc_binary(Vec::new());
+            self.procs[pidx].x_regs[0] = b;
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        if op == 130 {
+            // bs_context_to_binary Reg -> replace MatchCtx with its underlying binary
+            let ctx = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            if let Term::Boxed(idx) = ctx {
+                let d_opt = match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::MatchCtx(mc)) => Some(mc.data),
+                    _ => None,
+                };
+                if let Some(d) = d_opt {
+                    write_operand(&mut self.procs[pidx], &instr.args[0], d);
+                }
+            }
+            self.procs[pidx].pc.ip += 1;
+            return;
+        }
+        self.procs[pidx].pc.ip += 1;
+    }
+}

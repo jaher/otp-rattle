@@ -1,0 +1,279 @@
+//! Phase D: Erlang Term Storage (ETS) Engine.
+//!
+//! Maps to `erts/emulator/beam/erl_db.c`, `erl_db_hash.c`, and `erl_db_tree.c`.
+//! Mirrors the PROVED owner-reclamation invariant in `antt/src/BeamSched.antt`.
+//! Supports `set`, `ordered_set`, `bag`, `duplicate_bag`, `named_table`, `keypos`,
+//! `insert`, `insert_new`, `lookup`, `lookup_element`, `delete`, `delete_all_objects`,
+//! `member`, `tab2list`, `first`, `next`, `info`, and `update_counter`.
+
+use std::vec::Vec;
+use crate::atom::{AtomId, AtomTable};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::{term_cmp, term_eq_arith, term_eq_exact};
+
+#[derive(Copy, Clone)]
+pub enum EtsType {
+    Set,
+    OrderedSet,
+    Bag,
+    DuplicateBag,
+}
+
+#[derive(Drop)]
+pub struct EtsTable {
+    pub tid: u64,
+    pub name: AtomId,
+    pub named: bool,
+    pub owner: u64,
+    pub kind: EtsType,
+    pub keypos: usize, // 1-based Erlang tuple index
+    pub alive: bool,
+    /// Isolated ETS heap holding deep-copied tuples (share-nothing with process heaps).
+    pub heap: Heap,
+    pub rows: Vec<Term>,
+}
+
+impl EtsTable {
+    fn row_key(&self, row: Term) -> Option<Term> {
+        match row {
+            Term::Boxed(idx) => match self.heap.get(idx) {
+                Some(HeapObj::Tuple(elems)) => {
+                    if self.keypos >= 1 && self.keypos <= elems.len() {
+                        Some(elems[self.keypos - 1])
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn key_matches(&self, atoms: &AtomTable, a: Term, b: Term) -> bool {
+        match self.kind {
+            EtsType::OrderedSet => term_eq_arith(&self.heap, atoms, a, b),
+            _ => term_eq_exact(&self.heap, atoms, a, b),
+        }
+    }
+
+    pub fn insert_row(&mut self, src_heap: &Heap, atoms: &AtomTable, row: Term, only_if_new: bool) -> bool {
+        let copied = self.heap.import_term(src_heap, row);
+        let key = match self.row_key(copied) {
+            Some(k) => k,
+            None => return false,
+        };
+        match self.kind {
+            EtsType::Set => {
+                let mut i: usize = 0;
+                while i < self.rows.len() {
+                    if let Some(rk) = self.row_key(self.rows[i]) {
+                        if self.key_matches(atoms, rk, key) {
+                            if only_if_new { return false; }
+                            self.rows[i] = copied;
+                            return true;
+                        }
+                    }
+                    i += 1;
+                }
+                self.rows.push(copied);
+                true
+            }
+            EtsType::OrderedSet => {
+                let mut i: usize = 0;
+                while i < self.rows.len() {
+                    if let Some(rk) = self.row_key(self.rows[i]) {
+                        let c = term_cmp(&self.heap, atoms, key, rk, false);
+                        if c == 0 {
+                            if only_if_new { return false; }
+                            self.rows[i] = copied;
+                            return true;
+                        }
+                        if c < 0 {
+                            self.rows.insert(i, copied);
+                            return true;
+                        }
+                    }
+                    i += 1;
+                }
+                self.rows.push(copied);
+                true
+            }
+            EtsType::Bag => {
+                let mut i: usize = 0;
+                while i < self.rows.len() {
+                    if let Some(rk) = self.row_key(self.rows[i]) {
+                        if self.key_matches(atoms, rk, key) {
+                            if only_if_new { return false; }
+                            if term_eq_exact(&self.heap, atoms, self.rows[i], copied) {
+                                return true; // exact duplicate suppressed in bag
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                self.rows.push(copied);
+                true
+            }
+            EtsType::DuplicateBag => {
+                if only_if_new {
+                    let mut i: usize = 0;
+                    while i < self.rows.len() {
+                        if let Some(rk) = self.row_key(self.rows[i]) {
+                            if self.key_matches(atoms, rk, key) {
+                                return false;
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                self.rows.push(copied);
+                true
+            }
+        }
+    }
+
+    pub fn lookup(&self, dst_heap: &mut Heap, atoms: &AtomTable, key_in_dst: Term) -> Term {
+        // Copy key onto a scratch copy or compare via imported temp? Import onto dst_heap!
+        let mut matched: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            let row_copy = dst_heap.import_term(&self.heap, self.rows[i]);
+            let rk = match row_copy {
+                Term::Boxed(idx) => match dst_heap.get(idx) {
+                    Some(HeapObj::Tuple(elems)) => {
+                        if self.keypos >= 1 && self.keypos <= elems.len() {
+                            Some(elems[self.keypos - 1])
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(k) = rk {
+                let eq = match self.kind {
+                    EtsType::OrderedSet => term_eq_arith(dst_heap, atoms, k, key_in_dst),
+                    _ => term_eq_exact(dst_heap, atoms, k, key_in_dst),
+                };
+                if eq {
+                    matched.push(row_copy);
+                }
+            }
+            i += 1;
+        }
+        dst_heap.alloc_list_from_slice(matched.as_slice())
+    }
+
+    pub fn delete_key(&mut self, src_heap: &Heap, atoms: &AtomTable, key_in_src: Term) {
+        let key = self.heap.import_term(src_heap, key_in_src);
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            let matched = match self.row_key(self.rows[i]) {
+                Some(rk) => self.key_matches(atoms, rk, key),
+                None => false,
+            };
+            if matched {
+                let _ = self.rows.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub fn tab2list(&self, dst_heap: &mut Heap) -> Term {
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.rows.len() {
+            out.push(dst_heap.import_term(&self.heap, self.rows[i]));
+            i += 1;
+        }
+        dst_heap.alloc_list_from_slice(out.as_slice())
+    }
+}
+
+#[derive(Drop)]
+pub struct EtsManager {
+    pub tables: Vec<EtsTable>,
+    next_tid: u64,
+}
+
+impl EtsManager {
+    pub fn new() -> EtsManager {
+        EtsManager {
+            tables: Vec::new(),
+            next_tid: 1,
+        }
+    }
+
+    pub fn create_table(
+        &mut self,
+        name: AtomId,
+        named: bool,
+        owner: u64,
+        kind: EtsType,
+        keypos: usize,
+    ) -> Option<u64> {
+        if named && self.find_by_name(name).is_some() {
+            return None;
+        }
+        let tid = self.next_tid;
+        self.next_tid += 1;
+        self.tables.push(EtsTable {
+            tid,
+            name,
+            named,
+            owner,
+            kind,
+            keypos,
+            alive: true,
+            heap: Heap::new(),
+            rows: Vec::new(),
+        });
+        Some(tid)
+    }
+
+    pub fn find_by_tid(&self, tid: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.tables.len() {
+            if self.tables[i].alive && self.tables[i].tid == tid {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find_by_name(&self, name: AtomId) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.tables.len() {
+            if self.tables[i].alive && self.tables[i].named && self.tables[i].name == name {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn resolve_tab(&self, tab: Term) -> Option<usize> {
+        match tab {
+            Term::Ref(tid) => self.find_by_tid(tid),
+            Term::Small(tid) => self.find_by_tid(tid as u64),
+            Term::Atom(name) => self.find_by_name(name),
+            _ => None,
+        }
+    }
+
+    /// Reclaims all ETS tables owned by `owner_pid` upon process exit (maps to `erl_db.c`).
+    pub fn reclaim_owner(&mut self, owner_pid: u64) {
+        let mut i: usize = 0;
+        while i < self.tables.len() {
+            if self.tables[i].alive && self.tables[i].owner == owner_pid {
+                self.tables[i].alive = false;
+                self.tables[i].rows.clear();
+            }
+            i += 1;
+        }
+    }
+}

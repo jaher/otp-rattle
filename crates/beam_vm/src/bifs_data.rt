@@ -1,0 +1,825 @@
+//! Phase B/C: Core Data-Structure & Conversion BIFs (`lists:`, `maps:`, `binary:`, `erlang:` data ops).
+//!
+//! Maps to `erts/emulator/beam/erl_bif_lists.c`, `erl_map.c`, `erl_bif_binary.c`, and `bif.c`.
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_BADKEY, ATOM_BADMAP, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::bs::{BitWriter, slice_binary_bits};
+use crate::etf::decode_etf;
+use crate::heap::{FunObj, Heap, HeapObj, Term};
+use crate::term::{
+    map_find, map_put_sorted, push_i64, read_bit, term_eq_arith, term_eq_exact,
+};
+
+pub fn list_to_vec(heap: &Heap, mut cur: Term) -> Option<Vec<Term>> {
+    let mut out = Vec::new();
+    loop {
+        match cur {
+            Term::Nil => return Some(out),
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Cons(hd, tl)) => {
+                    out.push(*hd);
+                    cur = *tl;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+pub fn list_to_bytes(heap: &Heap, mut cur: Term) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        match cur {
+            Term::Nil => return Some(out),
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Cons(Term::Small(c), tl)) => {
+                    if *c < 0 || *c > 255 { return None; }
+                    out.push(*c as u8);
+                    cur = *tl;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+}
+
+pub fn collect_iolist(heap: &Heap, term: Term, out: &mut Vec<u8>) -> bool {
+    match term {
+        Term::Nil => true,
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(bin)) => {
+                if (bin.bit_len % 8) != 0 { return false; }
+                let nbytes = bin.bit_len / 8;
+                let mut i: usize = 0;
+                while i < nbytes {
+                    let mut byte_val: u8 = 0;
+                    let mut b: usize = 0;
+                    while b < 8 {
+                        byte_val = (byte_val << 1) | read_bit(bin, i * 8 + b);
+                        b += 1;
+                    }
+                    out.push(byte_val);
+                    i += 1;
+                }
+                true
+            }
+            Some(HeapObj::Cons(hd, tl)) => {
+                let h = *hd;
+                let t = *tl;
+                let ok_h = match h {
+                    Term::Small(c) => {
+                        if c < 0 || c > 255 { false } else { out.push(c as u8); true }
+                    }
+                    other => collect_iolist(heap, other, out),
+                };
+                if !ok_h { return false; }
+                collect_iolist(heap, t, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn copy_pairs(src: &[(Term, Term)]) -> Vec<(Term, Term)> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        v.push(src[i]);
+        i += 1;
+    }
+    v
+}
+
+/// Core `lists:*` BIFs implemented in C in ERTS (`erl_bif_lists.c`).
+pub fn dispatch_lists_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 2 && bytes_eq(name, b"reverse") {
+        let items = match list_to_vec(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut acc = args[1];
+        let mut i: usize = 0;
+        while i < items.len() {
+            acc = heap.alloc_cons(items[i], acc);
+            i += 1;
+        }
+        return BifResult::Ok(acc);
+    }
+    if args.len() == 2 && bytes_eq(name, b"member") {
+        let mut cur = args[1];
+        loop {
+            match cur {
+                Term::Nil => return BifResult::Ok(bool_term(false)),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Cons(hd, tl)) => {
+                        if term_eq_exact(heap, atoms, *hd, args[0]) {
+                            return BifResult::Ok(bool_term(true));
+                        }
+                        cur = *tl;
+                    }
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        }
+    }
+    if args.len() == 3 && (bytes_eq(name, b"keyfind") || bytes_eq(name, b"keymember") || bytes_eq(name, b"keysearch")) {
+        let key = args[0];
+        let pos = match args[1] {
+            Term::Small(n) if n >= 1 => n as usize,
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut cur = args[2];
+        loop {
+            match cur {
+                Term::Nil => return BifResult::Ok(bool_term(false)),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Cons(hd, tl)) => {
+                        let elem_term = *hd;
+                        let next = *tl;
+                        let matched = match elem_term {
+                            Term::Boxed(tidx) => match heap.get(tidx) {
+                                Some(HeapObj::Tuple(elems)) => {
+                                    if pos <= elems.len() {
+                                        term_eq_arith(heap, atoms, elems[pos - 1], key)
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if matched {
+                            if bytes_eq(name, b"keymember") {
+                                return BifResult::Ok(bool_term(true));
+                            }
+                            if bytes_eq(name, b"keysearch") {
+                                let mut tup = Vec::new();
+                                tup.push(Term::Atom(atoms.lookup(b"value").unwrap_or(ATOM_OK)));
+                                tup.push(elem_term);
+                                return BifResult::Ok(heap.alloc_tuple(tup));
+                            }
+                            return BifResult::Ok(elem_term);
+                        }
+                        cur = next;
+                    }
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        }
+    }
+    BifResult::NotFound
+}
+
+/// Core `maps:*` BIFs implemented in C in ERTS (`erl_map.c`).
+pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(name, b"new") {
+        return BifResult::Ok(heap.alloc_map(Vec::new()));
+    }
+    if args.len() == 1 {
+        if bytes_eq(name, b"from_list") {
+            let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut pairs: Vec<(Term, Term)> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                let kv = match items[i] {
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => (es[0], es[1]),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                };
+                map_put_sorted(heap, atoms, &mut pairs, kv.0, kv.1);
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_map(pairs));
+        }
+        let pairs_opt = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(p)) => Some(copy_pairs(p.as_slice())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let pairs = match pairs_opt { Some(p) => p, None => return BifResult::Err(ATOM_BADMAP) };
+        if bytes_eq(name, b"size") { return BifResult::Ok(Term::Small(pairs.len() as i64)); }
+        if bytes_eq(name, b"keys") {
+            let mut ks = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() { ks.push(pairs[i].0); i += 1; }
+            return BifResult::Ok(heap.alloc_list_from_slice(ks.as_slice()));
+        }
+        if bytes_eq(name, b"values") {
+            let mut vs = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() { vs.push(pairs[i].1); i += 1; }
+            return BifResult::Ok(heap.alloc_list_from_slice(vs.as_slice()));
+        }
+        if bytes_eq(name, b"to_list") {
+            let mut ts = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                let mut t = Vec::new();
+                t.push(pairs[i].0);
+                t.push(pairs[i].1);
+                ts.push(heap.alloc_tuple(t));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(ts.as_slice()));
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(name, b"merge") {
+            let p1 = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
+                _ => return BifResult::Err(ATOM_BADMAP),
+            };
+            let p2 = match args[1] {
+                Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
+                _ => return BifResult::Err(ATOM_BADMAP),
+            };
+            let mut merged = p1;
+            let mut i: usize = 0;
+            while i < p2.len() {
+                map_put_sorted(heap, atoms, &mut merged, p2[i].0, p2[i].1);
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_map(merged));
+        }
+        let pairs = match args[1] {
+            Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
+            _ => return BifResult::Err(ATOM_BADMAP),
+        };
+        if bytes_eq(name, b"find") {
+            return match map_find(heap, atoms, pairs.as_slice(), args[0]) {
+                Some(v) => {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(ATOM_OK));
+                    tup.push(v);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+                None => BifResult::Ok(Term::Atom(ATOM_ERROR)),
+            };
+        }
+        if bytes_eq(name, b"get") {
+            return match map_find(heap, atoms, pairs.as_slice(), args[0]) {
+                Some(v) => BifResult::Ok(v),
+                None => BifResult::Err(ATOM_BADKEY),
+            };
+        }
+        if bytes_eq(name, b"is_key") {
+            return BifResult::Ok(bool_term(map_find(heap, atoms, pairs.as_slice(), args[0]).is_some()));
+        }
+        if bytes_eq(name, b"remove") {
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if !term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                    out.push(pairs[i]);
+                }
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_map(out));
+        }
+        if bytes_eq(name, b"take") {
+            let mut found: Option<Term> = None;
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                    found = Some(pairs[i].1);
+                } else {
+                    out.push(pairs[i]);
+                }
+                i += 1;
+            }
+            return match found {
+                Some(v) => {
+                    let m = heap.alloc_map(out);
+                    let mut tup = Vec::new();
+                    tup.push(v);
+                    tup.push(m);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+                None => BifResult::Ok(Term::Atom(ATOM_ERROR)),
+            };
+        }
+    }
+    if args.len() == 3 {
+        let mut pairs = match args[2] {
+            Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()), _ => return BifResult::Err(ATOM_BADMAP) },
+            _ => return BifResult::Err(ATOM_BADMAP),
+        };
+        if bytes_eq(name, b"put") {
+            map_put_sorted(heap, atoms, &mut pairs, args[0], args[1]);
+            return BifResult::Ok(heap.alloc_map(pairs));
+        }
+        if bytes_eq(name, b"update") {
+            if map_find(heap, atoms, pairs.as_slice(), args[0]).is_none() {
+                return BifResult::Err(ATOM_BADKEY);
+            }
+            map_put_sorted(heap, atoms, &mut pairs, args[0], args[1]);
+            return BifResult::Ok(heap.alloc_map(pairs));
+        }
+    }
+    BifResult::NotFound
+}
+
+/// Core `erlang:` data structure & conversion BIFs (`bif.c`).
+pub fn dispatch_erlang_data_bif(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    name: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 {
+        let a = args[0];
+        if bytes_eq(name, b"hd") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Cons(h, _)) => BifResult::Ok(*h), _ => BifResult::Err(ATOM_BADARG) },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"tl") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Cons(_, t)) => BifResult::Ok(*t), _ => BifResult::Err(ATOM_BADARG) },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"length") {
+            let mut n: i64 = 0;
+            let mut cur = a;
+            loop {
+                match cur {
+                    Term::Nil => return BifResult::Ok(Term::Small(n)),
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Cons(_, t)) => { n += 1; cur = *t; }
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+            }
+        }
+        if bytes_eq(name, b"tuple_size") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Tuple(es)) => BifResult::Ok(Term::Small(es.len() as i64)), _ => BifResult::Err(ATOM_BADARG) },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"byte_size") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Binary(b)) => BifResult::Ok(Term::Small(((b.bit_len + 7) / 8) as i64)),
+                    _ => BifResult::Err(ATOM_BADARG),
+                },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"bit_size") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Binary(b)) => BifResult::Ok(Term::Small(b.bit_len as i64)),
+                    _ => BifResult::Err(ATOM_BADARG),
+                },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"size") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) => BifResult::Ok(Term::Small(es.len() as i64)),
+                    Some(HeapObj::Binary(b)) => BifResult::Ok(Term::Small((b.bit_len / 8) as i64)),
+                    _ => BifResult::Err(ATOM_BADARG),
+                },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"map_size") {
+            return match a {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Map(p)) => BifResult::Ok(Term::Small(p.len() as i64)),
+                    _ => BifResult::Err(ATOM_BADMAP),
+                },
+                _ => BifResult::Err(ATOM_BADMAP),
+            };
+        }
+        if bytes_eq(name, b"tuple_to_list") {
+            let elems = match a {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) => {
+                        let mut v = Vec::new();
+                        let mut i: usize = 0;
+                        while i < es.len() { v.push(es[i]); i += 1; }
+                        v
+                    }
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            return BifResult::Ok(heap.alloc_list_from_slice(elems.as_slice()));
+        }
+        if bytes_eq(name, b"list_to_tuple") {
+            return match list_to_vec(heap, a) {
+                Some(v) => BifResult::Ok(heap.alloc_tuple(v)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"atom_to_list") {
+            return match a {
+                Term::Atom(id) => BifResult::Ok(heap.alloc_string(atoms.get_bytes(id))),
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"atom_to_binary") {
+            return match a {
+                Term::Atom(id) => BifResult::Ok(heap.alloc_binary(copy_bytes(atoms.get_bytes(id)))),
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"list_to_atom") {
+            let bs = match list_to_bytes(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Atom(atoms.intern(bs.as_slice())));
+        }
+        if bytes_eq(name, b"list_to_existing_atom") {
+            let bs = match list_to_bytes(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return match atoms.lookup(bs.as_slice()) {
+                Some(id) => BifResult::Ok(Term::Atom(id)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"integer_to_list") {
+            let mut buf = Vec::new();
+            match a {
+                Term::Small(n) => push_i64(&mut buf, n),
+                Term::Boxed(_) => crate::term::format_term(heap, atoms, a, &mut buf),
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+            return BifResult::Ok(heap.alloc_string(buf.as_slice()));
+        }
+        if bytes_eq(name, b"integer_to_binary") {
+            let mut buf = Vec::new();
+            match a {
+                Term::Small(n) => push_i64(&mut buf, n),
+                Term::Boxed(_) => crate::term::format_term(heap, atoms, a, &mut buf),
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+            return BifResult::Ok(heap.alloc_binary(buf));
+        }
+        if bytes_eq(name, b"list_to_integer") {
+            let bs = match list_to_bytes(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return parse_int_radix(bs.as_slice(), 10);
+        }
+        if bytes_eq(name, b"binary_to_list") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, a, &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_string(out.as_slice()));
+        }
+        if bytes_eq(name, b"list_to_binary") || bytes_eq(name, b"iolist_to_binary") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, a, &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(out));
+        }
+        if bytes_eq(name, b"iolist_size") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, a, &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(out.len() as i64));
+        }
+        if bytes_eq(name, b"binary_to_term") {
+            let mut raw = Vec::new();
+            if !collect_iolist(heap, a, &mut raw) { return BifResult::Err(ATOM_BADARG); }
+            return match decode_etf(raw.as_slice(), heap, atoms) {
+                Some(t) => BifResult::Ok(t),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(name, b"phash2") {
+            return BifResult::Ok(Term::Small((hash_term(heap, atoms, a) & 0x7FF_FFFF) as i64));
+        }
+    }
+    if args.len() == 2 {
+        return dispatch_erlang_data_bif2(heap, atoms, name, args[0], args[1]);
+    }
+    if args.len() == 3 {
+        return dispatch_erlang_data_bif3(heap, atoms, name, args[0], args[1], args[2]);
+    }
+    BifResult::NotFound
+}
+
+fn dispatch_erlang_data_bif2(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    name: &[u8],
+    a: Term,
+    b: Term,
+) -> BifResult {
+    if bytes_eq(name, b"++") {
+        let lhs = match list_to_vec(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut acc = b;
+        let mut i = lhs.len();
+        while i > 0 {
+            i -= 1;
+            acc = heap.alloc_cons(lhs[i], acc);
+        }
+        return BifResult::Ok(acc);
+    }
+    if bytes_eq(name, b"--") {
+        let mut lhs = match list_to_vec(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let rhs = match list_to_vec(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut r: usize = 0;
+        while r < rhs.len() {
+            let mut l: usize = 0;
+            while l < lhs.len() {
+                if term_eq_exact(heap, atoms, lhs[l], rhs[r]) {
+                    let _ = lhs.remove(l);
+                    break;
+                }
+                l += 1;
+            }
+            r += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(lhs.as_slice()));
+    }
+    if bytes_eq(name, b"element") {
+        let idx = match a { Term::Small(n) if n >= 1 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        return match b {
+            Term::Boxed(ti) => match heap.get(ti) {
+                Some(HeapObj::Tuple(es)) if idx <= es.len() => BifResult::Ok(es[idx - 1]),
+                _ => BifResult::Err(ATOM_BADARG),
+            },
+            _ => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if bytes_eq(name, b"make_tuple") {
+        let n = match a { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut es = Vec::new();
+        let mut i: usize = 0;
+        while i < n { es.push(b); i += 1; }
+        return BifResult::Ok(heap.alloc_tuple(es));
+    }
+    if bytes_eq(name, b"append_element") {
+        let mut es = match a {
+            Term::Boxed(ti) => match heap.get(ti) {
+                Some(HeapObj::Tuple(src)) => {
+                    let mut v = Vec::new();
+                    let mut i: usize = 0;
+                    while i < src.len() { v.push(src[i]); i += 1; }
+                    v
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        es.push(b);
+        return BifResult::Ok(heap.alloc_tuple(es));
+    }
+    if bytes_eq(name, b"map_get") {
+        let pairs = match b {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()),
+                _ => return BifResult::Err(ATOM_BADMAP),
+            },
+            _ => return BifResult::Err(ATOM_BADMAP),
+        };
+        return match map_find(heap, atoms, pairs.as_slice(), a) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADKEY),
+        };
+    }
+    if bytes_eq(name, b"is_map_key") {
+        let pairs = match b {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(p)) => copy_pairs(p.as_slice()),
+                _ => return BifResult::Err(ATOM_BADMAP),
+            },
+            _ => return BifResult::Err(ATOM_BADMAP),
+        };
+        return BifResult::Ok(bool_term(map_find(heap, atoms, pairs.as_slice(), a).is_some()));
+    }
+    if bytes_eq(name, b"atom_to_binary") {
+        return match a {
+            Term::Atom(id) => BifResult::Ok(heap.alloc_binary(copy_bytes(atoms.get_bytes(id)))),
+            _ => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if bytes_eq(name, b"binary_to_atom") {
+        let mut raw = Vec::new();
+        if !collect_iolist(heap, a, &mut raw) { return BifResult::Err(ATOM_BADARG); }
+        return BifResult::Ok(Term::Atom(atoms.intern(raw.as_slice())));
+    }
+    if bytes_eq(name, b"integer_to_list") {
+        let base = match b { Term::Small(r) if r >= 2 && r <= 36 => r as u64, _ => return BifResult::Err(ATOM_BADARG) };
+        let n = match a { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(heap.alloc_string(format_int_radix(n, base).as_slice()));
+    }
+    if bytes_eq(name, b"list_to_integer") {
+        let base = match b { Term::Small(r) if r >= 2 && r <= 36 => r as i64, _ => return BifResult::Err(ATOM_BADARG) };
+        let bs = match list_to_bytes(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return parse_int_radix(bs.as_slice(), base);
+    }
+    if bytes_eq(name, b"split_binary") {
+        let pos = match b { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let total_bits = match a {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Binary(bin)) if (bin.bit_len % 8) == 0 => bin.bit_len,
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if pos * 8 > total_bits { return BifResult::Err(ATOM_BADARG); }
+        let p1 = match slice_binary_bits(heap, a, 0, pos * 8) { Some(t) => t, None => return BifResult::Err(ATOM_BADARG) };
+        let p2 = match slice_binary_bits(heap, a, pos * 8, total_bits - pos * 8) { Some(t) => t, None => return BifResult::Err(ATOM_BADARG) };
+        let mut tup = Vec::new();
+        tup.push(p1);
+        tup.push(p2);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if bytes_eq(name, b"phash2") {
+        let range = match b { Term::Small(r) if r >= 1 => r as u64, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(Term::Small((hash_term(heap, atoms, a) % range) as i64));
+    }
+    BifResult::NotFound
+}
+
+fn dispatch_erlang_data_bif3(
+    heap: &mut Heap,
+    _atoms: &mut AtomTable,
+    name: &[u8],
+    a: Term,
+    b: Term,
+    c: Term,
+) -> BifResult {
+    if bytes_eq(name, b"setelement") {
+        let idx = match a { Term::Small(n) if n >= 1 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut es = match b {
+            Term::Boxed(ti) => match heap.get(ti) {
+                Some(HeapObj::Tuple(src)) if idx <= src.len() => {
+                    let mut v = Vec::new();
+                    let mut i: usize = 0;
+                    while i < src.len() { v.push(src[i]); i += 1; }
+                    v
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        es[idx - 1] = c;
+        return BifResult::Ok(heap.alloc_tuple(es));
+    }
+    if bytes_eq(name, b"binary_part") {
+        let pos = match b { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let len_i = match c { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARG) };
+        let (start, len) = if len_i < 0 {
+            let neg_l = (0i64 - len_i) as usize;
+            if neg_l > pos { return BifResult::Err(ATOM_BADARG); }
+            (pos - neg_l, neg_l)
+        } else {
+            (pos, len_i as usize)
+        };
+        return match slice_binary_bits(heap, a, start * 8, len * 8) {
+            Some(t) => BifResult::Ok(t),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if bytes_eq(name, b"make_fun") {
+        let m = match a { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+        let f = match b { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+        let ar = match c { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(heap.alloc_fun(FunObj {
+            is_export: true,
+            mod_atom: m,
+            fun_atom: f,
+            fun_idx: 0,
+            arity: ar,
+            uniq: 0,
+            env: Vec::new(),
+        }));
+    }
+    BifResult::NotFound
+}
+
+/// Core `binary:*` BIFs (`erl_bif_binary.c`).
+pub fn dispatch_binary_bif(heap: &mut Heap, name: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 {
+        if bytes_eq(name, b"list_to_bin") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, args[0], &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(out));
+        }
+        if bytes_eq(name, b"bin_to_list") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, args[0], &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_string(out.as_slice()));
+        }
+        if bytes_eq(name, b"first") || bytes_eq(name, b"last") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, args[0], &mut out) || out.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let byte = if bytes_eq(name, b"first") { out[0] } else { out[out.len() - 1] };
+            return BifResult::Ok(Term::Small(byte as i64));
+        }
+        if bytes_eq(name, b"copy") {
+            let mut out = Vec::new();
+            if !collect_iolist(heap, args[0], &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(out));
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(name, b"at") {
+            let pos = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut out = Vec::new();
+            if !collect_iolist(heap, args[0], &mut out) || pos >= out.len() { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(out[pos] as i64));
+        }
+        if bytes_eq(name, b"copy") {
+            let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut src = Vec::new();
+            if !collect_iolist(heap, args[0], &mut src) { return BifResult::Err(ATOM_BADARG); }
+            let mut dst = Vec::new();
+            let mut r: usize = 0;
+            while r < n {
+                let mut i: usize = 0;
+                while i < src.len() { dst.push(src[i]); i += 1; }
+                r += 1;
+            }
+            return BifResult::Ok(heap.alloc_binary(dst));
+        }
+    }
+    if args.len() == 3 && bytes_eq(name, b"part") {
+        let pos = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let len = match args[2] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        return match slice_binary_bits(heap, args[0], pos * 8, len * 8) {
+            Some(t) => BifResult::Ok(t),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    BifResult::NotFound
+}
+
+fn parse_int_radix(bs: &[u8], base: i64) -> BifResult {
+    if bs.is_empty() { return BifResult::Err(ATOM_BADARG); }
+    let mut pos: usize = 0;
+    let mut neg = false;
+    if bs[0] == b'-' { neg = true; pos = 1; }
+    else if bs[0] == b'+' { pos = 1; }
+    if pos >= bs.len() { return BifResult::Err(ATOM_BADARG); }
+    let mut acc: i64 = 0;
+    while pos < bs.len() {
+        let c = bs[pos];
+        let d: i64 = if c >= b'0' && c <= b'9' {
+            (c - b'0') as i64
+        } else if c >= b'a' && c <= b'z' {
+            (c - b'a' + 10) as i64
+        } else if c >= b'A' && c <= b'Z' {
+            (c - b'A' + 10) as i64
+        } else {
+            return BifResult::Err(ATOM_BADARG);
+        };
+        if d >= base { return BifResult::Err(ATOM_BADARG); }
+        acc = acc * base + d;
+        pos += 1;
+    }
+    BifResult::Ok(Term::Small(if neg { -acc } else { acc }))
+}
+
+fn format_int_radix(n: i64, base: u64) -> Vec<u8> {
+    if n == 0 {
+        let mut v = Vec::new();
+        v.push(b'0');
+        return v;
+    }
+    let neg = n < 0;
+    let mut mag: u64 = if neg { (0u64).wrapping_sub(n as u64) } else { n as u64 };
+    let mut rev = Vec::new();
+    while mag > 0 {
+        let d = (mag % base) as u8;
+        rev.push(if d < 10 { b'0' + d } else { b'A' + (d - 10) });
+        mag /= base;
+    }
+    let mut out = Vec::new();
+    if neg { out.push(b'-'); }
+    let mut i = rev.len();
+    while i > 0 { i -= 1; out.push(rev[i]); }
+    out
+}
+
+fn hash_term(heap: &Heap, atoms: &AtomTable, t: Term) -> u64 {
+    let mut buf = Vec::new();
+    crate::term::format_term(heap, atoms, t, &mut buf);
+    let mut h: u64 = 14695981039346656037u64;
+    let mut i: usize = 0;
+    while i < buf.len() {
+        h ^= buf[i] as u64;
+        h = h.wrapping_mul(1099511628211u64);
+        i += 1;
+    }
+    h
+}

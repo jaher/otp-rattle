@@ -1,0 +1,436 @@
+//! Phase B/C: Core Arithmetic, Bitwise, Comparison, Type-Test, and `math:` BIFs.
+//!
+//! Maps to `erts/emulator/beam/erl_arith.c`, `erl_bif_guard.c`, and `erl_math.c`.
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_BADARITH, ATOM_FALSE, ATOM_TRUE, AtomId, AtomTable, bytes_eq,
+};
+use crate::bigint::{
+    bigint_abs, bigint_div_rem, bigint_neg, bigint_shl, bigint_shr, int_add_terms, int_mul_terms,
+    int_sub_terms, term_to_bigint,
+};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::softfloat::{
+    F64_ONE, F64_PI, F64_ZERO, f64_abs, f64_add, f64_cmp, f64_div, f64_from_i64, f64_is_inf,
+    f64_is_nan, f64_is_zero, f64_mul, f64_neg, f64_sub, f64_to_i64_trunc,
+};
+use crate::term::{
+    bigint_to_term, is_float, is_integer, is_number, term_cmp, term_eq_arith, term_eq_exact,
+    term_to_f64_bits,
+};
+
+#[derive(Copy, Clone)]
+pub enum BifResult {
+    Ok(Term),
+    Err(AtomId),
+    NotFound,
+}
+
+pub fn bool_term(b: bool) -> Term {
+    Term::Atom(if b { ATOM_TRUE } else { ATOM_FALSE })
+}
+
+fn check_float_res(heap: &mut Heap, bits: u64) -> BifResult {
+    if f64_is_nan(bits) || f64_is_inf(bits) {
+        BifResult::Err(ATOM_BADARITH)
+    } else {
+        BifResult::Ok(heap.alloc_float(bits))
+    }
+}
+
+pub fn bif_add(heap: &mut Heap, a: Term, b: Term) -> BifResult {
+    if !is_number(heap, a) || !is_number(heap, b) {
+        return BifResult::Err(ATOM_BADARITH);
+    }
+    if is_integer(heap, a) && is_integer(heap, b) {
+        return match int_add_terms(heap, a, b) {
+            Some(t) => BifResult::Ok(t),
+            None => BifResult::Err(ATOM_BADARITH),
+        };
+    }
+    let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    check_float_res(heap, f64_add(fa, fb))
+}
+
+pub fn bif_sub(heap: &mut Heap, a: Term, b: Term) -> BifResult {
+    if !is_number(heap, a) || !is_number(heap, b) {
+        return BifResult::Err(ATOM_BADARITH);
+    }
+    if is_integer(heap, a) && is_integer(heap, b) {
+        return match int_sub_terms(heap, a, b) {
+            Some(t) => BifResult::Ok(t),
+            None => BifResult::Err(ATOM_BADARITH),
+        };
+    }
+    let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    check_float_res(heap, f64_sub(fa, fb))
+}
+
+pub fn bif_mul(heap: &mut Heap, a: Term, b: Term) -> BifResult {
+    if !is_number(heap, a) || !is_number(heap, b) {
+        return BifResult::Err(ATOM_BADARITH);
+    }
+    if is_integer(heap, a) && is_integer(heap, b) {
+        return match int_mul_terms(heap, a, b) {
+            Some(t) => BifResult::Ok(t),
+            None => BifResult::Err(ATOM_BADARITH),
+        };
+    }
+    let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    check_float_res(heap, f64_mul(fa, fb))
+}
+
+pub fn bif_fdiv(heap: &mut Heap, a: Term, b: Term) -> BifResult {
+    let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    match f64_div(fa, fb) {
+        Some(r) => check_float_res(heap, r),
+        None => BifResult::Err(ATOM_BADARITH),
+    }
+}
+
+pub fn bif_int_div(heap: &mut Heap, a: Term, b: Term) -> BifResult {
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            if y == 0 { return BifResult::Err(ATOM_BADARITH); }
+            if let Some(q) = x.checked_div(y) {
+                return BifResult::Ok(Term::Small(q));
+            }
+        }
+        _ => {}
+    }
+    let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    match bigint_div_rem(&ba, &bb) {
+        Some((q, _)) => BifResult::Ok(bigint_to_term(heap, q)),
+        None => BifResult::Err(ATOM_BADARITH),
+    }
+}
+
+pub fn bif_int_rem(heap: &mut Heap, a: Term, b: Term) -> BifResult {
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            if y == 0 { return BifResult::Err(ATOM_BADARITH); }
+            if let Some(r) = x.checked_rem(y) {
+                return BifResult::Ok(Term::Small(r));
+            }
+        }
+        _ => {}
+    }
+    let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+    match bigint_div_rem(&ba, &bb) {
+        Some((_, r)) => BifResult::Ok(bigint_to_term(heap, r)),
+        None => BifResult::Err(ATOM_BADARITH),
+    }
+}
+
+pub fn bif_bitwise(heap: &mut Heap, op: u8, a: Term, b: Term) -> BifResult {
+    // op: 0=band, 1=bor, 2=bxor, 3=bsl, 4=bsr
+    if op == 3 || op == 4 {
+        let shift_i = match b {
+            Term::Small(n) => n,
+            _ => return BifResult::Err(ATOM_BADARITH),
+        };
+        let is_left = (op == 3 && shift_i >= 0) || (op == 4 && shift_i < 0);
+        let mag = if shift_i < 0 { (0i64 - shift_i) as u32 } else { shift_i as u32 };
+        if mag > 1_000_000 {
+            return BifResult::Err(ATOM_BADARITH);
+        }
+        if let Term::Small(x) = a {
+            if !is_left && mag < 64 {
+                return BifResult::Ok(Term::Small(x >> mag));
+            }
+            if !is_left && mag >= 64 {
+                return BifResult::Ok(Term::Small(if x < 0 { -1 } else { 0 }));
+            }
+        }
+        let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+        let res = if is_left { bigint_shl(&ba, mag) } else { bigint_shr(&ba, mag) };
+        return BifResult::Ok(bigint_to_term(heap, res));
+    }
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            let v = if op == 0 { x & y } else if op == 1 { x | y } else { x ^ y };
+            BifResult::Ok(Term::Small(v))
+        }
+        _ => {
+            // BigInt bitwise fallback via 2's complement limb expansion
+            let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            let n = if ba.limbs.len() > bb.limbs.len() { ba.limbs.len() } else { bb.limbs.len() };
+            let mut out: Vec<u32> = Vec::new();
+            let mut i: usize = 0;
+            while i < n {
+                let la = if i < ba.limbs.len() { ba.limbs[i] } else { 0 };
+                let lb = if i < bb.limbs.len() { bb.limbs[i] } else { 0 };
+                let w = if op == 0 { la & lb } else if op == 1 { la | lb } else { la ^ lb };
+                out.push(w);
+                i += 1;
+            }
+            BifResult::Ok(bigint_to_term(heap, crate::heap::BigIntObj { neg: false, limbs: out }))
+        }
+    }
+}
+
+pub fn bif_unary(heap: &mut Heap, name: &[u8], a: Term) -> BifResult {
+    if bytes_eq(name, b"-") {
+        if let Term::Small(x) = a {
+            if let Some(nx) = x.checked_neg() { return BifResult::Ok(Term::Small(nx)); }
+        }
+        if is_integer(heap, a) {
+            let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return BifResult::Ok(bigint_to_term(heap, bigint_neg(&ba)));
+        }
+        if let Some(fb) = term_to_f64_bits(heap, a) {
+            return BifResult::Ok(heap.alloc_float(f64_neg(fb)));
+        }
+        return BifResult::Err(ATOM_BADARITH);
+    }
+    if bytes_eq(name, b"+") {
+        return if is_number(heap, a) { BifResult::Ok(a) } else { BifResult::Err(ATOM_BADARITH) };
+    }
+    if bytes_eq(name, b"bnot") {
+        if let Term::Small(x) = a {
+            return BifResult::Ok(Term::Small(!x));
+        }
+        return BifResult::Err(ATOM_BADARITH);
+    }
+    if bytes_eq(name, b"abs") {
+        if let Term::Small(x) = a {
+            if let Some(ax) = x.checked_abs() { return BifResult::Ok(Term::Small(ax)); }
+        }
+        if is_integer(heap, a) {
+            let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(bigint_to_term(heap, bigint_abs(&ba)));
+        }
+        if let Some(fb) = term_to_f64_bits(heap, a) {
+            return BifResult::Ok(heap.alloc_float(f64_abs(fb)));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if bytes_eq(name, b"float") {
+        return match term_to_f64_bits(heap, a) {
+            Some(fb) => check_float_res(heap, fb),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if bytes_eq(name, b"trunc") || bytes_eq(name, b"floor") || bytes_eq(name, b"ceil") || bytes_eq(name, b"round") {
+        if is_integer(heap, a) {
+            return BifResult::Ok(a);
+        }
+        let fb = match term_to_f64_bits(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let tr = match f64_to_i64_trunc(fb) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(name, b"trunc") {
+            return BifResult::Ok(Term::Small(tr));
+        }
+        let tr_f = f64_from_i64(tr);
+        let cmp = f64_cmp(fb, tr_f);
+        if bytes_eq(name, b"floor") {
+            return BifResult::Ok(Term::Small(if cmp < 0 { tr - 1 } else { tr }));
+        }
+        if bytes_eq(name, b"ceil") {
+            return BifResult::Ok(Term::Small(if cmp > 0 { tr + 1 } else { tr }));
+        }
+        // round: half away from zero
+        let half = match f64_div(F64_ONE, f64_from_i64(2)) { Some(h) => h, None => F64_ZERO };
+        let frac_abs = f64_abs(f64_sub(fb, tr_f));
+        if f64_cmp(frac_abs, half) >= 0 {
+            return BifResult::Ok(Term::Small(if cmp < 0 { tr - 1 } else { tr + 1 }));
+        }
+        return BifResult::Ok(Term::Small(tr));
+    }
+    BifResult::NotFound
+}
+
+/// Dispatches guard type-test and comparison BIFs on `erlang:*`.
+pub fn dispatch_erlang_guard_bif(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    name: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 {
+        let a = args[0];
+        if bytes_eq(name, b"is_atom") { return BifResult::Ok(bool_term(matches_atom(a))); }
+        if bytes_eq(name, b"is_boolean") { return BifResult::Ok(bool_term(matches_bool(a))); }
+        if bytes_eq(name, b"is_integer") { return BifResult::Ok(bool_term(is_integer(heap, a))); }
+        if bytes_eq(name, b"is_float") { return BifResult::Ok(bool_term(is_float(heap, a))); }
+        if bytes_eq(name, b"is_number") { return BifResult::Ok(bool_term(is_number(heap, a))); }
+        if bytes_eq(name, b"is_list") { return BifResult::Ok(bool_term(is_list(heap, a))); }
+        if bytes_eq(name, b"is_tuple") { return BifResult::Ok(bool_term(is_tuple(heap, a))); }
+        if bytes_eq(name, b"is_map") { return BifResult::Ok(bool_term(is_map(heap, a))); }
+        if bytes_eq(name, b"is_binary") { return BifResult::Ok(bool_term(is_binary(heap, a))); }
+        if bytes_eq(name, b"is_bitstring") { return BifResult::Ok(bool_term(is_bitstring(heap, a))); }
+        if bytes_eq(name, b"is_function") { return BifResult::Ok(bool_term(is_fun(heap, a))); }
+        if bytes_eq(name, b"is_pid") { return BifResult::Ok(bool_term(matches_pid(a))); }
+        if bytes_eq(name, b"is_reference") { return BifResult::Ok(bool_term(matches_ref(a))); }
+        if bytes_eq(name, b"is_port") { return BifResult::Ok(bool_term(matches_port(a))); }
+        if bytes_eq(name, b"not") {
+            return match a {
+                Term::Atom(ATOM_TRUE) => BifResult::Ok(bool_term(false)),
+                Term::Atom(ATOM_FALSE) => BifResult::Ok(bool_term(true)),
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        return bif_unary(heap, name, a);
+    }
+    if args.len() == 2 {
+        let a = args[0];
+        let b = args[1];
+        if bytes_eq(name, b"+") { return bif_add(heap, a, b); }
+        if bytes_eq(name, b"-") { return bif_sub(heap, a, b); }
+        if bytes_eq(name, b"*") { return bif_mul(heap, a, b); }
+        if bytes_eq(name, b"/") { return bif_fdiv(heap, a, b); }
+        if bytes_eq(name, b"div") { return bif_int_div(heap, a, b); }
+        if bytes_eq(name, b"rem") { return bif_int_rem(heap, a, b); }
+        if bytes_eq(name, b"band") { return bif_bitwise(heap, 0, a, b); }
+        if bytes_eq(name, b"bor") { return bif_bitwise(heap, 1, a, b); }
+        if bytes_eq(name, b"bxor") { return bif_bitwise(heap, 2, a, b); }
+        if bytes_eq(name, b"bsl") { return bif_bitwise(heap, 3, a, b); }
+        if bytes_eq(name, b"bsr") { return bif_bitwise(heap, 4, a, b); }
+        if bytes_eq(name, b"=:=") { return BifResult::Ok(bool_term(term_eq_exact(heap, atoms, a, b))); }
+        if bytes_eq(name, b"=/=") { return BifResult::Ok(bool_term(!term_eq_exact(heap, atoms, a, b))); }
+        if bytes_eq(name, b"==") { return BifResult::Ok(bool_term(term_eq_arith(heap, atoms, a, b))); }
+        if bytes_eq(name, b"/=") { return BifResult::Ok(bool_term(!term_eq_arith(heap, atoms, a, b))); }
+        if bytes_eq(name, b"<") { return BifResult::Ok(bool_term(term_cmp(heap, atoms, a, b, false) < 0)); }
+        if bytes_eq(name, b"=<") { return BifResult::Ok(bool_term(term_cmp(heap, atoms, a, b, false) <= 0)); }
+        if bytes_eq(name, b">") { return BifResult::Ok(bool_term(term_cmp(heap, atoms, a, b, false) > 0)); }
+        if bytes_eq(name, b">=") { return BifResult::Ok(bool_term(term_cmp(heap, atoms, a, b, false) >= 0)); }
+        if bytes_eq(name, b"min") {
+            return BifResult::Ok(if term_cmp(heap, atoms, a, b, false) <= 0 { a } else { b });
+        }
+        if bytes_eq(name, b"max") {
+            return BifResult::Ok(if term_cmp(heap, atoms, a, b, false) >= 0 { a } else { b });
+        }
+        if bytes_eq(name, b"and") || bytes_eq(name, b"or") || bytes_eq(name, b"xor") {
+            let ba = match a { Term::Atom(ATOM_TRUE) => true, Term::Atom(ATOM_FALSE) => false, _ => return BifResult::Err(ATOM_BADARG) };
+            let bb = match b { Term::Atom(ATOM_TRUE) => true, Term::Atom(ATOM_FALSE) => false, _ => return BifResult::Err(ATOM_BADARG) };
+            if bytes_eq(name, b"and") { return BifResult::Ok(bool_term(ba && bb)); }
+            if bytes_eq(name, b"or") { return BifResult::Ok(bool_term(ba || bb)); }
+            return BifResult::Ok(bool_term(ba != bb));
+        }
+        if bytes_eq(name, b"is_function") {
+            let ar = match b { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(bool_term(is_fun_arity(heap, a, ar)));
+        }
+    }
+    BifResult::NotFound
+}
+
+/// Pure soft-float `math:*` BIFs (maps to `erts/emulator/beam/erl_math.c`).
+pub fn dispatch_math_bif(heap: &mut Heap, name: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(name, b"pi") {
+        return BifResult::Ok(heap.alloc_float(F64_PI));
+    }
+    if args.len() == 1 {
+        let x = match term_to_f64_bits(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(name, b"sqrt") {
+            if f64_cmp(x, F64_ZERO) < 0 { return BifResult::Err(ATOM_BADARITH); }
+            if f64_is_zero(x) { return BifResult::Ok(heap.alloc_float(F64_ZERO)); }
+            // Newton-Raphson sqrt over softfloat (16 iterations -> full 53-bit precision).
+            let mut g = f64_add(x, F64_ONE);
+            let two = f64_from_i64(2);
+            let mut i: usize = 0;
+            while i < 24 {
+                let q = match f64_div(x, g) { Some(v) => v, None => break };
+                g = match f64_div(f64_add(g, q), two) { Some(v) => v, None => break };
+                i += 1;
+            }
+            return check_float_res(heap, g);
+        }
+        if bytes_eq(name, b"ceil") || bytes_eq(name, b"floor") {
+            let r = bif_unary(heap, name, args[0]);
+            return match r {
+                BifResult::Ok(Term::Small(n)) => BifResult::Ok(heap.alloc_float(f64_from_i64(n))),
+                other => other,
+            };
+        }
+    }
+    if args.len() == 2 && bytes_eq(name, b"pow") {
+        let base = match term_to_f64_bits(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let exp_i = match args[1] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARITH) };
+        let neg = exp_i < 0;
+        let mut e: u64 = if neg { (0i64 - exp_i) as u64 } else { exp_i as u64 };
+        let mut acc = F64_ONE;
+        let mut cur = base;
+        while e > 0 {
+            if (e & 1) != 0 { acc = f64_mul(acc, cur); }
+            cur = f64_mul(cur, cur);
+            e >>= 1;
+        }
+        let res = if neg {
+            match f64_div(F64_ONE, acc) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) }
+        } else {
+            acc
+        };
+        return check_float_res(heap, res);
+    }
+    BifResult::NotFound
+}
+
+pub fn matches_atom(t: Term) -> bool { match t { Term::Atom(_) => true, _ => false } }
+pub fn matches_bool(t: Term) -> bool { match t { Term::Atom(ATOM_TRUE) | Term::Atom(ATOM_FALSE) => true, _ => false } }
+pub fn matches_pid(t: Term) -> bool { match t { Term::Pid(_) => true, _ => false } }
+pub fn matches_ref(t: Term) -> bool { match t { Term::Ref(_) => true, _ => false } }
+pub fn matches_port(t: Term) -> bool { match t { Term::Port(_) => true, _ => false } }
+
+pub fn is_list(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Nil => true,
+        Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Cons(_, _)) => true, _ => false },
+        _ => false,
+    }
+}
+
+pub fn is_tuple(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Tuple(_)) => true, _ => false },
+        _ => false,
+    }
+}
+
+pub fn is_map(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Map(_)) => true, _ => false },
+        _ => false,
+    }
+}
+
+pub fn is_bitstring(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Binary(_)) => true, _ => false },
+        _ => false,
+    }
+}
+
+pub fn is_binary(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(b)) => (b.bit_len % 8) == 0,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn is_fun(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Fun(_)) => true, _ => false },
+        _ => false,
+    }
+}
+
+pub fn is_fun_arity(heap: &Heap, t: Term, arity: usize) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Fun(f)) => f.arity == arity,
+            _ => false,
+        },
+        _ => false,
+    }
+}

@@ -1,0 +1,315 @@
+//! Arbitrary-precision Erlang BigInt arithmetic.
+//! Maps to `erts/emulator/beam/big.c`.
+
+use std::vec::Vec;
+use crate::heap::{BigIntObj, Heap, HeapObj, Term};
+use crate::term::{bigint_normalize, bigint_to_term, cmp_limbs, i64_to_bigint};
+
+fn copy_limbs(src: &[u32]) -> Vec<u32> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        v.push(src[i]);
+        i += 1;
+    }
+    v
+}
+
+pub fn term_to_bigint(heap: &Heap, t: Term) -> Option<BigIntObj> {
+    match t {
+        Term::Small(n) => Some(i64_to_bigint(n)),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::BigInt(bi)) => Some(BigIntObj {
+                neg: bi.neg,
+                limbs: copy_limbs(bi.limbs.as_slice()),
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn add_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() };
+    let mut out = Vec::new();
+    let mut carry: u64 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let av: u64 = if i < a.len() { a[i] as u64 } else { 0 };
+        let bv: u64 = if i < b.len() { b[i] as u64 } else { 0 };
+        let sum = av + bv + carry;
+        out.push((sum & 0xFFFF_FFFF) as u32);
+        carry = sum >> 32;
+        i += 1;
+    }
+    if carry > 0 {
+        out.push(carry as u32);
+    }
+    out
+}
+
+/// Assumes `a >= b` (unsigned magnitude).
+fn sub_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut borrow: i64 = 0;
+    let mut i: usize = 0;
+    while i < a.len() {
+        let av: i64 = a[i] as i64;
+        let bv: i64 = if i < b.len() { b[i] as i64 } else { 0 };
+        let mut diff = av - bv - borrow;
+        if diff < 0 {
+            diff += 4294967296i64;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        out.push(diff as u32);
+        i += 1;
+    }
+    out
+}
+
+fn mul_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let total = a.len() + b.len();
+    let mut k: usize = 0;
+    while k < total {
+        out.push(0);
+        k += 1;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        let mut carry: u64 = 0;
+        let mut j: usize = 0;
+        while j < b.len() {
+            let prod = (a[i] as u64) * (b[j] as u64) + (out[i + j] as u64) + carry;
+            out[i + j] = (prod & 0xFFFF_FFFF) as u32;
+            carry = prod >> 32;
+            j += 1;
+        }
+        out[i + b.len()] = ((out[i + b.len()] as u64) + carry) as u32;
+        i += 1;
+    }
+    out
+}
+
+pub fn bigint_add(a: &BigIntObj, b: &BigIntObj) -> BigIntObj {
+    if a.neg == b.neg {
+        return bigint_normalize(BigIntObj {
+            neg: a.neg,
+            limbs: add_limbs(a.limbs.as_slice(), b.limbs.as_slice()),
+        });
+    }
+    let c = cmp_limbs(a.limbs.as_slice(), b.limbs.as_slice());
+    if c == 0 {
+        return BigIntObj { neg: false, limbs: Vec::new() };
+    }
+    if c > 0 {
+        bigint_normalize(BigIntObj {
+            neg: a.neg,
+            limbs: sub_limbs(a.limbs.as_slice(), b.limbs.as_slice()),
+        })
+    } else {
+        bigint_normalize(BigIntObj {
+            neg: b.neg,
+            limbs: sub_limbs(b.limbs.as_slice(), a.limbs.as_slice()),
+        })
+    }
+}
+
+pub fn bigint_sub(a: &BigIntObj, b: &BigIntObj) -> BigIntObj {
+    let nb = BigIntObj {
+        neg: !b.neg,
+        limbs: copy_limbs(b.limbs.as_slice()),
+    };
+    bigint_add(a, &nb)
+}
+
+pub fn bigint_mul(a: &BigIntObj, b: &BigIntObj) -> BigIntObj {
+    bigint_normalize(BigIntObj {
+        neg: a.neg != b.neg,
+        limbs: mul_limbs(a.limbs.as_slice(), b.limbs.as_slice()),
+    })
+}
+
+pub fn bigint_neg(a: &BigIntObj) -> BigIntObj {
+    bigint_normalize(BigIntObj {
+        neg: !a.neg,
+        limbs: copy_limbs(a.limbs.as_slice()),
+    })
+}
+
+pub fn bigint_abs(a: &BigIntObj) -> BigIntObj {
+    bigint_normalize(BigIntObj {
+        neg: false,
+        limbs: copy_limbs(a.limbs.as_slice()),
+    })
+}
+
+fn shl_limbs_1(limbs: &mut Vec<u32>, bit_in: u32) {
+    let mut carry: u32 = bit_in & 1;
+    let mut i: usize = 0;
+    while i < limbs.len() {
+        let next_carry = limbs[i] >> 31;
+        limbs[i] = (limbs[i] << 1) | carry;
+        carry = next_carry;
+        i += 1;
+    }
+    if carry != 0 {
+        limbs.push(carry);
+    }
+}
+
+/// Truncating integer division & remainder (exact Erlang `div` / `rem` semantics).
+pub fn bigint_div_rem(a: &BigIntObj, b: &BigIntObj) -> Option<(BigIntObj, BigIntObj)> {
+    if b.limbs.is_empty() {
+        return None;
+    }
+    let c = cmp_limbs(a.limbs.as_slice(), b.limbs.as_slice());
+    if c < 0 {
+        return Some((
+            BigIntObj { neg: false, limbs: Vec::new() },
+            bigint_normalize(BigIntObj { neg: a.neg, limbs: copy_limbs(a.limbs.as_slice()) }),
+        ));
+    }
+    // Binary long division on unsigned magnitudes.
+    let mut q_limbs: Vec<u32> = Vec::new();
+    let mut k: usize = 0;
+    while k < a.limbs.len() { q_limbs.push(0); k += 1; }
+    let mut rem_limbs: Vec<u32> = Vec::new();
+
+    let total_bits = a.limbs.len() * 32;
+    let mut bit = total_bits;
+    while bit > 0 {
+        bit -= 1;
+        let li = bit / 32;
+        let bi = (bit % 32) as u32;
+        let cur_bit = (a.limbs[li] >> bi) & 1;
+        shl_limbs_1(&mut rem_limbs, cur_bit);
+        while !rem_limbs.is_empty() && rem_limbs[rem_limbs.len() - 1] == 0 {
+            let _ = rem_limbs.pop();
+        }
+        if cmp_limbs(rem_limbs.as_slice(), b.limbs.as_slice()) >= 0 {
+            rem_limbs = sub_limbs(rem_limbs.as_slice(), b.limbs.as_slice());
+            while !rem_limbs.is_empty() && rem_limbs[rem_limbs.len() - 1] == 0 {
+                let _ = rem_limbs.pop();
+            }
+            q_limbs[li] |= 1u32 << bi;
+        }
+    }
+    let q = bigint_normalize(BigIntObj { neg: a.neg != b.neg, limbs: q_limbs });
+    let r = bigint_normalize(BigIntObj { neg: a.neg, limbs: rem_limbs });
+    Some((q, r))
+}
+
+pub fn bigint_shl(a: &BigIntObj, shift: u32) -> BigIntObj {
+    if a.limbs.is_empty() || shift == 0 {
+        return bigint_normalize(BigIntObj { neg: a.neg, limbs: copy_limbs(a.limbs.as_slice()) });
+    }
+    let word_shift = (shift / 32) as usize;
+    let bit_shift = shift % 32;
+    let mut out = Vec::new();
+    let mut w: usize = 0;
+    while w < word_shift { out.push(0); w += 1; }
+    let mut carry: u32 = 0;
+    let mut i: usize = 0;
+    while i < a.limbs.len() {
+        if bit_shift == 0 {
+            out.push(a.limbs[i]);
+        } else {
+            out.push((a.limbs[i] << bit_shift) | carry);
+            carry = a.limbs[i] >> (32 - bit_shift);
+        }
+        i += 1;
+    }
+    if carry != 0 {
+        out.push(carry);
+    }
+    bigint_normalize(BigIntObj { neg: a.neg, limbs: out })
+}
+
+pub fn bigint_shr(a: &BigIntObj, shift: u32) -> BigIntObj {
+    if a.limbs.is_empty() || shift == 0 {
+        return bigint_normalize(BigIntObj { neg: a.neg, limbs: copy_limbs(a.limbs.as_slice()) });
+    }
+    let word_shift = (shift / 32) as usize;
+    let bit_shift = shift % 32;
+    if word_shift >= a.limbs.len() {
+        return if a.neg { i64_to_bigint(-1) } else { i64_to_bigint(0) };
+    }
+    let mut out = Vec::new();
+    let mut i = word_shift;
+    while i < a.limbs.len() {
+        let lo = a.limbs[i] >> bit_shift;
+        let hi = if bit_shift > 0 && i + 1 < a.limbs.len() {
+            a.limbs[i + 1] << (32 - bit_shift)
+        } else {
+            0
+        };
+        out.push(lo | hi);
+        i += 1;
+    }
+    let res = bigint_normalize(BigIntObj { neg: a.neg, limbs: out });
+    if a.neg {
+        // Arithmetic floor right shift for negative numbers: if any dropped bit was 1, subtract 1.
+        let mut dropped_nonzero = false;
+        let mut k: usize = 0;
+        while k < word_shift {
+            if a.limbs[k] != 0 { dropped_nonzero = true; }
+            k += 1;
+        }
+        if bit_shift > 0 && (a.limbs[word_shift] & ((1u32 << bit_shift) - 1)) != 0 {
+            dropped_nonzero = true;
+        }
+        if dropped_nonzero {
+            let one = i64_to_bigint(1);
+            return bigint_sub(&res, &one);
+        }
+    }
+    res
+}
+
+pub fn int_add_terms(heap: &mut Heap, a: Term, b: Term) -> Option<Term> {
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            if let Some(s) = x.checked_add(y) {
+                return Some(Term::Small(s));
+            }
+        }
+        _ => {}
+    }
+    let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return None };
+    let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return None };
+    Some(bigint_to_term(heap, bigint_add(&ba, &bb)))
+}
+
+pub fn int_sub_terms(heap: &mut Heap, a: Term, b: Term) -> Option<Term> {
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            if let Some(d) = x.checked_sub(y) {
+                return Some(Term::Small(d));
+            }
+        }
+        _ => {}
+    }
+    let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return None };
+    let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return None };
+    Some(bigint_to_term(heap, bigint_sub(&ba, &bb)))
+}
+
+pub fn int_mul_terms(heap: &mut Heap, a: Term, b: Term) -> Option<Term> {
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            if let Some(p) = x.checked_mul(y) {
+                return Some(Term::Small(p));
+            }
+        }
+        _ => {}
+    }
+    let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return None };
+    let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return None };
+    Some(bigint_to_term(heap, bigint_mul(&ba, &bb)))
+}

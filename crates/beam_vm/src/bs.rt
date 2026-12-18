@@ -1,0 +1,293 @@
+//! Phase B/C: BEAM Bit-Syntax Matching & Construction Engine.
+//!
+//! Maps to `erts/emulator/beam/erl_bits.c` and `beam_emu.c`:
+//! Implements OTP 25-29 unified bit-syntax instructions:
+//! - `bs_start_match3/4`, `bs_match` (`ensure_at_least`, `ensure_exactly`, `integer`,
+//!   `binary`, `utf8`, `skip`, `==`, `get_tail`), `bs_get_position`, `bs_set_position`,
+//!   `bs_get_tail`, `bs_test_tail2`, `bs_test_unit`, `bs_create_bin` (`append`,
+//!   `private_append`, `integer`, `binary`, `utf8`, `utf16`, `utf32`, `string`).
+
+use std::vec::Vec;
+use crate::atom::{AtomId, AtomTable, bytes_eq};
+use crate::heap::{BinaryObj, Heap, HeapObj, Term};
+use crate::term::read_bit;
+
+/// Reads `num_bits` (up to 64) starting at `bit_pos` from `bin`.
+pub fn read_bits_u64(bin: &BinaryObj, bit_pos: usize, num_bits: usize, little: bool) -> Option<u64> {
+    if bit_pos + num_bits > bin.bit_len || num_bits > 64 {
+        return None;
+    }
+    if num_bits == 0 {
+        return Some(0);
+    }
+    if little && (num_bits % 8 == 0) {
+        let nbytes = num_bits / 8;
+        let mut val: u64 = 0;
+        let mut b: usize = 0;
+        while b < nbytes {
+            let mut byte_val: u64 = 0;
+            let mut k: usize = 0;
+            while k < 8 {
+                byte_val = (byte_val << 1) | (read_bit(bin, bit_pos + b * 8 + k) as u64);
+                k += 1;
+            }
+            val |= byte_val << (b * 8);
+            b += 1;
+        }
+        return Some(val);
+    }
+    let mut val: u64 = 0;
+    let mut i: usize = 0;
+    while i < num_bits {
+        val = (val << 1) | (read_bit(bin, bit_pos + i) as u64);
+        i += 1;
+    }
+    Some(val)
+}
+
+pub fn sign_extend(val: u64, num_bits: usize) -> i64 {
+    if num_bits == 0 || num_bits >= 64 {
+        return val as i64;
+    }
+    let sign_bit = 1u64 << (num_bits - 1);
+    if (val & sign_bit) != 0 {
+        let mask = !((1u64 << num_bits) - 1);
+        (val | mask) as i64
+    } else {
+        val as i64
+    }
+}
+
+/// Decodes one UTF-8 codepoint starting at `bit_pos` (byte-aligned or arbitrary bit offset).
+/// Returns `(codepoint, bits_consumed)`.
+pub fn read_utf8(bin: &BinaryObj, bit_pos: usize) -> Option<(u32, usize)> {
+    let b0 = match read_bits_u64(bin, bit_pos, 8, false) { Some(v) => v as u32, None => return None };
+    if b0 < 0x80 {
+        return Some((b0, 8));
+    }
+    if (b0 & 0xE0) == 0xC0 {
+        let b1 = match read_bits_u64(bin, bit_pos + 8, 8, false) { Some(v) => v as u32, None => return None };
+        if (b1 & 0xC0) != 0x80 { return None; }
+        let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+        if cp < 0x80 { return None; }
+        return Some((cp, 16));
+    }
+    if (b0 & 0xF0) == 0xE0 {
+        let b1 = match read_bits_u64(bin, bit_pos + 8, 8, false) { Some(v) => v as u32, None => return None };
+        let b2 = match read_bits_u64(bin, bit_pos + 16, 8, false) { Some(v) => v as u32, None => return None };
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return None; }
+        let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F);
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF) { return None; }
+        return Some((cp, 24));
+    }
+    if (b0 & 0xF8) == 0xF0 {
+        let b1 = match read_bits_u64(bin, bit_pos + 8, 8, false) { Some(v) => v as u32, None => return None };
+        let b2 = match read_bits_u64(bin, bit_pos + 16, 8, false) { Some(v) => v as u32, None => return None };
+        let b3 = match read_bits_u64(bin, bit_pos + 24, 8, false) { Some(v) => v as u32, None => return None };
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return None; }
+        let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F);
+        if cp < 0x10000 || cp > 0x10FFFF { return None; }
+        return Some((cp, 32));
+    }
+    None
+}
+
+/// Dynamic bit-level builder used by `bs_create_bin` (`erl_bits.c`).
+#[derive(Drop)]
+pub struct BitWriter {
+    pub bytes: Vec<u8>,
+    pub bit_len: usize,
+}
+
+impl BitWriter {
+    pub fn new() -> BitWriter {
+        BitWriter { bytes: Vec::new(), bit_len: 0 }
+    }
+
+    pub fn push_bit(&mut self, bit: u8) {
+        let byte_idx = self.bit_len / 8;
+        let bit_in_byte = 7 - (self.bit_len % 8);
+        if byte_idx >= self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if (bit & 1) != 0 {
+            self.bytes[byte_idx] |= 1u8 << bit_in_byte;
+        }
+        self.bit_len += 1;
+    }
+
+    pub fn push_byte(&mut self, b: u8) {
+        if (self.bit_len % 8) == 0 {
+            self.bytes.push(b);
+            self.bit_len += 8;
+        } else {
+            let mut k: usize = 8;
+            while k > 0 {
+                k -= 1;
+                self.push_bit((b >> k) & 1);
+            }
+        }
+    }
+
+    pub fn push_int(&mut self, val: u64, num_bits: usize, little: bool) {
+        if num_bits == 0 {
+            return;
+        }
+        if little && (num_bits % 8 == 0) {
+            let nbytes = num_bits / 8;
+            let mut i: usize = 0;
+            while i < nbytes {
+                self.push_byte(((val >> (i * 8)) & 0xFF) as u8);
+                i += 1;
+            }
+            return;
+        }
+        let mut i = num_bits;
+        while i > 0 {
+            i -= 1;
+            let bit = if i < 64 { ((val >> i) & 1) as u8 } else { 0 };
+            self.push_bit(bit);
+        }
+    }
+
+    pub fn push_binary_slice(&mut self, bin: &BinaryObj, num_bits: usize) -> bool {
+        if num_bits > bin.bit_len {
+            return false;
+        }
+        if (self.bit_len % 8 == 0) && (bin.bit_offset % 8 == 0) && (num_bits % 8 == 0) {
+            let start = bin.bit_offset / 8;
+            let nbytes = num_bits / 8;
+            let mut i: usize = 0;
+            while i < nbytes {
+                self.bytes.push(bin.bytes[start + i]);
+                i += 1;
+            }
+            self.bit_len += num_bits;
+            return true;
+        }
+        let mut i: usize = 0;
+        while i < num_bits {
+            self.push_bit(read_bit(bin, i));
+            i += 1;
+        }
+        true
+    }
+
+    pub fn push_utf8(&mut self, cp: u32) -> bool {
+        if cp < 0x80 {
+            self.push_byte(cp as u8);
+            true
+        } else if cp < 0x800 {
+            self.push_byte((0xC0 | (cp >> 6)) as u8);
+            self.push_byte((0x80 | (cp & 0x3F)) as u8);
+            true
+        } else if cp < 0xD800 || (cp >= 0xE000 && cp < 0x10000) {
+            self.push_byte((0xE0 | (cp >> 12)) as u8);
+            self.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+            self.push_byte((0x80 | (cp & 0x3F)) as u8);
+            true
+        } else if cp >= 0x10000 && cp <= 0x10FFFF {
+            self.push_byte((0xF0 | (cp >> 18)) as u8);
+            self.push_byte((0x80 | ((cp >> 12) & 0x3F)) as u8);
+            self.push_byte((0x80 | ((cp >> 6) & 0x3F)) as u8);
+            self.push_byte((0x80 | (cp & 0x3F)) as u8);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn finish(self, heap: &mut Heap) -> Term {
+        heap.alloc_bitstring(self.bytes, 0, self.bit_len)
+    }
+}
+
+/// Decodes one UTF-16 codepoint starting at `bit_pos`. Returns `(codepoint, bits_consumed)`.
+pub fn read_utf16(bin: &BinaryObj, bit_pos: usize, little: bool) -> Option<(u32, usize)> {
+    let w1 = match read_bits_u64(bin, bit_pos, 16, little) { Some(v) => v as u32, None => return None };
+    if w1 < 0xD800 || w1 > 0xDFFF {
+        return Some((w1, 16));
+    }
+    if w1 >= 0xDC00 {
+        return None;
+    }
+    let w2 = match read_bits_u64(bin, bit_pos + 16, 16, little) { Some(v) => v as u32, None => return None };
+    if w2 < 0xDC00 || w2 > 0xDFFF {
+        return None;
+    }
+    let cp = 0x10000 + (((w1 - 0xD800) << 10) | (w2 - 0xDC00));
+    Some((cp, 32))
+}
+
+/// Decodes one UTF-32 codepoint starting at `bit_pos`. Returns `(codepoint, bits_consumed)`.
+pub fn read_utf32(bin: &BinaryObj, bit_pos: usize, little: bool) -> Option<(u32, usize)> {
+    let cp = match read_bits_u64(bin, bit_pos, 32, little) { Some(v) => v as u32, None => return None };
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return None;
+    }
+    Some((cp, 32))
+}
+
+/// Checks if a flag list term (`[signed, little]` or `[]`) OR legacy bitmask integer
+/// (`BSF_LITTLE=2`, `BSF_SIGNED=4`, `BSF_NATIVE=16`) has `flag_name`.
+pub fn flags_has(heap: &Heap, atoms: &AtomTable, flags: Term, flag_name: &[u8]) -> bool {
+    if let Term::Small(mask) = flags {
+        let m = mask as u64;
+        if bytes_eq(flag_name, b"little") {
+            return (m & 2) != 0 || (m & 16) != 0; // little or native (x86_64/aarch64 are LE)
+        }
+        if bytes_eq(flag_name, b"signed") {
+            return (m & 4) != 0;
+        }
+        return false;
+    }
+    let mut cur = flags;
+    loop {
+        match cur {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Cons(hd, tl)) => {
+                    if let Term::Atom(a) = *hd {
+                        let s = atoms.get_bytes(a);
+                        if bytes_eq(s, flag_name) {
+                            return true;
+                        }
+                        if bytes_eq(flag_name, b"little") && bytes_eq(s, b"native") {
+                            return true;
+                        }
+                    }
+                    cur = *tl;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+pub fn atom_is(atoms: &AtomTable, a: AtomId, name: &[u8]) -> bool {
+    bytes_eq(atoms.get_bytes(a), name)
+}
+
+/// Slices `num_bits` starting at `bit_pos` from `bin` into a newly allocated bitstring on `heap`.
+pub fn slice_binary_bits(heap: &mut Heap, data_term: Term, bit_pos: usize, num_bits: usize) -> Option<Term> {
+    let mut bw = BitWriter::new();
+    let ok = match data_term {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(bin)) => {
+                if bit_pos + num_bits > bin.bit_len {
+                    false
+                } else {
+                    let mut i: usize = 0;
+                    while i < num_bits {
+                        bw.push_bit(read_bit(bin, bit_pos + i));
+                        i += 1;
+                    }
+                    true
+                }
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if ok { Some(bw.finish(heap)) } else { None }
+}

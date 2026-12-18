@@ -30,7 +30,7 @@ pub struct CodePos {
 
 #[derive(Copy, Clone)]
 pub struct StackFrame {
-    pub ret_pos: CodePos,
+    pub ret_pos: Option<CodePos>,
     /// Base index in `y_stack` where this frame's `y(0)..y(n-1)` start.
     pub y_base: usize,
     pub num_y: usize,
@@ -127,10 +127,7 @@ impl Process {
     }
 
     pub fn push_frame(&mut self, num_y: usize) {
-        let ret_pos = match self.cp {
-            Some(c) => c,
-            None => CodePos { mod_id: 0, ip: 0 },
-        };
+        let ret_pos = self.cp;
         let y_base = self.y_stack.len();
         let mut i: usize = 0;
         while i < num_y {
@@ -144,7 +141,7 @@ impl Process {
     pub fn pop_frame(&mut self, num_y: usize) {
         if let Some(frame) = self.frames.pop() {
             self.y_stack.truncate(frame.y_base);
-            self.cp = Some(frame.ret_pos);
+            self.cp = frame.ret_pos;
         } else if num_y <= self.y_stack.len() {
             let new_len = self.y_stack.len() - num_y;
             self.y_stack.truncate(new_len);

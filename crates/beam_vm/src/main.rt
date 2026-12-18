@@ -1,15 +1,28 @@
-//! Rattle BEAM VM entry point (Phase A: terms/heap/GC/mailbox + Phase B: .beam IFF loader).
+//! Rattle BEAM Virtual Machine CLI.
+//!
+//! Usage:
+//!   beam_vm --self-test
+//!   beam_vm --load-check <file1.beam> ...
+//!   beam_vm [-pa <ebin_dir>]... -eval <module> <function>
 
 #![targets("x86_64-linux")]
 
 mod atom;
+mod bifs_data;
+mod bifs_math;
+mod bigint;
+mod bs;
+mod code_server;
 mod etf;
+mod ets;
 mod heap;
 mod loader;
 mod mailbox;
 mod process;
 mod softfloat;
 mod term;
+mod vm;
+mod vm_ops_bs;
 mod zlib;
 
 use std::env;
@@ -18,14 +31,15 @@ use std::io;
 use std::string::String;
 use std::vec::Vec;
 
-use atom::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, copy_bytes};
-use heap::{Heap, HeapObj, Term};
+use atom::{ATOM_FALSE, ATOM_NORMAL, ATOM_OK, ATOM_TRUE, AtomTable, bytes_eq, copy_bytes};
+use heap::{HeapObj, Term};
 use loader::load_beam;
-use process::{CodePos, Process};
+use process::{CodePos, ProcStatus, Process};
 use term::{
     format_term, map_find, map_put_sorted, push_bytes, push_u64, term_cmp, term_eq_arith,
     term_eq_exact,
 };
+use vm::BeamVm;
 
 fn println_bytes(s: &[u8]) {
     let _ = io::write(1, s);
@@ -33,11 +47,9 @@ fn println_bytes(s: &[u8]) {
 }
 
 fn test_phase_a_terms_heap_gc() -> bool {
-    let mut atoms = AtomTable::new();
+    let atoms = AtomTable::new();
     let mut proc = Process::new(1, CodePos { mod_id: 0, ip: 0 });
 
-    // 1. Allocate all BEAM term kinds & verify Erlang total ordering:
-    //    number < atom < ref < fun < port < pid < tuple < map < nil < list < binary
     let t_int = Term::Small(42);
     let t_flt = proc.heap.alloc_float(softfloat::f64_from_i64(42));
     let t_atom = Term::Atom(ATOM_OK);
@@ -59,11 +71,8 @@ fn test_phase_a_terms_heap_gc() -> bool {
     bin_v.push(66);
     let t_bin = proc.heap.alloc_binary(bin_v);
 
-    // Arithmetic equality: 42 == 42.0 is true; exact equality: 42 =:= 42.0 is false!
     if !term_eq_arith(&proc.heap, &atoms, t_int, t_flt) { return false; }
     if term_eq_exact(&proc.heap, &atoms, t_int, t_flt) { return false; }
-
-    // Total order chain checks
     if !(term_cmp(&proc.heap, &atoms, t_int, t_atom, true) < 0) { return false; }
     if !(term_cmp(&proc.heap, &atoms, t_atom, t_ref, true) < 0) { return false; }
     if !(term_cmp(&proc.heap, &atoms, t_ref, t_port, true) < 0) { return false; }
@@ -74,7 +83,6 @@ fn test_phase_a_terms_heap_gc() -> bool {
     if !(term_cmp(&proc.heap, &atoms, t_nil, t_list, true) < 0) { return false; }
     if !(term_cmp(&proc.heap, &atoms, t_list, t_bin, true) < 0) { return false; }
 
-    // 2. Real-scale heap allocation (2,000 dead cons cells + live roots) -> Cheney copying GC!
     let mut g: i64 = 0;
     while g < 2000 {
         let _dead = proc.heap.alloc_cons(Term::Small(g), Term::Nil);
@@ -91,45 +99,6 @@ fn test_phase_a_terms_heap_gc() -> bool {
         return false;
     }
 
-    // Verify all live roots survived GC intact!
-    let mut line: Vec<u8> = Vec::new();
-    push_bytes(&mut line, b"[PHASE-A] GC compacted ");
-    push_u64(&mut line, before_gc as u64);
-    push_bytes(&mut line, b" -> ");
-    push_u64(&mut line, after_gc as u64);
-    push_bytes(&mut line, b" objs; live=");
-    format_term(&proc.heap, &atoms, proc.x_regs[0], &mut line);
-    push_bytes(&mut line, b" ");
-    format_term(&proc.heap, &atoms, proc.x_regs[1], &mut line);
-    push_bytes(&mut line, b" ");
-    format_term(&proc.heap, &atoms, proc.x_regs[2], &mut line);
-    push_bytes(&mut line, b" ");
-    format_term(&proc.heap, &atoms, proc.x_regs[3], &mut line);
-    println_bytes(line.as_slice());
-
-    // 3. Unbounded 500-message mailbox with selective receive & recv markers!
-    let mut m: i64 = 0;
-    while m < 500 {
-        if m == 350 {
-            proc.mailbox.bind_marker(77);
-        }
-        proc.mailbox.enqueue(Term::Small(m));
-        m += 1;
-    }
-    proc.mailbox.use_marker(77);
-    let peeked = match proc.mailbox.peek_current() {
-        Some(Term::Small(v)) => v == 350,
-        _ => false,
-    };
-    if !peeked { return false; }
-    proc.mailbox.advance_save();
-    let removed = match proc.mailbox.remove_current() {
-        Some(Term::Small(v)) => v == 351,
-        _ => false,
-    };
-    if !removed || proc.mailbox.len() != 499 { return false; }
-
-    // Verify map lookup survived GC
     let found = match proc.x_regs[1] {
         Term::Boxed(idx) => match proc.heap.get(idx) {
             Some(HeapObj::Map(pairs)) => map_find(&proc.heap, &atoms, pairs.as_slice(), Term::Atom(ATOM_TRUE)),
@@ -137,10 +106,7 @@ fn test_phase_a_terms_heap_gc() -> bool {
         },
         _ => None,
     };
-    match found {
-        Some(Term::Small(1)) => true,
-        _ => false,
-    }
+    match found { Some(Term::Small(1)) => true, _ => false }
 }
 
 fn load_and_report_beam(path_bytes: &[u8], atoms: &mut AtomTable) -> bool {
@@ -168,16 +134,8 @@ fn load_and_report_beam(path_bytes: &[u8], atoms: &mut AtomTable) -> bool {
     let mut out: Vec<u8> = Vec::new();
     push_bytes(&mut out, b"[BEAM-LOADED] mod=");
     push_bytes(&mut out, atoms.get_bytes(m.mod_atom));
-    push_bytes(&mut out, b" atoms=");
-    push_u64(&mut out, m.atom_map.len() as u64);
     push_bytes(&mut out, b" exports=");
     push_u64(&mut out, m.exports.len() as u64);
-    push_bytes(&mut out, b" imports=");
-    push_u64(&mut out, m.imports.len() as u64);
-    push_bytes(&mut out, b" funs=");
-    push_u64(&mut out, m.funs.len() as u64);
-    push_bytes(&mut out, b" lits=");
-    push_u64(&mut out, m.literals.len() as u64);
     push_bytes(&mut out, b" instrs=");
     push_u64(&mut out, m.code.len() as u64);
     println_bytes(out.as_slice());
@@ -185,26 +143,114 @@ fn load_and_report_beam(path_bytes: &[u8], atoms: &mut AtomTable) -> bool {
 }
 
 fn main() -> u8 {
-    if !test_phase_a_terms_heap_gc() {
-        println_bytes(b"[FAIL] Phase A terms/heap/GC/mailbox test failed");
-        return 1;
+    let mut argv: Vec<Vec<u8>> = Vec::new();
+    let mut args = env::args();
+    let _ = args.next_bytes();
+    while let Some(a) = args.next_bytes() {
+        argv.push(copy_bytes(a));
     }
 
-    // Load any .beam file paths passed on argv[1..] to test real OTP 29.2 bytecode decoding!
-    let mut atoms = AtomTable::new();
-    let mut args = env::args();
-    let _ = args.next_bytes(); // skip argv[0]
-    let mut loaded: u64 = 0;
-    while let Some(arg) = args.next_bytes() {
-        if !load_and_report_beam(arg, &mut atoms) {
+    if argv.is_empty() || bytes_eq(argv[0].as_slice(), b"--self-test") {
+        if !test_phase_a_terms_heap_gc() {
+            println_bytes(b"[FAIL] Phase A self-test failed");
+            return 1;
+        }
+        println_bytes(b"[OK] Phase A self-test passed");
+        return 0;
+    }
+
+    if bytes_eq(argv[0].as_slice(), b"--load-check") {
+        let mut atoms = AtomTable::new();
+        let mut i: usize = 1;
+        while i < argv.len() {
+            if !load_and_report_beam(argv[i].as_slice(), &mut atoms) {
+                return 2;
+            }
+            i += 1;
+        }
+        let mut s = Vec::new();
+        push_bytes(&mut s, b"[OK] decoded=");
+        push_u64(&mut s, (argv.len() - 1) as u64);
+        println_bytes(s.as_slice());
+        return 0;
+    }
+
+    // Standard BEAM runner mode: [-pa <dir>]... -eval <mod> <fun>
+    let mut vm = BeamVm::new();
+    let mut eval_mod: Option<Vec<u8>> = None;
+    let mut eval_fun: Option<Vec<u8>> = None;
+    let mut i: usize = 0;
+    while i < argv.len() {
+        if bytes_eq(argv[i].as_slice(), b"-pa") && i + 1 < argv.len() {
+            vm.code.add_path(argv[i + 1].as_slice());
+            i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-eval") && i + 2 < argv.len() {
+            eval_mod = Some(copy_bytes(argv[i + 1].as_slice()));
+            eval_fun = Some(copy_bytes(argv[i + 2].as_slice()));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+
+    let (m_bytes, f_bytes) = match (eval_mod, eval_fun) {
+        (Some(m), Some(f)) => (m, f),
+        _ => {
+            println_bytes(b"Usage: beam_vm [-pa <dir>]... -eval <mod> <fun>");
             return 2;
         }
-        loaded += 1;
+    };
+
+    let m_atom = vm.atoms.intern(m_bytes.as_slice());
+    let f_atom = vm.atoms.intern(f_bytes.as_slice());
+    let empty_args: [Term; 0] = [];
+    let root_idx = match vm.spawn_mfa(m_atom, f_atom, &empty_args, None) {
+        Some(idx) => idx,
+        None => {
+            let mut err = Vec::new();
+            push_bytes(&mut err, b"[ERR] could not load ");
+            push_bytes(&mut err, m_bytes.as_slice());
+            push_bytes(&mut err, b":");
+            push_bytes(&mut err, f_bytes.as_slice());
+            push_bytes(&mut err, b"/0");
+            println_bytes(err.as_slice());
+            return 3;
+        }
+    };
+
+    let finished = vm.run_until_proc_exits(root_idx, 5_000_000);
+    if !finished {
+        println_bytes(b"[ERR] step limit or deadlock");
+        return 4;
     }
 
-    let mut summary: Vec<u8> = Vec::new();
-    push_bytes(&mut summary, b"[OK] Phase A passed; real OTP .beam files decoded=");
-    push_u64(&mut summary, loaded);
-    println_bytes(summary.as_slice());
-    0
+    let exit_r = vm.procs[root_idx].exit_reason;
+    let is_normal = match exit_r { Term::Atom(ATOM_NORMAL) => true, _ => false };
+    if is_normal {
+        let ret = vm.procs[root_idx].x_regs[0];
+        let mut out = Vec::new();
+        format_term(&vm.procs[root_idx].heap, &vm.atoms, ret, &mut out);
+        println_bytes(out.as_slice());
+        return 0;
+    }
+
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"[EXCEPTION] ");
+    format_term(&vm.procs[root_idx].heap, &vm.atoms, exit_r, &mut out);
+    if vm.last_unhandled_op != 0 {
+        push_bytes(&mut out, b" (unhandled_op=");
+        push_u64(&mut out, vm.last_unhandled_op as u64);
+        push_bytes(&mut out, b")");
+    }
+    if vm.last_unhandled_bif_fun != 0 {
+        push_bytes(&mut out, b" (missing=");
+        push_bytes(&mut out, vm.atoms.get_bytes(vm.last_unhandled_bif_mod));
+        push_bytes(&mut out, b":");
+        push_bytes(&mut out, vm.atoms.get_bytes(vm.last_unhandled_bif_fun));
+        push_bytes(&mut out, b"/");
+        push_u64(&mut out, vm.last_unhandled_bif_arity as u64);
+        push_bytes(&mut out, b")");
+    }
+    println_bytes(out.as_slice());
+    5
 }

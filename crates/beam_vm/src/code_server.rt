@@ -1,0 +1,186 @@
+//! Phase B & D: Two-Version BEAM Code Server (`current` + `old` code, `-pa` loading, purge/soft_purge).
+//!
+//! Maps to `erts/emulator/beam/code_ix.c`, `beam_load.c`, and `lib/kernel/src/code_server.erl`.
+//! Mirrors the PROVED `soft_purge` and version-shift invariants in `antt/src/BeamSched.antt`.
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{AtomId, AtomTable, copy_bytes};
+use crate::loader::{BeamModule, load_beam};
+use crate::process::{ProcStatus, Process};
+
+#[derive(Drop)]
+pub struct LoadedModule {
+    pub mod_atom: AtomId,
+    pub version: u64,
+    pub is_old: bool,
+    pub module: BeamModule,
+}
+
+#[derive(Drop)]
+pub struct CodeServer {
+    pub modules: Vec<LoadedModule>,
+    pub search_paths: Vec<Vec<u8>>,
+    next_version: u64,
+}
+
+impl CodeServer {
+    pub fn new() -> CodeServer {
+        CodeServer {
+            modules: Vec::new(),
+            search_paths: Vec::new(),
+            next_version: 1,
+        }
+    }
+
+    pub fn add_path(&mut self, dir: &[u8]) {
+        self.search_paths.push(copy_bytes(dir));
+    }
+
+    pub fn find_current(&self, mod_atom: AtomId) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.modules.len() {
+            if self.modules[i].mod_atom == mod_atom && !self.modules[i].is_old {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn find_old(&self, mod_atom: AtomId) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.modules.len() {
+            if self.modules[i].mod_atom == mod_atom && self.modules[i].is_old {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn get_mod(&self, mod_id: usize) -> Option<&BeamModule> {
+        if mod_id < self.modules.len() {
+            Some(&self.modules[mod_id].module)
+        } else {
+            None
+        }
+    }
+
+    /// Loads raw `.beam` bytes as the new `current` version of its module,
+    /// demoting any previous `current` version to `old` (two-version OTP hot code loading).
+    pub fn load_bytes(&mut self, bytes: &[u8], atoms: &mut AtomTable) -> Option<usize> {
+        let bm = match load_beam(bytes, atoms) {
+            Some(m) => m,
+            None => return None,
+        };
+        let mod_atom = bm.mod_atom;
+        // Mark any existing current version of `mod_atom` as old.
+        if let Some(prev_idx) = self.find_current(mod_atom) {
+            self.modules[prev_idx].is_old = true;
+        }
+        let id = self.modules.len();
+        let ver = self.next_version;
+        self.next_version += 1;
+        self.modules.push(LoadedModule {
+            mod_atom,
+            version: ver,
+            is_old: false,
+            module: bm,
+        });
+        Some(id)
+    }
+
+    /// Ensures `mod_atom` is loaded, searching `-pa` paths for `<dir>/<mod>.beam` on demand.
+    pub fn ensure_loaded(&mut self, mod_atom: AtomId, atoms: &mut AtomTable) -> Option<usize> {
+        if let Some(id) = self.find_current(mod_atom) {
+            return Some(id);
+        }
+        let mod_name = copy_bytes(atoms.get_bytes(mod_atom));
+        let mut i: usize = 0;
+        while i < self.search_paths.len() {
+            let mut full: Vec<u8> = copy_bytes(self.search_paths[i].as_slice());
+            full.push(b'/');
+            let mut k: usize = 0;
+            while k < mod_name.len() { full.push(mod_name[k]); k += 1; }
+            full.push(b'.'); full.push(b'b'); full.push(b'e'); full.push(b'a'); full.push(b'm');
+            if let Ok(path_str) = String::from_utf8(full) {
+                if let Ok(raw) = fs::read(path_str) {
+                    return self.load_bytes(raw.as_slice(), atoms);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// OTP `code:soft_purge/1`: returns false if any live process executes the old version.
+    pub fn soft_purge(&mut self, mod_atom: AtomId, procs: &[Process]) -> bool {
+        let old_id = match self.find_old(mod_atom) {
+            Some(id) => id,
+            None => return true,
+        };
+        if any_proc_in_mod(old_id, procs) {
+            return false;
+        }
+        self.modules[old_id].mod_atom = u32::MAX;
+        true
+    }
+
+    /// OTP `code:purge/1`: kills any lingering processes in old code and purges it.
+    /// Returns true if any process had to be killed.
+    pub fn purge(&mut self, mod_atom: AtomId, procs: &mut [Process]) -> bool {
+        let old_id = match self.find_old(mod_atom) {
+            Some(id) => id,
+            None => return false,
+        };
+        let mut killed_any = false;
+        let mut i: usize = 0;
+        while i < procs.len() {
+            if proc_uses_mod(&procs[i], old_id) {
+                procs[i].status = ProcStatus::Exited;
+                killed_any = true;
+            }
+            i += 1;
+        }
+        self.modules[old_id].mod_atom = u32::MAX;
+        killed_any
+    }
+}
+
+fn proc_uses_mod(p: &Process, mod_id: usize) -> bool {
+    match p.status {
+        ProcStatus::Exited => return false,
+        _ => {}
+    }
+    if p.pc.mod_id == mod_id {
+        return true;
+    }
+    if let Some(cp) = p.cp {
+        if cp.mod_id == mod_id {
+            return true;
+        }
+    }
+    let mut i: usize = 0;
+    while i < p.frames.len() {
+        if let Some(rp) = p.frames[i].ret_pos {
+            if rp.mod_id == mod_id {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn any_proc_in_mod(mod_id: usize, procs: &[Process]) -> bool {
+    let mut i: usize = 0;
+    while i < procs.len() {
+        if proc_uses_mod(&procs[i], mod_id) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}

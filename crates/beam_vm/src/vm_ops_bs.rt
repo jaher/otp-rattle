@@ -1,0 +1,521 @@
+//! Bit-syntax instruction execution (`bs_start_match3/4`, `bs_match`, `bs_create_bin`,
+//! `bs_get_position`, `bs_set_position`, `bs_get_tail`, `bs_test_tail2`, `bs_test_unit`,
+//! `bs_init_writable`, `bs_context_to_binary`).
+//!
+//! Maps to `erts/emulator/beam/beam_emu.c` and `erl_bits.c`.
+
+use std::vec::Vec;
+use crate::atom::{AtomTable, bytes_eq};
+use crate::bs::{
+    BitWriter, flags_has, read_bits_u64, read_utf16, read_utf32, read_utf8, sign_extend,
+    slice_binary_bits,
+};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::loader::{BeamModule, Operand};
+use crate::process::Process;
+
+pub fn resolve_operand(proc: &mut Process, bm: &BeamModule, op: &Operand) -> Term {
+    match op {
+        Operand::U(n) => Term::Small(*n as i64),
+        Operand::Int(n) => Term::Small(*n),
+        Operand::Atom(a) => Term::Atom(*a),
+        Operand::Nil => Term::Nil,
+        Operand::X(i) => if *i < proc.x_regs.len() { proc.x_regs[*i] } else { Term::None },
+        Operand::Y(i) => proc.get_y(*i),
+        Operand::Literal(idx) => {
+            if *idx < bm.literals.len() {
+                proc.heap.import_term(&bm.lit_heap, bm.literals[*idx])
+            } else {
+                Term::None
+            }
+        }
+        Operand::FloatVal(bits) => proc.heap.alloc_float(*bits),
+        _ => Term::None,
+    }
+}
+
+pub fn write_operand(proc: &mut Process, dst: &Operand, val: Term) {
+    match dst {
+        Operand::X(i) => {
+            if *i < proc.x_regs.len() {
+                proc.x_regs[*i] = val;
+            }
+        }
+        Operand::Y(i) => proc.set_y(*i, val),
+        _ => {}
+    }
+}
+
+fn operand_atom_is(atoms: &AtomTable, op: &Operand, expected: &[u8]) -> bool {
+    match op {
+        Operand::Atom(a) => bytes_eq(atoms.get_bytes(*a), expected),
+        _ => false,
+    }
+}
+
+fn operand_usize(op: &Operand) -> Option<usize> {
+    match op {
+        Operand::U(n) => Some(*n as usize),
+        Operand::Int(n) if *n >= 0 => Some(*n as usize),
+        _ => None,
+    }
+}
+
+fn binary_bit_len(heap: &Heap, data: Term) -> Option<usize> {
+    match data {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(b)) => Some(b.bit_len),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Executes `bs_start_match3` (166) / `bs_start_match4` (170).
+/// Returns `true` if match context created successfully, `false` to jump to Fail label.
+pub fn exec_bs_start_match(
+    proc: &mut Process,
+    bm: &BeamModule,
+    src_op: &Operand,
+    dst_op: &Operand,
+) -> bool {
+    let src = resolve_operand(proc, bm, src_op);
+    match src {
+        Term::Boxed(idx) => match proc.heap.get(idx) {
+            Some(HeapObj::Binary(_)) => {
+                let ctx = proc.heap.alloc_match_ctx(src, 0, 8);
+                write_operand(proc, dst_op, ctx);
+                true
+            }
+            Some(HeapObj::MatchCtx(_)) => {
+                write_operand(proc, dst_op, src);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Executes OTP 26-29 unified `bs_match` (opcode 182): `[Fail, Ctx, Commands(List)]`.
+/// Returns `true` if all commands succeeded, `false` to branch to `Fail`.
+pub fn exec_bs_match(
+    proc: &mut Process,
+    bm: &BeamModule,
+    atoms: &AtomTable,
+    ctx_op: &Operand,
+    cmds: &[Operand],
+) -> bool {
+    let ctx_term = resolve_operand(proc, bm, ctx_op);
+    let ctx_idx = match ctx_term {
+        Term::Boxed(i) => i,
+        _ => return false,
+    };
+    let (data_term, orig_pos) = match proc.heap.get(ctx_idx) {
+        Some(HeapObj::MatchCtx(mc)) => (mc.data, mc.bit_pos),
+        _ => return false,
+    };
+    let total_bits = match binary_bit_len(&proc.heap, data_term) {
+        Some(l) => l,
+        None => return false,
+    };
+
+    let mut pos = orig_pos;
+    let mut ci: usize = 0;
+    while ci < cmds.len() {
+        if operand_atom_is(atoms, &cmds[ci], b"ensure_at_least") {
+            if ci + 2 >= cmds.len() { return false; }
+            let need = operand_usize(&cmds[ci + 1]).unwrap_or(0);
+            let unit = operand_usize(&cmds[ci + 2]).unwrap_or(1);
+            if pos + need > total_bits { return false; }
+            if unit > 1 && ((total_bits - pos - need) % unit) != 0 { return false; }
+            ci += 3;
+        } else if operand_atom_is(atoms, &cmds[ci], b"ensure_exactly") {
+            if ci + 1 >= cmds.len() { return false; }
+            let need = operand_usize(&cmds[ci + 1]).unwrap_or(0);
+            if pos + need != total_bits { return false; }
+            ci += 2;
+        } else if operand_atom_is(atoms, &cmds[ci], b"integer") {
+            // integer, Live, Flags, Size, Unit, Dst
+            if ci + 5 >= cmds.len() { return false; }
+            let flags = resolve_operand(proc, bm, &cmds[ci + 2]);
+            let sz = operand_usize(&cmds[ci + 3]).unwrap_or(0);
+            let unit = operand_usize(&cmds[ci + 4]).unwrap_or(1);
+            let nbits = sz * unit;
+            let little = flags_has(&proc.heap, atoms, flags, b"little");
+            let signed = flags_has(&proc.heap, atoms, flags, b"signed");
+            let raw = match data_term {
+                Term::Boxed(bi) => match proc.heap.get(bi) {
+                    Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, nbits, little),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let uval = match raw { Some(v) => v, None => return false };
+            let ival = if signed { sign_extend(uval, nbits) } else { uval as i64 };
+            write_operand(proc, &cmds[ci + 5], Term::Small(ival));
+            pos += nbits;
+            ci += 6;
+        } else if operand_atom_is(atoms, &cmds[ci], b"binary") {
+            // binary, Live, Flags, Size, Unit, Dst
+            if ci + 5 >= cmds.len() { return false; }
+            let sz = operand_usize(&cmds[ci + 3]).unwrap_or(0);
+            let unit = operand_usize(&cmds[ci + 4]).unwrap_or(1);
+            let nbits = sz * unit;
+            let sub = match slice_binary_bits(&mut proc.heap, data_term, pos, nbits) {
+                Some(t) => t,
+                None => return false,
+            };
+            write_operand(proc, &cmds[ci + 5], sub);
+            pos += nbits;
+            ci += 6;
+        } else if operand_atom_is(atoms, &cmds[ci], b"utf8") {
+            // utf8, Live, Flags, Dst  (or 3/4 args)
+            if ci + 3 >= cmds.len() { return false; }
+            let res = match data_term {
+                Term::Boxed(bi) => match proc.heap.get(bi) {
+                    Some(HeapObj::Binary(bin)) => read_utf8(bin, pos),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let (cp, used) = match res { Some(v) => v, None => return false };
+            write_operand(proc, &cmds[ci + 3], Term::Small(cp as i64));
+            pos += used;
+            ci += 4;
+        } else if operand_atom_is(atoms, &cmds[ci], b"skip") {
+            if ci + 1 >= cmds.len() { return false; }
+            let nbits = operand_usize(&cmds[ci + 1]).unwrap_or(0);
+            if pos + nbits > total_bits { return false; }
+            pos += nbits;
+            ci += 2;
+        } else if operand_atom_is(atoms, &cmds[ci], b"=:=") {
+            // =:=, Live, Bits, ExpectedVal
+            if ci + 3 >= cmds.len() { return false; }
+            let nbits = operand_usize(&cmds[ci + 2]).unwrap_or(0);
+            let exp_term = resolve_operand(proc, bm, &cmds[ci + 3]);
+            let exp = match exp_term { Term::Small(v) => v as u64, _ => return false };
+            let raw = match data_term {
+                Term::Boxed(bi) => match proc.heap.get(bi) {
+                    Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, nbits, false),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match raw {
+                Some(v) if v == exp => { pos += nbits; ci += 4; }
+                _ => return false,
+            }
+        } else if operand_atom_is(atoms, &cmds[ci], b"get_tail") {
+            // get_tail, Live, Slot, Dst
+            if ci + 3 >= cmds.len() { return false; }
+            let rem = if total_bits >= pos { total_bits - pos } else { 0 };
+            let sub = match slice_binary_bits(&mut proc.heap, data_term, pos, rem) {
+                Some(t) => t,
+                None => return false,
+            };
+            write_operand(proc, &cmds[ci + 3], sub);
+            pos = total_bits;
+            ci += 4;
+        } else {
+            return false;
+        }
+    }
+
+    if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) {
+        mc.bit_pos = pos;
+    }
+    true
+}
+
+/// Executes OTP 25-29 unified `bs_create_bin` (opcode 177):
+/// `[Fail, Alloc, Live, Unit, Dst, Segments(List)]` (6 operands per segment).
+pub fn exec_bs_create_bin(
+    proc: &mut Process,
+    bm: &BeamModule,
+    atoms: &AtomTable,
+    dst_op: &Operand,
+    segs: &[Operand],
+) -> bool {
+    let mut bw = BitWriter::new();
+    let mut i: usize = 0;
+    while i + 5 < segs.len() {
+        let seg_type = &segs[i];
+        let unit = operand_usize(&segs[i + 2]).unwrap_or(1);
+        let flags = resolve_operand(proc, bm, &segs[i + 3]);
+        let val = resolve_operand(proc, bm, &segs[i + 4]);
+        let sz_term = resolve_operand(proc, bm, &segs[i + 5]);
+        let little = flags_has(&proc.heap, atoms, flags, b"little");
+
+        if operand_atom_is(atoms, seg_type, b"integer") {
+            let n = match val { Term::Small(v) => v as u64, _ => return false };
+            let sz = match sz_term { Term::Small(s) if s >= 0 => (s as usize) * unit, _ => return false };
+            bw.push_int(n, sz, little);
+        } else if operand_atom_is(atoms, seg_type, b"binary")
+            || operand_atom_is(atoms, seg_type, b"append")
+            || operand_atom_is(atoms, seg_type, b"private_append")
+        {
+            let is_all = operand_atom_is(atoms, &segs[i + 5], b"all");
+            let ok = match val {
+                Term::Boxed(idx) => match proc.heap.get(idx) {
+                    Some(HeapObj::Binary(bin)) => {
+                        let nbits = if is_all {
+                            bin.bit_len
+                        } else {
+                            match sz_term { Term::Small(s) if s >= 0 => (s as usize) * unit, _ => return false }
+                        };
+                        bw.push_binary_slice(bin, nbits)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !ok { return false; }
+        } else if operand_atom_is(atoms, seg_type, b"utf8") {
+            let cp = match val { Term::Small(v) if v >= 0 => v as u32, _ => return false };
+            if !bw.push_utf8(cp) { return false; }
+        } else if operand_atom_is(atoms, seg_type, b"utf16") {
+            let cp = match val { Term::Small(v) if v >= 0 && v <= 0x10FFFF => v as u32, _ => return false };
+            if cp >= 0xD800 && cp <= 0xDFFF { return false; }
+            if cp < 0x10000 {
+                bw.push_int(cp as u64, 16, little);
+            } else {
+                let adj = cp - 0x10000;
+                bw.push_int((0xD800 + (adj >> 10)) as u64, 16, little);
+                bw.push_int((0xDC00 + (adj & 0x3FF)) as u64, 16, little);
+            }
+        } else if operand_atom_is(atoms, seg_type, b"utf32") {
+            let cp = match val { Term::Small(v) if v >= 0 && v <= 0x10FFFF => v as u32, _ => return false };
+            if cp >= 0xD800 && cp <= 0xDFFF { return false; }
+            bw.push_int(cp as u64, 32, little);
+        } else if operand_atom_is(atoms, seg_type, b"string") {
+            // val = literal binary/string or offset in StrT, sz_term = byte count
+            let ok = match val {
+                Term::Boxed(idx) => match proc.heap.get(idx) {
+                    Some(HeapObj::Binary(bin)) => bw.push_binary_slice(bin, bin.bit_len),
+                    _ => false,
+                },
+                Term::Small(off) => {
+                    let start = off as usize;
+                    let len = match sz_term { Term::Small(s) if s >= 0 => s as usize, _ => 0 };
+                    if start + len <= bm.str_table.len() {
+                        let mut k: usize = 0;
+                        while k < len { bw.push_byte(bm.str_table[start + k]); k += 1; }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !ok { return false; }
+        } else if operand_atom_is(atoms, seg_type, b"float") {
+            let bits = match crate::term::term_to_f64_bits(&proc.heap, val) { Some(b) => b, None => return false };
+            let sz = match sz_term { Term::Small(s) if s >= 0 => (s as usize) * unit, _ => 64 };
+            bw.push_int(bits, sz, little);
+        } else {
+            return false;
+        }
+        i += 6;
+    }
+    let res = bw.finish(&mut proc.heap);
+    write_operand(proc, dst_op, res);
+    true
+}
+
+/// Executes classic bit-syntax test/extract opcodes still emitted by OTP 29.2:
+/// - 117: `bs_get_integer2(Fail, Ctx, Live, Size, Unit, Flags, Dst)`
+/// - 118: `bs_get_float2(Fail, Ctx, Live, Size, Unit, Flags, Dst)`
+/// - 119: `bs_get_binary2(Fail, Ctx, Live, Size, Unit, Flags, Dst)`
+/// - 120: `bs_skip_bits2(Fail, Ctx, Size, Unit, Flags)`
+/// - 132: `bs_match_string(Fail, Ctx, Bits, String)`
+/// - 138: `bs_get_utf8(Fail, Ctx, Live, Flags, Dst)`
+/// - 139: `bs_skip_utf8(Fail, Ctx, Live, Flags)`
+/// - 140: `bs_get_utf16(Fail, Ctx, Live, Flags, Dst)`
+/// - 141: `bs_skip_utf16(Fail, Ctx, Live, Flags)`
+/// - 142: `bs_get_utf32(Fail, Ctx, Live, Flags, Dst)`
+/// - 143: `bs_skip_utf32(Fail, Ctx, Live, Flags)`
+pub fn exec_bs_legacy_op(
+    proc: &mut Process,
+    bm: &BeamModule,
+    atoms: &AtomTable,
+    op: u8,
+    args: &[Operand],
+) -> bool {
+    let ctx_term = resolve_operand(proc, bm, &args[1]);
+    let ctx_idx = match ctx_term {
+        Term::Boxed(i) => i,
+        _ => return false,
+    };
+    let (data_term, pos) = match proc.heap.get(ctx_idx) {
+        Some(HeapObj::MatchCtx(mc)) => (mc.data, mc.bit_pos),
+        _ => return false,
+    };
+    let total_bits = match binary_bit_len(&proc.heap, data_term) {
+        Some(l) => l,
+        None => return false,
+    };
+
+    if op == 117 {
+        // bs_get_integer2(Fail, Ctx, Live, Size, Unit, Flags, Dst)
+        let sz = match resolve_operand(proc, bm, &args[3]) { Term::Small(n) if n >= 0 => n as usize, _ => return false };
+        let unit = operand_usize(&args[4]).unwrap_or(1);
+        let flags = resolve_operand(proc, bm, &args[5]);
+        let nbits = sz * unit;
+        if pos + nbits > total_bits { return false; }
+        let little = flags_has(&proc.heap, atoms, flags, b"little");
+        let signed = flags_has(&proc.heap, atoms, flags, b"signed");
+        let raw = match data_term {
+            Term::Boxed(bi) => match proc.heap.get(bi) {
+                Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, nbits, little),
+                _ => None,
+            },
+            _ => None,
+        };
+        let uval = match raw { Some(v) => v, None => return false };
+        let ival = if signed { sign_extend(uval, nbits) } else { uval as i64 };
+        write_operand(proc, &args[6], Term::Small(ival));
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + nbits; }
+        return true;
+    }
+    if op == 118 {
+        // bs_get_float2(Fail, Ctx, Live, Size, Unit, Flags, Dst)
+        let sz = match resolve_operand(proc, bm, &args[3]) { Term::Small(n) if n >= 0 => n as usize, _ => return false };
+        let unit = operand_usize(&args[4]).unwrap_or(1);
+        let flags = resolve_operand(proc, bm, &args[5]);
+        let nbits = sz * unit;
+        if nbits != 64 || pos + nbits > total_bits { return false; }
+        let little = flags_has(&proc.heap, atoms, flags, b"little");
+        let raw = match data_term {
+            Term::Boxed(bi) => match proc.heap.get(bi) {
+                Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, 64, little),
+                _ => None,
+            },
+            _ => None,
+        };
+        let bits = match raw { Some(v) => v, None => return false };
+        let ft = proc.heap.alloc_float(bits);
+        write_operand(proc, &args[6], ft);
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + 64; }
+        return true;
+    }
+    if op == 119 {
+        // bs_get_binary2(Fail, Ctx, Live, Size, Unit, Flags, Dst)
+        let is_all = operand_atom_is(atoms, &args[3], b"all");
+        let unit = operand_usize(&args[4]).unwrap_or(1);
+        let nbits = if is_all {
+            let rem = if total_bits >= pos { total_bits - pos } else { return false };
+            if unit > 1 && (rem % unit) != 0 { return false; }
+            rem
+        } else {
+            match resolve_operand(proc, bm, &args[3]) { Term::Small(n) if n >= 0 => (n as usize) * unit, _ => return false }
+        };
+        let sub = match slice_binary_bits(&mut proc.heap, data_term, pos, nbits) { Some(t) => t, None => return false };
+        write_operand(proc, &args[6], sub);
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + nbits; }
+        return true;
+    }
+    if op == 120 {
+        // bs_skip_bits2(Fail, Ctx, Size, Unit, Flags)
+        let sz = match resolve_operand(proc, bm, &args[2]) { Term::Small(n) if n >= 0 => n as usize, _ => return false };
+        let unit = operand_usize(&args[3]).unwrap_or(1);
+        let nbits = sz * unit;
+        if pos + nbits > total_bits { return false; }
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + nbits; }
+        return true;
+    }
+    if op == 132 {
+        // bs_match_string(Fail, Ctx, Bits, String)
+        let nbits = operand_usize(&args[2]).unwrap_or(0);
+        if pos + nbits > total_bits { return false; }
+        let nbytes = (nbits + 7) / 8;
+        let expected: Vec<u8> = match &args[3] {
+            Operand::U(off) => {
+                let start = *off as usize;
+                if start + nbytes > bm.str_table.len() { return false; }
+                let mut v = Vec::new();
+                let mut k: usize = 0;
+                while k < nbytes { v.push(bm.str_table[start + k]); k += 1; }
+                v
+            }
+            Operand::Literal(li) => {
+                if *li >= bm.literals.len() { return false; }
+                match bm.literals[*li] {
+                    Term::Boxed(bi) => match bm.lit_heap.get(bi) {
+                        Some(HeapObj::Binary(b)) => {
+                            let mut v = Vec::new();
+                            let mut k: usize = 0;
+                            while k < b.bytes.len() { v.push(b.bytes[k]); k += 1; }
+                            v
+                        }
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        let mut bit: usize = 0;
+        while bit < nbits {
+            let exp_bit = ((expected[bit / 8] >> (7 - (bit % 8))) & 1) as u64;
+            let got_bit = match data_term {
+                Term::Boxed(bi) => match proc.heap.get(bi) {
+                    Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos + bit, 1, false).unwrap_or(2),
+                    _ => 2,
+                },
+                _ => 2,
+            };
+            if got_bit != exp_bit { return false; }
+            bit += 1;
+        }
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + nbits; }
+        return true;
+    }
+    if op == 138 || op == 139 {
+        // bs_get_utf8(Fail, Ctx, Live, Flags, Dst) | bs_skip_utf8(Fail, Ctx, Live, Flags)
+        let res = match data_term {
+            Term::Boxed(bi) => match proc.heap.get(bi) {
+                Some(HeapObj::Binary(bin)) => read_utf8(bin, pos),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (cp, consumed) = match res { Some(v) => v, None => return false };
+        if op == 138 { write_operand(proc, &args[4], Term::Small(cp as i64)); }
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + consumed; }
+        return true;
+    }
+    if op == 140 || op == 141 {
+        // bs_get_utf16 / bs_skip_utf16
+        let flags = resolve_operand(proc, bm, &args[3]);
+        let little = flags_has(&proc.heap, atoms, flags, b"little");
+        let res = match data_term {
+            Term::Boxed(bi) => match proc.heap.get(bi) {
+                Some(HeapObj::Binary(bin)) => read_utf16(bin, pos, little),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (cp, consumed) = match res { Some(v) => v, None => return false };
+        if op == 140 { write_operand(proc, &args[4], Term::Small(cp as i64)); }
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + consumed; }
+        return true;
+    }
+    if op == 142 || op == 143 {
+        // bs_get_utf32 / bs_skip_utf32
+        let flags = resolve_operand(proc, bm, &args[3]);
+        let little = flags_has(&proc.heap, atoms, flags, b"little");
+        let res = match data_term {
+            Term::Boxed(bi) => match proc.heap.get(bi) {
+                Some(HeapObj::Binary(bin)) => read_utf32(bin, pos, little),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (cp, consumed) = match res { Some(v) => v, None => return false };
+        if op == 142 { write_operand(proc, &args[4], Term::Small(cp as i64)); }
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + consumed; }
+        return true;
+    }
+    false
+}
