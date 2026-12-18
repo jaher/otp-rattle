@@ -1,0 +1,457 @@
+//! Erlang/OTP process table, links, monitors, exit-signal propagation, registry, and timers.
+//!
+//! Mirrors the formal operational semantics proved in `antt/src/Runtime.antt`.
+
+use crate::mailbox::{Mailbox, MsgFilter};
+use crate::registry::Registry;
+use crate::timer::{MAX_TIMERS, TimerWheel};
+use crate::types::{Envelope, ExitReason, MsgPayload, Name, Pid, Ref, Tick};
+
+pub const MAX_PROCS: usize = 16;
+pub const MAX_LINKS: usize = 8;
+pub const MAX_MONITORS: usize = 32;
+
+#[derive(Copy, Clone)]
+pub struct Proc {
+    pub occupied: bool,
+    pub pid: Pid,
+    pub alive: bool,
+    pub trap_exit: bool,
+    pub mailbox: Mailbox,
+    pub links: [Pid; MAX_LINKS],
+    pub link_len: usize,
+    pub exit_reason: Option<ExitReason>,
+}
+
+impl Proc {
+    pub fn empty() -> Proc {
+        Proc {
+            occupied: false,
+            pid: 0,
+            alive: false,
+            trap_exit: false,
+            mailbox: Mailbox::new(),
+            links: [0; MAX_LINKS],
+            link_len: 0,
+            exit_reason: None,
+        }
+    }
+
+    pub fn new(pid: Pid) -> Proc {
+        Proc {
+            occupied: true,
+            pid,
+            alive: true,
+            trap_exit: false,
+            mailbox: Mailbox::new(),
+            links: [0; MAX_LINKS],
+            link_len: 0,
+            exit_reason: None,
+        }
+    }
+
+    pub fn has_link(&self, peer: Pid) -> bool {
+        let mut i: usize = 0;
+        while i < self.link_len {
+            if self.links[i] == peer {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn add_link(&mut self, peer: Pid) {
+        if self.has_link(peer) || self.link_len >= MAX_LINKS {
+            return;
+        }
+        self.links[self.link_len] = peer;
+        self.link_len += 1;
+    }
+
+    pub fn remove_link(&mut self, peer: Pid) {
+        let mut i: usize = 0;
+        while i < self.link_len {
+            if self.links[i] == peer {
+                let mut j = i;
+                while j + 1 < self.link_len {
+                    self.links[j] = self.links[j + 1];
+                    j += 1;
+                }
+                self.link_len -= 1;
+                return;
+            }
+            i += 1;
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct MonitorEntry {
+    pub active: bool,
+    pub mon_ref: Ref,
+    pub watcher: Pid,
+    pub target: Pid,
+}
+
+impl MonitorEntry {
+    pub fn empty() -> MonitorEntry {
+        MonitorEntry {
+            active: false,
+            mon_ref: 0,
+            watcher: 0,
+            target: 0,
+        }
+    }
+}
+
+/// Complete OTP runtime world state.
+#[derive(Drop)]
+pub struct World {
+    pub next_pid: Pid,
+    pub next_ref: Ref,
+    pub now: Tick,
+    pub next_seq: u64,
+    procs: [Proc; MAX_PROCS],
+    monitors: [MonitorEntry; MAX_MONITORS],
+    registry: Registry,
+    timers: TimerWheel,
+}
+
+impl World {
+    pub fn new() -> World {
+        World {
+            next_pid: 1,
+            next_ref: 1,
+            now: 0,
+            next_seq: 1,
+            procs: [Proc::empty(); MAX_PROCS],
+            monitors: [MonitorEntry::empty(); MAX_MONITORS],
+            registry: Registry::new(),
+            timers: TimerWheel::new(),
+        }
+    }
+
+    fn find_slot(&self, pid: Pid) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < MAX_PROCS {
+            if self.procs[i].occupied && self.procs[i].pid == pid {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn is_alive(&self, pid: Pid) -> bool {
+        match self.find_slot(pid) {
+            Some(idx) => self.procs[idx].alive,
+            None => false,
+        }
+    }
+
+    pub fn exit_reason_of(&self, pid: Pid) -> Option<ExitReason> {
+        match self.find_slot(pid) {
+            Some(idx) => self.procs[idx].exit_reason,
+            None => None,
+        }
+    }
+
+    pub fn mailbox_len(&self, pid: Pid) -> usize {
+        match self.find_slot(pid) {
+            Some(idx) => self.procs[idx].mailbox.len(),
+            None => 0,
+        }
+    }
+
+    pub fn spawn(&mut self) -> Option<Pid> {
+        let mut i: usize = 0;
+        while i < MAX_PROCS {
+            if !self.procs[i].occupied {
+                let pid = self.next_pid;
+                self.next_pid += 1;
+                self.procs[i] = Proc::new(pid);
+                return Some(pid);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn spawn_link(&mut self, parent: Pid) -> Option<Pid> {
+        match self.spawn() {
+            Some(child) => {
+                self.link(parent, child);
+                Some(child)
+            }
+            None => None,
+        }
+    }
+
+    pub fn set_trap_exit(&mut self, pid: Pid, flag: bool) {
+        if let Some(idx) = self.find_slot(pid) {
+            self.procs[idx].trap_exit = flag;
+        }
+    }
+
+    pub fn send(&mut self, from: Pid, to: Pid, payload: MsgPayload) -> bool {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(idx) = self.find_slot(to) {
+            if self.procs[idx].alive {
+                return self.procs[idx].mailbox.enqueue(Envelope::new(from, seq, payload));
+            }
+        }
+        false
+    }
+
+    pub fn recv_selective(&mut self, pid: Pid, filter: MsgFilter) -> Option<Envelope> {
+        match self.find_slot(pid) {
+            Some(idx) => self.procs[idx].mailbox.selective_recv(filter),
+            None => None,
+        }
+    }
+
+    pub fn link(&mut self, a: Pid, b: Pid) {
+        if a == b {
+            return;
+        }
+        if self.is_alive(b) {
+            if let Some(ia) = self.find_slot(a) {
+                if self.procs[ia].alive {
+                    self.procs[ia].add_link(b);
+                }
+            }
+            if let Some(ib) = self.find_slot(b) {
+                self.procs[ib].add_link(a);
+            }
+        } else {
+            // OTP semantics: link/1 to a dead process delivers {'EXIT', Peer, noproc}.
+            self.send_exit_signal(b, a, ExitReason::NoProc);
+        }
+    }
+
+    pub fn unlink(&mut self, a: Pid, b: Pid) {
+        if let Some(ia) = self.find_slot(a) {
+            self.procs[ia].remove_link(b);
+        }
+        if let Some(ib) = self.find_slot(b) {
+            self.procs[ib].remove_link(a);
+        }
+    }
+
+    pub fn monitor(&mut self, watcher: Pid, target: Pid) -> Ref {
+        let r = self.next_ref;
+        self.next_ref += 1;
+        if self.is_alive(target) {
+            let mut i: usize = 0;
+            while i < MAX_MONITORS {
+                if !self.monitors[i].active {
+                    self.monitors[i] = MonitorEntry {
+                        active: true,
+                        mon_ref: r,
+                        watcher,
+                        target,
+                    };
+                    return r;
+                }
+                i += 1;
+            }
+            r
+        } else {
+            // OTP semantics: monitoring a dead/nonexistent process immediately delivers DOWN(_, noproc).
+            let _ = self.send(target, watcher, MsgPayload::Down(r, target, ExitReason::NoProc));
+            r
+        }
+    }
+
+    pub fn demonitor(&mut self, mon_ref: Ref) {
+        let mut i: usize = 0;
+        while i < MAX_MONITORS {
+            if self.monitors[i].active && self.monitors[i].mon_ref == mon_ref {
+                self.monitors[i].active = false;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn count_monitors_for(&self, target: Pid) -> usize {
+        let mut count: usize = 0;
+        let mut i: usize = 0;
+        while i < MAX_MONITORS {
+            if self.monitors[i].active && self.monitors[i].target == target {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    fn fire_monitors(&mut self, target: Pid, reason: ExitReason) {
+        let mut i: usize = 0;
+        while i < MAX_MONITORS {
+            if self.monitors[i].active && self.monitors[i].target == target {
+                let watcher = self.monitors[i].watcher;
+                let mon_ref = self.monitors[i].mon_ref;
+                // Clear monitor before delivering so DOWN is delivered at most once.
+                self.monitors[i].active = false;
+                let _ = self.send(target, watcher, MsgPayload::Down(mon_ref, target, reason));
+            }
+            i += 1;
+        }
+    }
+
+    pub fn register(&mut self, name: Name, pid: Pid) -> bool {
+        if !self.is_alive(pid) {
+            return false;
+        }
+        self.registry.register(name, pid)
+    }
+
+    pub fn unregister(&mut self, name: Name) -> bool {
+        self.registry.unregister(name)
+    }
+
+    pub fn whereis(&self, name: Name) -> Option<Pid> {
+        self.registry.whereis(name)
+    }
+
+    pub fn start_timer(&mut self, dest: Pid, delay: Tick, tag: u64) -> Ref {
+        let r = self.next_ref;
+        self.next_ref += 1;
+        let _ = self.timers.add(r, dest, self.now + delay, tag);
+        r
+    }
+
+    pub fn cancel_timer(&mut self, timer_ref: Ref) -> bool {
+        self.timers.cancel(timer_ref)
+    }
+
+    pub fn active_timer_count(&self) -> usize {
+        self.timers.active_count()
+    }
+
+    pub fn advance_clock(&mut self, dt: Tick) {
+        self.now += dt;
+        let mut fuel: usize = MAX_TIMERS;
+        while fuel > 0 {
+            match self.timers.pop_due(self.now) {
+                Some(entry) => {
+                    let _ = self.send(0, entry.dest, MsgPayload::Timeout(entry.timer_ref, entry.tag));
+                }
+                None => return,
+            }
+            fuel -= 1;
+        }
+    }
+
+    /// Terminates `pid` with `reason`, auto-unregisters it, fires monitors once,
+    /// and propagates exit signals iteratively across all transitive links.
+    pub fn exit_proc(&mut self, pid: Pid, reason: ExitReason) {
+        let idx = match self.find_slot(pid) {
+            Some(i) => i,
+            None => return,
+        };
+        if !self.procs[idx].alive {
+            return;
+        }
+        let prop_reason = reason.propagated();
+        let saved_links = self.procs[idx].links;
+        let saved_len = self.procs[idx].link_len;
+        self.procs[idx].alive = false;
+        self.procs[idx].exit_reason = Some(prop_reason);
+        self.procs[idx].link_len = 0;
+        self.registry.remove_pid(pid);
+        self.fire_monitors(pid, prop_reason);
+        self.propagate_from(pid, prop_reason, saved_links, saved_len);
+    }
+
+    /// Sends an external exit signal `exit(Target, Reason)` from `from`.
+    pub fn send_exit_signal(&mut self, from: Pid, target: Pid, reason: ExitReason) {
+        let idx = match self.find_slot(target) {
+            Some(i) => i,
+            None => return,
+        };
+        if !self.procs[idx].alive {
+            return;
+        }
+        if reason.is_kill() {
+            self.exit_proc(target, ExitReason::Kill);
+            return;
+        }
+        if self.procs[idx].trap_exit {
+            let _ = self.send(from, target, MsgPayload::ExitSig(from, reason));
+            return;
+        }
+        if reason.is_normal() && from != target {
+            return;
+        }
+        self.exit_proc(target, reason);
+    }
+
+    fn propagate_from(&mut self, first_from: Pid, first_reason: ExitReason, first_links: [Pid; MAX_LINKS], first_len: usize) {
+        let mut q_from: [Pid; MAX_PROCS] = [0; MAX_PROCS];
+        let mut q_peer: [Pid; MAX_PROCS] = [0; MAX_PROCS];
+        let mut q_reason: [ExitReason; MAX_PROCS] = [ExitReason::Normal; MAX_PROCS];
+        let mut head: usize = 0;
+        let mut tail: usize = 0;
+
+        let mut k: usize = 0;
+        while k < first_len && tail < MAX_PROCS {
+            q_from[tail] = first_from;
+            q_peer[tail] = first_links[k];
+            q_reason[tail] = first_reason;
+            tail += 1;
+            k += 1;
+        }
+
+        while head < tail {
+            let from = q_from[head];
+            let peer = q_peer[head];
+            let reason = q_reason[head];
+            head += 1;
+
+            if let Some(pidx) = self.find_slot(peer) {
+                self.procs[pidx].remove_link(from);
+                if !self.procs[pidx].alive {
+                    continue;
+                }
+                if reason.is_kill() {
+                    let next_links = self.procs[pidx].links;
+                    let next_len = self.procs[pidx].link_len;
+                    self.procs[pidx].alive = false;
+                    self.procs[pidx].exit_reason = Some(ExitReason::Killed);
+                    self.procs[pidx].link_len = 0;
+                    self.registry.remove_pid(peer);
+                    self.fire_monitors(peer, ExitReason::Killed);
+                    let mut m: usize = 0;
+                    while m < next_len && tail < MAX_PROCS {
+                        q_from[tail] = peer;
+                        q_peer[tail] = next_links[m];
+                        q_reason[tail] = ExitReason::Killed;
+                        tail += 1;
+                        m += 1;
+                    }
+                } else if self.procs[pidx].trap_exit {
+                    let _ = self.send(from, peer, MsgPayload::ExitSig(from, reason));
+                } else if !reason.is_normal() {
+                    let next_links = self.procs[pidx].links;
+                    let next_len = self.procs[pidx].link_len;
+                    self.procs[pidx].alive = false;
+                    self.procs[pidx].exit_reason = Some(reason);
+                    self.procs[pidx].link_len = 0;
+                    self.registry.remove_pid(peer);
+                    self.fire_monitors(peer, reason);
+                    let mut m: usize = 0;
+                    while m < next_len && tail < MAX_PROCS {
+                        q_from[tail] = peer;
+                        q_peer[tail] = next_links[m];
+                        q_reason[tail] = reason;
+                        tail += 1;
+                        m += 1;
+                    }
+                }
+            }
+        }
+    }
+}

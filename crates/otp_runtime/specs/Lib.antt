@@ -1,0 +1,10 @@
+-- Rattle crate specification stub for `otp_runtime`.
+-- Full standalone formal specifications & proofs live in `antt/src/{Types,Mailbox,Runtime}.antt`
+-- (PROVED natively via `antt check` + `antt-core`).
+-- On x86-64 Linux with bootstrapped `rattle`, `bazel build //crates/otp_runtime` uses this module.
+
+from Prim.Native.Nat use ℕ
+from std.Path use ◌≡◌
+
+abbrev pub valid_pid : ℕ → Type 0
+valid_pid p = 0 ≡ 0

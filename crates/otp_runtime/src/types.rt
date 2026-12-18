@@ -1,0 +1,96 @@
+//! Primitive Erlang/OTP runtime types: Pid, Ref, Name, Tick, ExitReason, MsgPayload, Envelope.
+
+pub type Pid = u64;
+pub type Ref = u64;
+pub type Name = u64;
+pub type Tick = u64;
+
+/// Erlang exit reasons.
+///
+/// Mirrors OTP's distinction between `Kill` (untrappable signal sent via `exit(Pid, kill)`)
+/// and `Killed` (the reason recorded and propagated to linked/monitoring processes, which
+/// CAN be trapped by processes with `trap_exit = true`).
+#[derive(Copy, Clone)]
+pub enum ExitReason {
+    Normal,
+    Shutdown,
+    Kill,
+    Killed,
+    NoProc,
+    Custom(u64),
+}
+
+impl ExitReason {
+    pub fn equals(self, other: ExitReason) -> bool {
+        match self {
+            ExitReason::Normal => match other { ExitReason::Normal => true, _ => false },
+            ExitReason::Shutdown => match other { ExitReason::Shutdown => true, _ => false },
+            ExitReason::Kill => match other { ExitReason::Kill => true, _ => false },
+            ExitReason::Killed => match other { ExitReason::Killed => true, _ => false },
+            ExitReason::NoProc => match other { ExitReason::NoProc => true, _ => false },
+            ExitReason::Custom(a) => match other { ExitReason::Custom(b) => a == b, _ => false },
+        }
+    }
+
+    pub fn is_normal(self) -> bool {
+        match self {
+            ExitReason::Normal => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_shutdown(self) -> bool {
+        match self {
+            ExitReason::Shutdown => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_kill(self) -> bool {
+        match self {
+            ExitReason::Kill => true,
+            _ => false,
+        }
+    }
+
+    pub fn propagated(self) -> ExitReason {
+        match self {
+            ExitReason::Kill => ExitReason::Killed,
+            other => other,
+        }
+    }
+}
+
+/// Structured OTP mailbox message payloads.
+#[derive(Copy, Clone)]
+pub enum MsgPayload {
+    Raw(u64, u64),
+    ExitSig(Pid, ExitReason),
+    Down(Ref, Pid, ExitReason),
+    Timeout(Ref, u64),
+    GenCall(Pid, Ref, u64),
+    GenCast(u64),
+    GenReply(Ref, u64),
+}
+
+/// Mailbox envelope carrying sender Pid, monotonic sequence number, and payload.
+#[derive(Copy, Clone)]
+pub struct Envelope {
+    pub sender: Pid,
+    pub seq: u64,
+    pub payload: MsgPayload,
+}
+
+impl Envelope {
+    pub fn empty() -> Envelope {
+        Envelope {
+            sender: 0,
+            seq: 0,
+            payload: MsgPayload::Raw(0, 0),
+        }
+    }
+
+    pub fn new(sender: Pid, seq: u64, payload: MsgPayload) -> Envelope {
+        Envelope { sender, seq, payload }
+    }
+}

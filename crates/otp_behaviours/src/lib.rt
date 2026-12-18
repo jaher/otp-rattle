@@ -1,0 +1,17 @@
+//! Erlang/OTP standard behaviours implemented in Rattle:
+//! - `gen_server`: call/cast/info, timeouts, hibernate, deferred reply, stop
+//! - `supervisor`: one_for_one, one_for_all, rest_for_one, simple_one_for_one,
+//!                 permanent/transient/temporary, shutdown specs, intensity/period window
+//! - `gen_statem`: state_functions & handle_event_function, postpone, state/event timeouts, next_event
+//! - `gen_event`: dynamic event manager with add/delete/swap/notify/call
+//! - `application`: application_controller load/start/stop/deps and node-halt rules
+//!
+//! Each module mirrors the corresponding PROVED AnTT specification in `antt/src/`.
+
+#![targets("x86_64-linux")]
+
+pub mod application;
+pub mod gen_event;
+pub mod gen_server;
+pub mod gen_statem;
+pub mod supervisor;

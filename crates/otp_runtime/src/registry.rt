@@ -1,0 +1,102 @@
+//! Erlang/OTP local process registry (`register/2`, `unregister/1`, `whereis/1`).
+//!
+//! Enforces unique name-to-pid bijection and automatic removal when a process exits.
+
+use crate::types::{Name, Pid};
+
+pub const MAX_REG: usize = 16;
+
+#[derive(Copy, Clone)]
+struct RegSlot {
+    active: bool,
+    name: Name,
+    pid: Pid,
+}
+
+impl RegSlot {
+    fn empty() -> RegSlot {
+        RegSlot {
+            active: false,
+            name: 0,
+            pid: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Registry {
+    slots: [RegSlot; MAX_REG],
+}
+
+impl Registry {
+    pub fn new() -> Registry {
+        Registry {
+            slots: [RegSlot::empty(); MAX_REG],
+        }
+    }
+
+    pub fn whereis(&self, name: Name) -> Option<Pid> {
+        let mut i: usize = 0;
+        while i < MAX_REG {
+            if self.slots[i].active && self.slots[i].name == name {
+                return Some(self.slots[i].pid);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn has_pid(&self, pid: Pid) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_REG {
+            if self.slots[i].active && self.slots[i].pid == pid {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Registers `name -> pid` iff neither `name` nor `pid` is already registered.
+    pub fn register(&mut self, name: Name, pid: Pid) -> bool {
+        if self.whereis(name).is_some() || self.has_pid(pid) {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < MAX_REG {
+            if !self.slots[i].active {
+                self.slots[i] = RegSlot {
+                    active: true,
+                    name,
+                    pid,
+                };
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn unregister(&mut self, name: Name) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_REG {
+            if self.slots[i].active && self.slots[i].name == name {
+                self.slots[i].active = false;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Removes every registered name pointing to `pid` (called on process exit).
+    pub fn remove_pid(&mut self, pid: Pid) {
+        let mut i: usize = 0;
+        while i < MAX_REG {
+            if self.slots[i].active && self.slots[i].pid == pid {
+                self.slots[i].active = false;
+            }
+            i += 1;
+        }
+    }
+}

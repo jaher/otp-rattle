@@ -1,0 +1,12 @@
+//! Erlang/OTP runtime core in Rattle: processes, mailboxes with selective receive,
+//! spawn/spawn_link, links, monitors, exit-signal propagation, registered names, and timers.
+//!
+//! Mirrors the PROVED formal model in `antt/src/{Types,Mailbox,Runtime}.antt`.
+
+#![targets("x86_64-linux")]
+
+pub mod mailbox;
+pub mod registry;
+pub mod runtime;
+pub mod timer;
+pub mod types;

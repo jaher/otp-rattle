@@ -1,0 +1,112 @@
+//! Erlang/OTP process mailbox with FIFO per-sender preservation and selective receive.
+//!
+//! Mirrors `antt/src/Mailbox.antt`.
+
+use crate::types::{Envelope, MsgPayload, Pid, Ref};
+
+pub const MAX_MAILBOX: usize = 16;
+
+/// Match filter for selective receive (avoids closure captures for clean verification).
+#[derive(Copy, Clone)]
+pub enum MsgFilter {
+    Any,
+    ByTag(u64),
+    BySender(Pid),
+    DownFor(Ref),
+    ReplyFor(Ref),
+    ExitFrom(Pid),
+    TimeoutFor(Ref),
+}
+
+impl MsgFilter {
+    pub fn matches(self, env: Envelope) -> bool {
+        match self {
+            MsgFilter::Any => true,
+            MsgFilter::ByTag(t) => match env.payload {
+                MsgPayload::Raw(tag, _) => tag == t,
+                _ => false,
+            },
+            MsgFilter::BySender(s) => env.sender == s,
+            MsgFilter::DownFor(r) => match env.payload {
+                MsgPayload::Down(mr, _, _) => mr == r,
+                _ => false,
+            },
+            MsgFilter::ReplyFor(r) => match env.payload {
+                MsgPayload::GenReply(tr, _) => tr == r,
+                _ => false,
+            },
+            MsgFilter::ExitFrom(p) => match env.payload {
+                MsgPayload::ExitSig(fp, _) => fp == p,
+                _ => false,
+            },
+            MsgFilter::TimeoutFor(r) => match env.payload {
+                MsgPayload::Timeout(tr, _) => tr == r,
+                _ => false,
+            },
+        }
+    }
+}
+
+/// Ordered process mailbox supporting arrival-order selective receive.
+#[derive(Copy, Clone)]
+pub struct Mailbox {
+    items: [Envelope; MAX_MAILBOX],
+    len: usize,
+}
+
+impl Mailbox {
+    pub fn new() -> Mailbox {
+        Mailbox {
+            items: [Envelope::empty(); MAX_MAILBOX],
+            len: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Appends an envelope to the tail of the mailbox (FIFO per sender pair).
+    /// Returns false if the fixed-capacity mailbox is full.
+    pub fn enqueue(&mut self, env: Envelope) -> bool {
+        if self.len >= MAX_MAILBOX {
+            return false;
+        }
+        self.items[self.len] = env;
+        self.len += 1;
+        true
+    }
+
+    /// Scans the mailbox from oldest to newest and extracts the first envelope
+    /// matching `filter`, shifting subsequent envelopes left to preserve exact FIFO order.
+    pub fn selective_recv(&mut self, filter: MsgFilter) -> Option<Envelope> {
+        let mut idx: usize = 0;
+        while idx < self.len {
+            let env = self.items[idx];
+            if filter.matches(env) {
+                let mut j = idx;
+                while j + 1 < self.len {
+                    self.items[j] = self.items[j + 1];
+                    j += 1;
+                }
+                self.len -= 1;
+                return Some(env);
+            }
+            idx += 1;
+        }
+        None
+    }
+
+    /// Peeks at index `idx` without removing (useful for inspecting ordering in tests).
+    pub fn peek_at(&self, idx: usize) -> Option<Envelope> {
+        if idx < self.len {
+            Some(self.items[idx])
+        } else {
+            None
+        }
+    }
+}

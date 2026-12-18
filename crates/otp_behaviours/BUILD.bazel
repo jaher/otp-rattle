@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "otp_behaviours",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/core",
+        "//crates/otp_runtime",
+    ],
+)

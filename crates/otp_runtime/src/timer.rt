@@ -1,0 +1,95 @@
+//! Erlang/OTP logical-clock timer wheel (`erlang:start_timer/3`, `erlang:cancel_timer/1`).
+
+use crate::types::{Pid, Ref, Tick};
+
+pub const MAX_TIMERS: usize = 16;
+
+#[derive(Copy, Clone)]
+pub struct TimerEntry {
+    pub active: bool,
+    pub timer_ref: Ref,
+    pub dest: Pid,
+    pub fire_at: Tick,
+    pub tag: u64,
+}
+
+impl TimerEntry {
+    pub fn empty() -> TimerEntry {
+        TimerEntry {
+            active: false,
+            timer_ref: 0,
+            dest: 0,
+            fire_at: 0,
+            tag: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct TimerWheel {
+    slots: [TimerEntry; MAX_TIMERS],
+}
+
+impl TimerWheel {
+    pub fn new() -> TimerWheel {
+        TimerWheel {
+            slots: [TimerEntry::empty(); MAX_TIMERS],
+        }
+    }
+
+    pub fn add(&mut self, timer_ref: Ref, dest: Pid, fire_at: Tick, tag: u64) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_TIMERS {
+            if !self.slots[i].active {
+                self.slots[i] = TimerEntry {
+                    active: true,
+                    timer_ref,
+                    dest,
+                    fire_at,
+                    tag,
+                };
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn cancel(&mut self, timer_ref: Ref) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_TIMERS {
+            if self.slots[i].active && self.slots[i].timer_ref == timer_ref {
+                self.slots[i].active = false;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn active_count(&self) -> usize {
+        let mut count: usize = 0;
+        let mut i: usize = 0;
+        while i < MAX_TIMERS {
+            if self.slots[i].active {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Pops one due timer (`fire_at <= now`), returning it if any is ready.
+    pub fn pop_due(&mut self, now: Tick) -> Option<TimerEntry> {
+        let mut i: usize = 0;
+        while i < MAX_TIMERS {
+            if self.slots[i].active && self.slots[i].fire_at <= now {
+                let entry = self.slots[i];
+                self.slots[i].active = false;
+                return Some(entry);
+            }
+            i += 1;
+        }
+        None
+    }
+}

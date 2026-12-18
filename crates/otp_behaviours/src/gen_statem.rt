@@ -1,0 +1,331 @@
+//! Erlang/OTP `gen_statem` behaviour in Rattle.
+//!
+//! Mirrors `lib/stdlib/src/gen_statem.erl` and the PROVED model in `antt/src/GenStatem.antt`:
+//! - Callback modes: StateFunctions, HandleEventFunction (+ state_enter flag)
+//! - Event types: Call, Cast, Info, Internal, Enter, StateTimeout, EventTimeout
+//! - Transitions: NextState, KeepState, KeepStateAndData, RepeatState, Stop
+//! - Actions: Reply, Postpone, NextEvent, StateTimeout, CancelStateTimeout, EventTimeout, Hibernate
+//! - State change replays postponed events FIFO ahead of queue and cancels state_timeout.
+
+use otp_runtime::types::{ExitReason, Pid, Ref, Tick};
+
+pub const MAX_EVENTS: usize = 16;
+pub const MAX_ACTIONS: usize = 4;
+pub const MAX_STATEM_REPLIES: usize = 16;
+
+#[derive(Copy, Clone)]
+pub enum CallbackMode {
+    StateFunctions,
+    HandleEventFunction,
+}
+
+#[derive(Copy, Clone)]
+pub enum EventType {
+    Call(Pid, Ref),
+    Cast,
+    Info,
+    Internal,
+    Enter,
+    StateTimeout,
+    EventTimeout,
+}
+
+impl EventType {
+    pub fn is_internal(self) -> bool {
+        match self {
+            EventType::Internal => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct StatemEvent {
+    pub ev_type: EventType,
+    pub content: u64,
+}
+
+impl StatemEvent {
+    pub fn empty() -> StatemEvent {
+        StatemEvent {
+            ev_type: EventType::Cast,
+            content: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub enum StatemAction {
+    None,
+    Reply(Pid, Ref, u64),
+    Postpone,
+    NextEvent(EventType, u64),
+    StateTimeout(Tick, u64),
+    CancelStateTimeout,
+    EventTimeout(Tick, u64),
+    Hibernate,
+}
+
+#[derive(Copy, Clone)]
+pub struct ActionList {
+    pub items: [StatemAction; MAX_ACTIONS],
+    pub len: usize,
+}
+
+impl ActionList {
+    pub fn empty() -> ActionList {
+        ActionList {
+            items: [StatemAction::None; MAX_ACTIONS],
+            len: 0,
+        }
+    }
+
+    pub fn one(a: StatemAction) -> ActionList {
+        let mut list = ActionList::empty();
+        list.items[0] = a;
+        list.len = 1;
+        list
+    }
+
+    pub fn two(a: StatemAction, b: StatemAction) -> ActionList {
+        let mut list = ActionList::empty();
+        list.items[0] = a;
+        list.items[1] = b;
+        list.len = 2;
+        list
+    }
+}
+
+#[derive(Copy, Clone)]
+pub enum Transition {
+    NextState(u64, u64, ActionList),
+    KeepState(u64, ActionList),
+    KeepStateAndData(ActionList),
+    RepeatState(u64, ActionList),
+    Stop(ExitReason, u64, ActionList),
+}
+
+#[derive(Copy, Clone)]
+pub struct StatemReply {
+    pub to_pid: Pid,
+    pub tag: Ref,
+    pub value: u64,
+}
+
+impl StatemReply {
+    pub fn empty() -> StatemReply {
+        StatemReply {
+            to_pid: 0,
+            tag: 0,
+            value: 0,
+        }
+    }
+}
+
+pub trait GenStatemHandler {
+    fn handle_event(&self, state: u64, ev_type: EventType, content: u64, data: u64) -> Transition;
+}
+
+#[derive(Copy, Clone)]
+pub struct GenStatem {
+    pub mode: CallbackMode,
+    pub state_enter: bool,
+    pub cur_state: u64,
+    pub data: u64,
+    pub alive: bool,
+    pub hibernating: bool,
+    queue: [StatemEvent; MAX_EVENTS],
+    queue_len: usize,
+    postponed: [StatemEvent; MAX_EVENTS],
+    postponed_len: usize,
+    pub state_timeout: Option<(Tick, u64)>,
+    pub event_timeout: Option<(Tick, u64)>,
+    replies: [StatemReply; MAX_STATEM_REPLIES],
+    reply_len: usize,
+    pub last_terminate: Option<ExitReason>,
+}
+
+impl GenStatem {
+    pub fn init(mode: CallbackMode, state_enter: bool, initial_state: u64, data: u64) -> GenStatem {
+        GenStatem {
+            mode,
+            state_enter,
+            cur_state: initial_state,
+            data,
+            alive: true,
+            hibernating: false,
+            queue: [StatemEvent::empty(); MAX_EVENTS],
+            queue_len: 0,
+            postponed: [StatemEvent::empty(); MAX_EVENTS],
+            postponed_len: 0,
+            state_timeout: None,
+            event_timeout: None,
+            replies: [StatemReply::empty(); MAX_STATEM_REPLIES],
+            reply_len: 0,
+            last_terminate: None,
+        }
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue_len
+    }
+
+    pub fn postponed_len(&self) -> usize {
+        self.postponed_len
+    }
+
+    pub fn reply_count(&self) -> usize {
+        self.reply_len
+    }
+
+    pub fn reply_at(&self, idx: usize) -> Option<StatemReply> {
+        if idx < self.reply_len {
+            Some(self.replies[idx])
+        } else {
+            None
+        }
+    }
+
+    fn prepend_event(&mut self, ev: StatemEvent) {
+        if self.queue_len >= MAX_EVENTS {
+            return;
+        }
+        let mut i = self.queue_len;
+        while i > 0 {
+            self.queue[i] = self.queue[i - 1];
+            i -= 1;
+        }
+        self.queue[0] = ev;
+        self.queue_len += 1;
+    }
+
+    fn replay_postponed_to_front(&mut self) {
+        if self.postponed_len == 0 {
+            return;
+        }
+        // Build new queue = postponed ++ old_queue, preserving exact FIFO order.
+        let mut merged: [StatemEvent; MAX_EVENTS] = [StatemEvent::empty(); MAX_EVENTS];
+        let mut out_len: usize = 0;
+        let mut i: usize = 0;
+        while i < self.postponed_len && out_len < MAX_EVENTS {
+            merged[out_len] = self.postponed[i];
+            out_len += 1;
+            i += 1;
+        }
+        let mut j: usize = 0;
+        while j < self.queue_len && out_len < MAX_EVENTS {
+            merged[out_len] = self.queue[j];
+            out_len += 1;
+            j += 1;
+        }
+        self.queue = merged;
+        self.queue_len = out_len;
+        self.postponed_len = 0;
+    }
+
+    fn apply_actions(&mut self, cur_ev: StatemEvent, actions: ActionList) {
+        let mut i: usize = 0;
+        while i < actions.len {
+            match actions.items[i] {
+                StatemAction::None => {}
+                StatemAction::Reply(p, r, v) => {
+                    if self.reply_len < MAX_STATEM_REPLIES {
+                        self.replies[self.reply_len] = StatemReply {
+                            to_pid: p,
+                            tag: r,
+                            value: v,
+                        };
+                        self.reply_len += 1;
+                    }
+                }
+                StatemAction::Postpone => {
+                    if self.postponed_len < MAX_EVENTS {
+                        self.postponed[self.postponed_len] = cur_ev;
+                        self.postponed_len += 1;
+                    }
+                }
+                StatemAction::NextEvent(et, c) => {
+                    self.prepend_event(StatemEvent {
+                        ev_type: et,
+                        content: c,
+                    });
+                }
+                StatemAction::StateTimeout(t, msg) => {
+                    self.state_timeout = Some((t, msg));
+                }
+                StatemAction::CancelStateTimeout => {
+                    self.state_timeout = None;
+                }
+                StatemAction::EventTimeout(t, msg) => {
+                    self.event_timeout = Some((t, msg));
+                }
+                StatemAction::Hibernate => {
+                    self.hibernating = true;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    pub fn step<H: GenStatemHandler>(&mut self, handler: &H, ev: StatemEvent) {
+        if !self.alive {
+            return;
+        }
+        if !ev.ev_type.is_internal() {
+            self.event_timeout = None;
+        }
+        let tr = handler.handle_event(self.cur_state, ev.ev_type, ev.content, self.data);
+        match tr {
+            Transition::NextState(new_st, new_d, acts) => {
+                let changed = new_st != self.cur_state;
+                self.cur_state = new_st;
+                self.data = new_d;
+                self.hibernating = false;
+                if changed {
+                    self.state_timeout = None;
+                    self.replay_postponed_to_front();
+                }
+                self.apply_actions(ev, acts);
+            }
+            Transition::KeepState(new_d, acts) => {
+                self.data = new_d;
+                self.hibernating = false;
+                self.apply_actions(ev, acts);
+            }
+            Transition::KeepStateAndData(acts) => {
+                self.hibernating = false;
+                self.apply_actions(ev, acts);
+            }
+            Transition::RepeatState(new_d, acts) => {
+                self.data = new_d;
+                self.hibernating = false;
+                self.apply_actions(ev, acts);
+            }
+            Transition::Stop(reason, new_d, acts) => {
+                self.data = new_d;
+                self.apply_actions(ev, acts);
+                self.alive = false;
+                self.hibernating = false;
+                self.state_timeout = None;
+                self.event_timeout = None;
+                self.last_terminate = Some(reason);
+            }
+        }
+    }
+
+    /// Pops and dispatches queued events (postponed replays / `next_event`) up to `max_steps`.
+    pub fn drain_queue<H: GenStatemHandler>(&mut self, handler: &H, max_steps: usize) {
+        let mut steps: usize = 0;
+        while self.alive && self.queue_len > 0 && steps < max_steps {
+            let ev = self.queue[0];
+            let mut i: usize = 0;
+            while i + 1 < self.queue_len {
+                self.queue[i] = self.queue[i + 1];
+                i += 1;
+            }
+            self.queue_len -= 1;
+            self.step(handler, ev);
+            steps += 1;
+        }
+    }
+}

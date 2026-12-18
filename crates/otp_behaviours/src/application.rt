@@ -1,0 +1,216 @@
+//! Erlang/OTP `application` & `application_controller` basics in Rattle.
+//!
+//! Mirrors `lib/kernel/src/application.erl`, `application_controller.erl`, and the PROVED
+//! model in `antt/src/Application.antt`.
+
+use otp_runtime::types::ExitReason;
+
+pub const MAX_APPS: usize = 16;
+pub const MAX_DEPS: usize = 8;
+
+pub type AppId = u64;
+
+#[derive(Copy, Clone)]
+pub enum AppStartType {
+    Permanent,
+    Transient,
+    Temporary,
+}
+
+#[derive(Copy, Clone)]
+pub enum StartOutcome {
+    Started,
+    AlreadyStarted,
+    NotLoaded,
+    MissingDep,
+    CapacityFull,
+}
+
+impl StartOutcome {
+    pub fn is_started(self) -> bool {
+        match self {
+            StartOutcome::Started => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_missing_dep(self) -> bool {
+        match self {
+            StartOutcome::MissingDep => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct AppSpec {
+    pub active: bool,
+    pub app_id: AppId,
+    pub deps: [AppId; MAX_DEPS],
+    pub dep_len: usize,
+}
+
+impl AppSpec {
+    pub fn empty() -> AppSpec {
+        AppSpec {
+            active: false,
+            app_id: 0,
+            deps: [0; MAX_DEPS],
+            dep_len: 0,
+        }
+    }
+
+    pub fn new(app_id: AppId) -> AppSpec {
+        AppSpec {
+            active: true,
+            app_id,
+            deps: [0; MAX_DEPS],
+            dep_len: 0,
+        }
+    }
+
+    pub fn with_dep(mut self, dep: AppId) -> AppSpec {
+        if self.dep_len < MAX_DEPS {
+            self.deps[self.dep_len] = dep;
+            self.dep_len += 1;
+        }
+        self
+    }
+}
+
+#[derive(Copy, Clone)]
+struct RunningApp {
+    active: bool,
+    app_id: AppId,
+    start_type: AppStartType,
+}
+
+impl RunningApp {
+    fn empty() -> RunningApp {
+        RunningApp {
+            active: false,
+            app_id: 0,
+            start_type: AppStartType::Temporary,
+        }
+    }
+}
+
+pub fn exit_halts_node(st: AppStartType, reason: ExitReason) -> bool {
+    match st {
+        AppStartType::Permanent => true,
+        AppStartType::Temporary => false,
+        AppStartType::Transient => !reason.is_normal(),
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct AppController {
+    loaded: [AppSpec; MAX_APPS],
+    running: [RunningApp; MAX_APPS],
+    pub node_alive: bool,
+    pub halt_reason: Option<ExitReason>,
+}
+
+impl AppController {
+    pub fn new() -> AppController {
+        AppController {
+            loaded: [AppSpec::empty(); MAX_APPS],
+            running: [RunningApp::empty(); MAX_APPS],
+            node_alive: true,
+            halt_reason: None,
+        }
+    }
+
+    fn find_spec_idx(&self, id: AppId) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < MAX_APPS {
+            if self.loaded[i].active && self.loaded[i].app_id == id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn is_running(&self, id: AppId) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_APPS {
+            if self.running[i].active && self.running[i].app_id == id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn load_app(&mut self, spec: AppSpec) -> bool {
+        if self.find_spec_idx(spec.app_id).is_some() {
+            return true;
+        }
+        let mut i: usize = 0;
+        while i < MAX_APPS {
+            if !self.loaded[i].active {
+                self.loaded[i] = spec;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn start_app(&mut self, id: AppId, start_type: AppStartType) -> StartOutcome {
+        if self.is_running(id) {
+            return StartOutcome::AlreadyStarted;
+        }
+        let sidx = match self.find_spec_idx(id) {
+            Some(i) => i,
+            None => return StartOutcome::NotLoaded,
+        };
+        let mut d: usize = 0;
+        while d < self.loaded[sidx].dep_len {
+            if !self.is_running(self.loaded[sidx].deps[d]) {
+                return StartOutcome::MissingDep;
+            }
+            d += 1;
+        }
+        let mut i: usize = 0;
+        while i < MAX_APPS {
+            if !self.running[i].active {
+                self.running[i] = RunningApp {
+                    active: true,
+                    app_id: id,
+                    start_type,
+                };
+                return StartOutcome::Started;
+            }
+            i += 1;
+        }
+        StartOutcome::CapacityFull
+    }
+
+    pub fn stop_app(&mut self, id: AppId) {
+        let mut i: usize = 0;
+        while i < MAX_APPS {
+            if self.running[i].active && self.running[i].app_id == id {
+                self.running[i].active = false;
+            }
+            i += 1;
+        }
+    }
+
+    pub fn on_app_exit(&mut self, id: AppId, reason: ExitReason) {
+        let mut i: usize = 0;
+        while i < MAX_APPS {
+            if self.running[i].active && self.running[i].app_id == id {
+                let st = self.running[i].start_type;
+                self.running[i].active = false;
+                if exit_halts_node(st, reason) {
+                    self.node_alive = false;
+                    self.halt_reason = Some(reason);
+                }
+                return;
+            }
+            i += 1;
+        }
+    }
+}

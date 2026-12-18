@@ -1,0 +1,275 @@
+//! Erlang/OTP `supervisor` behaviour in Rattle.
+//!
+//! Mirrors `lib/stdlib/src/supervisor.erl` and the PROVED model in `antt/src/Supervisor.antt`:
+//! - Strategies: OneForOne, OneForAll, RestForOne, SimpleOneForOne
+//! - Restart types: Permanent, Transient, Temporary
+//! - Shutdown types: BrutalKill, Timeout(Tick), Infinity
+//! - Sliding-window restart intensity / period check with supervisor self-shutdown.
+
+use otp_runtime::types::{ExitReason, Pid, Tick};
+
+pub const MAX_CHILDREN: usize = 16;
+pub const MAX_RESTART_HISTORY: usize = 16;
+pub const MAX_INTENSITY_CODE: u64 = 999;
+
+#[derive(Copy, Clone)]
+pub enum Strategy {
+    OneForOne,
+    OneForAll,
+    RestForOne,
+    SimpleOneForOne,
+}
+
+#[derive(Copy, Clone)]
+pub enum RestartType {
+    Permanent,
+    Transient,
+    Temporary,
+}
+
+#[derive(Copy, Clone)]
+pub enum ShutdownType {
+    BrutalKill,
+    Timeout(Tick),
+    Infinity,
+}
+
+#[derive(Copy, Clone)]
+pub struct ChildSpec {
+    pub child_id: u64,
+    pub restart: RestartType,
+    pub shutdown: ShutdownType,
+}
+
+#[derive(Copy, Clone)]
+pub struct ChildEntry {
+    pub spec: ChildSpec,
+    pub pid: Option<Pid>,
+    pub restarts: u64,
+}
+
+impl ChildEntry {
+    pub fn empty() -> ChildEntry {
+        ChildEntry {
+            spec: ChildSpec {
+                child_id: 0,
+                restart: RestartType::Temporary,
+                shutdown: ShutdownType::BrutalKill,
+            },
+            pid: None,
+            restarts: 0,
+        }
+    }
+
+    pub fn running(id: u64, pid: Pid, restart: RestartType, shutdown: ShutdownType) -> ChildEntry {
+        ChildEntry {
+            spec: ChildSpec {
+                child_id: id,
+                restart,
+                shutdown,
+            },
+            pid: Some(pid),
+            restarts: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct SupFlags {
+    pub strategy: Strategy,
+    pub intensity: usize,
+    pub period: Tick,
+}
+
+pub fn should_restart(rt: RestartType, reason: ExitReason) -> bool {
+    match rt {
+        RestartType::Permanent => true,
+        RestartType::Temporary => false,
+        RestartType::Transient => !reason.is_normal() && !reason.is_shutdown(),
+    }
+}
+
+pub fn shutdown_signal(st: ShutdownType) -> ExitReason {
+    match st {
+        ShutdownType::BrutalKill => ExitReason::Kill,
+        ShutdownType::Timeout(_) => ExitReason::Shutdown,
+        ShutdownType::Infinity => ExitReason::Shutdown,
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct Supervisor {
+    pub flags: SupFlags,
+    children: [ChildEntry; MAX_CHILDREN],
+    child_len: usize,
+    restart_times: [Tick; MAX_RESTART_HISTORY],
+    restart_len: usize,
+    pub next_pid: Pid,
+    pub alive: bool,
+    pub shutdown_reason: Option<ExitReason>,
+    /// Records the reverse-order child IDs stopped during the most recent cascade or shutdown.
+    pub last_stopped: [u64; MAX_CHILDREN],
+    pub last_stopped_len: usize,
+}
+
+impl Supervisor {
+    pub fn new(flags: SupFlags, first_restart_pid: Pid) -> Supervisor {
+        Supervisor {
+            flags,
+            children: [ChildEntry::empty(); MAX_CHILDREN],
+            child_len: 0,
+            restart_times: [0; MAX_RESTART_HISTORY],
+            restart_len: 0,
+            next_pid: first_restart_pid,
+            alive: true,
+            shutdown_reason: None,
+            last_stopped: [0; MAX_CHILDREN],
+            last_stopped_len: 0,
+        }
+    }
+
+    pub fn add_child(&mut self, entry: ChildEntry) -> bool {
+        if self.child_len >= MAX_CHILDREN {
+            return false;
+        }
+        self.children[self.child_len] = entry;
+        self.child_len += 1;
+        true
+    }
+
+    pub fn child_count(&self) -> usize {
+        self.child_len
+    }
+
+    pub fn find_child_idx(&self, child_id: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.child_len {
+            if self.children[i].spec.child_id == child_id {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn child_pid(&self, child_id: u64) -> Option<Pid> {
+        match self.find_child_idx(child_id) {
+            Some(i) => self.children[i].pid,
+            None => None,
+        }
+    }
+
+    pub fn child_restarts(&self, child_id: u64) -> u64 {
+        match self.find_child_idx(child_id) {
+            Some(i) => self.children[i].restarts,
+            None => 0,
+        }
+    }
+
+    /// Prunes timestamps outside `[now - period, now]`, appends `now`, and returns
+    /// true iff the count strictly exceeds `flags.intensity`.
+    fn record_and_check_intensity(&mut self, now: Tick) -> bool {
+        let mut kept: [Tick; MAX_RESTART_HISTORY] = [0; MAX_RESTART_HISTORY];
+        let mut kept_len: usize = 0;
+        let mut i: usize = 0;
+        while i < self.restart_len {
+            let t = self.restart_times[i];
+            let age = if now >= t { now - t } else { 0 };
+            if age <= self.flags.period && kept_len < MAX_RESTART_HISTORY {
+                kept[kept_len] = t;
+                kept_len += 1;
+            }
+            i += 1;
+        }
+        if kept_len < MAX_RESTART_HISTORY {
+            kept[kept_len] = now;
+            kept_len += 1;
+        }
+        self.restart_times = kept;
+        self.restart_len = kept_len;
+        kept_len > self.flags.intensity
+    }
+
+    /// Stops children from index `from_idx` up to `child_len - 1` in reverse start order.
+    fn stop_range_reverse(&mut self, from_idx: usize) {
+        self.last_stopped_len = 0;
+        let mut k = self.child_len;
+        while k > from_idx {
+            k -= 1;
+            self.children[k].pid = None;
+            if self.last_stopped_len < MAX_CHILDREN {
+                self.last_stopped[self.last_stopped_len] = self.children[k].spec.child_id;
+                self.last_stopped_len += 1;
+            }
+        }
+    }
+
+    fn restart_range_forward(&mut self, from_idx: usize) {
+        let mut i = from_idx;
+        while i < self.child_len {
+            let pid = self.next_pid;
+            self.next_pid += 1;
+            self.children[i].pid = Some(pid);
+            self.children[i].restarts += 1;
+            i += 1;
+        }
+    }
+
+    fn remove_child_at(&mut self, idx: usize) {
+        let mut i = idx;
+        while i + 1 < self.child_len {
+            self.children[i] = self.children[i + 1];
+            i += 1;
+        }
+        self.child_len -= 1;
+    }
+
+    /// Handles a child exit event at logical time `now`.
+    pub fn handle_child_exit(&mut self, now: Tick, child_id: u64, reason: ExitReason) {
+        if !self.alive {
+            return;
+        }
+        let idx = match self.find_child_idx(child_id) {
+            Some(i) => i,
+            None => return,
+        };
+        let rt = self.children[idx].spec.restart;
+        if !should_restart(rt, reason) {
+            match self.flags.strategy {
+                Strategy::SimpleOneForOne => self.remove_child_at(idx),
+                _ => self.children[idx].pid = None,
+            }
+            return;
+        }
+
+        if self.record_and_check_intensity(now) {
+            self.stop_range_reverse(0);
+            self.alive = false;
+            self.shutdown_reason = Some(ExitReason::Custom(MAX_INTENSITY_CODE));
+            return;
+        }
+
+        match self.flags.strategy {
+            Strategy::OneForOne => {
+                let pid = self.next_pid;
+                self.next_pid += 1;
+                self.children[idx].pid = Some(pid);
+                self.children[idx].restarts += 1;
+            }
+            Strategy::SimpleOneForOne => {
+                let pid = self.next_pid;
+                self.next_pid += 1;
+                self.children[idx].pid = Some(pid);
+                self.children[idx].restarts += 1;
+            }
+            Strategy::OneForAll => {
+                self.stop_range_reverse(0);
+                self.restart_range_forward(0);
+            }
+            Strategy::RestForOne => {
+                self.stop_range_reverse(idx);
+                self.restart_range_forward(idx);
+            }
+        }
+    }
+}

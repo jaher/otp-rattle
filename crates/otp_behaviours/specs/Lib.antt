@@ -1,0 +1,9 @@
+-- Rattle crate specification stub for `otp_behaviours`.
+-- Full standalone formal specifications & proofs live in `antt/src/{GenServer,Supervisor,GenStatem,GenEvent,Application}.antt`
+-- (PROVED natively via `antt check` + `antt-core`).
+
+from Prim.Native.Nat use ℕ
+from std.Path use ◌≡◌
+
+abbrev pub valid_state : ℕ → Type 0
+valid_state _ = 0 ≡ 0

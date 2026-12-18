@@ -1,0 +1,153 @@
+//! Erlang/OTP `gen_event` event manager behaviour in Rattle.
+//!
+//! Mirrors `lib/stdlib/src/gen_event.erl` and the PROVED model in `antt/src/GenEvent.antt`.
+
+pub const MAX_HANDLERS: usize = 16;
+
+pub type HandlerId = u64;
+
+#[derive(Copy, Clone)]
+pub enum EventOutcome {
+    Ok(u64),
+    Remove,
+}
+
+#[derive(Copy, Clone)]
+pub enum CallOutcome {
+    Ok(u64, u64),
+    Remove(u64),
+}
+
+pub trait GenEventCallback {
+    fn handle_event(&self, id: HandlerId, event: u64, state: u64) -> EventOutcome;
+    fn handle_call(&self, id: HandlerId, req: u64, state: u64) -> CallOutcome;
+}
+
+#[derive(Copy, Clone)]
+struct HandlerEntry {
+    active: bool,
+    id: HandlerId,
+    state: u64,
+}
+
+impl HandlerEntry {
+    fn empty() -> HandlerEntry {
+        HandlerEntry {
+            active: false,
+            id: 0,
+            state: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct EventManager {
+    slots: [HandlerEntry; MAX_HANDLERS],
+}
+
+impl EventManager {
+    pub fn new() -> EventManager {
+        EventManager {
+            slots: [HandlerEntry::empty(); MAX_HANDLERS],
+        }
+    }
+
+    pub fn has_handler(&self, id: HandlerId) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_HANDLERS {
+            if self.slots[i].active && self.slots[i].id == id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn handler_count(&self) -> usize {
+        let mut c: usize = 0;
+        let mut i: usize = 0;
+        while i < MAX_HANDLERS {
+            if self.slots[i].active {
+                c += 1;
+            }
+            i += 1;
+        }
+        c
+    }
+
+    pub fn add_handler(&mut self, id: HandlerId, init_state: u64) -> bool {
+        let mut i: usize = 0;
+        while i < MAX_HANDLERS {
+            if !self.slots[i].active {
+                self.slots[i] = HandlerEntry {
+                    active: true,
+                    id,
+                    state: init_state,
+                };
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn delete_handler(&mut self, id: HandlerId) -> bool {
+        let mut removed = false;
+        let mut i: usize = 0;
+        while i < MAX_HANDLERS {
+            if self.slots[i].active && self.slots[i].id == id {
+                self.slots[i].active = false;
+                removed = true;
+            }
+            i += 1;
+        }
+        removed
+    }
+
+    pub fn swap_handler(&mut self, old_id: HandlerId, new_id: HandlerId, new_state: u64) -> bool {
+        let _ = self.delete_handler(old_id);
+        self.add_handler(new_id, new_state)
+    }
+
+    /// Broadcasts `event` to every active handler; removes any handler returning `EventOutcome::Remove`.
+    pub fn notify<C: GenEventCallback>(&mut self, cb: &C, event: u64) {
+        let mut i: usize = 0;
+        while i < MAX_HANDLERS {
+            if self.slots[i].active {
+                let id = self.slots[i].id;
+                let st = self.slots[i].state;
+                match cb.handle_event(id, event, st) {
+                    EventOutcome::Ok(next_st) => {
+                        self.slots[i].state = next_st;
+                    }
+                    EventOutcome::Remove => {
+                        self.slots[i].active = false;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Synchronously calls handler `id`; returns `None` if not installed.
+    pub fn call_handler<C: GenEventCallback>(&mut self, cb: &C, id: HandlerId, req: u64) -> Option<u64> {
+        let mut i: usize = 0;
+        while i < MAX_HANDLERS {
+            if self.slots[i].active && self.slots[i].id == id {
+                let st = self.slots[i].state;
+                match cb.handle_call(id, req, st) {
+                    CallOutcome::Ok(rep, next_st) => {
+                        self.slots[i].state = next_st;
+                        return Some(rep);
+                    }
+                    CallOutcome::Remove(rep) => {
+                        self.slots[i].active = false;
+                        return Some(rep);
+                    }
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+}

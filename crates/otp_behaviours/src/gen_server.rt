@@ -1,0 +1,236 @@
+//! Erlang/OTP `gen_server` behaviour in Rattle.
+//!
+//! Mirrors `lib/stdlib/src/gen_server.erl` and the PROVED model in `antt/src/GenServer.antt`.
+
+use otp_runtime::types::{ExitReason, MsgPayload, Pid, Ref, Tick};
+
+pub const MAX_REPLIES: usize = 16;
+
+#[derive(Copy, Clone)]
+pub enum TimeoutSpec {
+    None,
+    After(Tick),
+    Hibernate,
+}
+
+#[derive(Copy, Clone)]
+pub enum InitResult {
+    Ok(u64, TimeoutSpec),
+    Ignore,
+    Stop(ExitReason),
+}
+
+#[derive(Copy, Clone)]
+pub enum CallResult {
+    Reply(u64, u64, TimeoutSpec),
+    NoReply(u64, TimeoutSpec),
+    StopReply(ExitReason, u64, u64),
+    Stop(ExitReason, u64),
+}
+
+#[derive(Copy, Clone)]
+pub enum CastInfoResult {
+    NoReply(u64, TimeoutSpec),
+    Stop(ExitReason, u64),
+}
+
+#[derive(Copy, Clone)]
+pub struct ReplyRecord {
+    pub to_pid: Pid,
+    pub tag: Ref,
+    pub value: u64,
+}
+
+impl ReplyRecord {
+    pub fn empty() -> ReplyRecord {
+        ReplyRecord {
+            to_pid: 0,
+            tag: 0,
+            value: 0,
+        }
+    }
+}
+
+/// Callback interface for a `gen_server` implementation.
+pub trait GenServerHandler {
+    fn handle_call(&self, req: u64, state: u64) -> CallResult;
+    fn handle_cast(&self, req: u64, state: u64) -> CastInfoResult;
+    fn handle_info(&self, msg: MsgPayload, state: u64) -> CastInfoResult;
+}
+
+#[derive(Copy, Clone)]
+pub struct GenServer {
+    pub pid: Pid,
+    pub state: u64,
+    pub alive: bool,
+    pub hibernating: bool,
+    pub pending_timeout: Option<Tick>,
+    pub last_terminate: Option<ExitReason>,
+    replies: [ReplyRecord; MAX_REPLIES],
+    reply_len: usize,
+}
+
+impl GenServer {
+    pub fn start(pid: Pid, init: InitResult) -> GenServer {
+        match init {
+            InitResult::Ok(st, ts) => GenServer {
+                pid,
+                state: st,
+                alive: true,
+                hibernating: timeout_is_hibernate(ts),
+                pending_timeout: timeout_ticks(ts),
+                last_terminate: None,
+                replies: [ReplyRecord::empty(); MAX_REPLIES],
+                reply_len: 0,
+            },
+            InitResult::Ignore => GenServer {
+                pid,
+                state: 0,
+                alive: false,
+                hibernating: false,
+                pending_timeout: None,
+                last_terminate: None,
+                replies: [ReplyRecord::empty(); MAX_REPLIES],
+                reply_len: 0,
+            },
+            InitResult::Stop(reason) => GenServer {
+                pid,
+                state: 0,
+                alive: false,
+                hibernating: false,
+                pending_timeout: None,
+                last_terminate: Some(reason),
+                replies: [ReplyRecord::empty(); MAX_REPLIES],
+                reply_len: 0,
+            },
+        }
+    }
+
+    pub fn reply_count(&self) -> usize {
+        self.reply_len
+    }
+
+    pub fn reply_at(&self, idx: usize) -> Option<ReplyRecord> {
+        if idx < self.reply_len {
+            Some(self.replies[idx])
+        } else {
+            None
+        }
+    }
+
+    fn push_reply(&mut self, to_pid: Pid, tag: Ref, value: u64) {
+        if self.reply_len < MAX_REPLIES {
+            self.replies[self.reply_len] = ReplyRecord { to_pid, tag, value };
+            self.reply_len += 1;
+        }
+    }
+
+    /// `gen_server:reply/2`: explicit deferred reply after `CallResult::NoReply`.
+    pub fn explicit_reply(&mut self, to_pid: Pid, tag: Ref, value: u64) {
+        self.push_reply(to_pid, tag, value);
+    }
+
+    fn wake(&mut self) {
+        self.hibernating = false;
+        self.pending_timeout = None;
+    }
+
+    fn apply_timeout(&mut self, ts: TimeoutSpec) {
+        self.hibernating = timeout_is_hibernate(ts);
+        self.pending_timeout = timeout_ticks(ts);
+    }
+
+    pub fn handle_call<H: GenServerHandler>(&mut self, handler: &H, from: Pid, tag: Ref, req: u64) {
+        if !self.alive {
+            return;
+        }
+        self.wake();
+        match handler.handle_call(req, self.state) {
+            CallResult::Reply(rep, st, ts) => {
+                self.state = st;
+                self.apply_timeout(ts);
+                self.push_reply(from, tag, rep);
+            }
+            CallResult::NoReply(st, ts) => {
+                self.state = st;
+                self.apply_timeout(ts);
+            }
+            CallResult::StopReply(reason, rep, st) => {
+                self.state = st;
+                self.alive = false;
+                self.hibernating = false;
+                self.pending_timeout = None;
+                self.last_terminate = Some(reason);
+                self.push_reply(from, tag, rep);
+            }
+            CallResult::Stop(reason, st) => {
+                self.state = st;
+                self.alive = false;
+                self.hibernating = false;
+                self.pending_timeout = None;
+                self.last_terminate = Some(reason);
+            }
+        }
+    }
+
+    pub fn handle_cast<H: GenServerHandler>(&mut self, handler: &H, req: u64) {
+        if !self.alive {
+            return;
+        }
+        self.wake();
+        match handler.handle_cast(req, self.state) {
+            CastInfoResult::NoReply(st, ts) => {
+                self.state = st;
+                self.apply_timeout(ts);
+            }
+            CastInfoResult::Stop(reason, st) => {
+                self.state = st;
+                self.alive = false;
+                self.hibernating = false;
+                self.pending_timeout = None;
+                self.last_terminate = Some(reason);
+            }
+        }
+    }
+
+    pub fn handle_info<H: GenServerHandler>(&mut self, handler: &H, msg: MsgPayload) {
+        if !self.alive {
+            return;
+        }
+        self.wake();
+        match handler.handle_info(msg, self.state) {
+            CastInfoResult::NoReply(st, ts) => {
+                self.state = st;
+                self.apply_timeout(ts);
+            }
+            CastInfoResult::Stop(reason, st) => {
+                self.state = st;
+                self.alive = false;
+                self.hibernating = false;
+                self.pending_timeout = None;
+                self.last_terminate = Some(reason);
+            }
+        }
+    }
+
+    /// Fires a pending server timeout by delivering `Raw(0, 0)` (`timeout`) to `handle_info`.
+    pub fn fire_timeout<H: GenServerHandler>(&mut self, handler: &H) {
+        if self.pending_timeout.is_some() {
+            self.handle_info(handler, MsgPayload::Raw(0, 0));
+        }
+    }
+}
+
+fn timeout_is_hibernate(ts: TimeoutSpec) -> bool {
+    match ts {
+        TimeoutSpec::Hibernate => true,
+        _ => false,
+    }
+}
+
+fn timeout_ticks(ts: TimeoutSpec) -> Option<Tick> {
+    match ts {
+        TimeoutSpec::After(t) => Some(t),
+        _ => None,
+    }
+}
