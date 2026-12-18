@@ -1,6 +1,8 @@
 # otp-rattle — Erlang/OTP Core & Behaviours in Rattle + AnTT
 
-A phased, formally verified implementation of Erlang/OTP's actor runtime and core behaviours written in [Rattle](https://github.com/anthropics/rattle) (`.rt`) and formally specified & proved in **AnTT** (`.antt`, Cartesian cubical type theory proof assistant).
+A phased implementation of a core subset of Erlang/OTP's actor runtime and behaviours written in [Rattle](https://github.com/anthropics/rattle) (`.rt`) and formally specified & proved in **AnTT** (`.antt`, Cartesian cubical type theory proof assistant).
+
+**Scope:** this is the OTP core (runtime + gen_server/supervisor/gen_statem/gen_event/application), not full OTP: no distributed Erlang, hot code loading, ets/dets/mnesia, sys tracing, or proc_lib handshake. The AnTT models are **PROVED**; the Rattle `.rt` code is **COMPILED+RAN** via stage0 `--unproved` under qemu-x86_64, and full Bazel MIR contract discharge is **UNVERIFIED** (needs a bootstrapped x86-64 rattle). The runtime is a single-threaded deterministic scheduler with fixed-capacity arenas (16 processes/mailbox entries/children) and `u64` message payloads/state. See STATUS.md "Known Limitations".
 
 See [STATUS.md](STATUS.md) for the complete verification ledger labeling every component **PROVED**, **COMPILED+RAN (x86_64 emulated via qemu-x86_64)**, or **UNVERIFIED**.
 
@@ -64,3 +66,7 @@ bazel build //...
 bazel run //crates/otp_tests:otp_tests
 bazel run //crates/otp_example:otp_example
 ```
+
+## License
+
+Apache-2.0 (see [LICENSE](LICENSE)), matching upstream Rattle and Erlang/OTP.
