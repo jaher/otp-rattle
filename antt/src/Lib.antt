@@ -9,3 +9,6 @@ pub mod GenStatem
 pub mod GenEvent
 pub mod Application
 pub mod Conformance
+pub mod BeamTerm
+pub mod BeamHeap
+pub mod BeamSched

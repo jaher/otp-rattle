@@ -1,0 +1,247 @@
+//! Global dynamic BEAM Atom Table.
+//!
+//! Pre-interns well-known OTP atoms at fixed O(1) IDs and dynamically interns
+//! arbitrary UTF-8 atom byte sequences from loaded `.beam` files and `list_to_atom/1`.
+
+use std::vec::Vec;
+
+pub type AtomId = u32;
+
+// Well-known pre-interned OTP atom IDs (must match push order in `AtomTable::new`).
+pub const ATOM_FALSE: AtomId = 0;
+pub const ATOM_TRUE: AtomId = 1;
+pub const ATOM_OK: AtomId = 2;
+pub const ATOM_ERROR: AtomId = 3;
+pub const ATOM_UNDEFINED: AtomId = 4;
+pub const ATOM_BADARG: AtomId = 5;
+pub const ATOM_BADMATCH: AtomId = 6;
+pub const ATOM_CASE_CLAUSE: AtomId = 7;
+pub const ATOM_IF_CLAUSE: AtomId = 8;
+pub const ATOM_FUNCTION_CLAUSE: AtomId = 9;
+pub const ATOM_BADARITH: AtomId = 10;
+pub const ATOM_UNDEF: AtomId = 11;
+pub const ATOM_BADFUN: AtomId = 12;
+pub const ATOM_BADARITY: AtomId = 13;
+pub const ATOM_BADKEY: AtomId = 14;
+pub const ATOM_BADMAP: AtomId = 15;
+pub const ATOM_BADRECORD: AtomId = 16;
+pub const ATOM_SYSTEM_LIMIT: AtomId = 17;
+pub const ATOM_NORMAL: AtomId = 18;
+pub const ATOM_SHUTDOWN: AtomId = 19;
+pub const ATOM_KILL: AtomId = 20;
+pub const ATOM_KILLED: AtomId = 21;
+pub const ATOM_NOPROC: AtomId = 22;
+pub const ATOM_EXIT: AtomId = 23;
+pub const ATOM_THROW: AtomId = 24;
+pub const ATOM_ERLANG: AtomId = 25;
+pub const ATOM_LISTS: AtomId = 26;
+pub const ATOM_MAPS: AtomId = 27;
+pub const ATOM_ETS: AtomId = 28;
+pub const ATOM_MATH: AtomId = 29;
+pub const ATOM_BINARY: AtomId = 30;
+pub const ATOM_STRING: AtomId = 31;
+pub const ATOM_PROCESS: AtomId = 32;
+pub const ATOM_EXIT_SIG: AtomId = 33;
+pub const ATOM_DOWN_SIG: AtomId = 34;
+pub const ATOM_TIMEOUT: AtomId = 35;
+pub const ATOM_ALL: AtomId = 36;
+pub const ATOM_INFINITY: AtomId = 37;
+pub const ATOM_NONE: AtomId = 38;
+pub const ATOM_TRY_CLAUSE: AtomId = 39;
+pub const ATOM_NONODE: AtomId = 40;
+pub const ATOM_TRAP_EXIT: AtomId = 41;
+pub const ATOM_SET: AtomId = 42;
+pub const ATOM_ORDERED_SET: AtomId = 43;
+pub const ATOM_BAG: AtomId = 44;
+pub const ATOM_DUPLICATE_BAG: AtomId = 45;
+pub const ATOM_PUBLIC: AtomId = 46;
+pub const ATOM_PROTECTED: AtomId = 47;
+pub const ATOM_PRIVATE: AtomId = 48;
+pub const ATOM_NAMED_TABLE: AtomId = 49;
+pub const ATOM_KEYPOS: AtomId = 50;
+pub const ATOM_EOF: AtomId = 51;
+pub const ATOM_LITTLE: AtomId = 52;
+pub const ATOM_BIG: AtomId = 53;
+pub const ATOM_NATIVE: AtomId = 54;
+pub const ATOM_SIGNED: AtomId = 55;
+pub const ATOM_UNSIGNED: AtomId = 56;
+pub const ATOM_INTEGER: AtomId = 57;
+pub const ATOM_FLOAT: AtomId = 58;
+pub const ATOM_UTF8: AtomId = 59;
+pub const ATOM_UTF16: AtomId = 60;
+pub const ATOM_UTF32: AtomId = 61;
+pub const ATOM_BYTES: AtomId = 62;
+pub const ATOM_BITS: AtomId = 63;
+
+#[derive(Drop)]
+pub struct AtomTable {
+    names: Vec<Vec<u8>>,
+}
+
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn bytes_cmp(a: &[u8], b: &[u8]) -> i32 {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < min_len {
+        if a[i] < b[i] {
+            return -1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn copy_bytes(src: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        v.push(src[i]);
+        i += 1;
+    }
+    v
+}
+
+impl AtomTable {
+    pub fn new() -> AtomTable {
+        let mut t = AtomTable { names: Vec::new() };
+        t.init_well_known_a();
+        t.init_well_known_b();
+        t
+    }
+
+    fn push_raw(&mut self, s: &[u8]) {
+        self.names.push(copy_bytes(s));
+    }
+
+    fn init_well_known_a(&mut self) {
+        self.push_raw(b"false");           // 0
+        self.push_raw(b"true");            // 1
+        self.push_raw(b"ok");              // 2
+        self.push_raw(b"error");           // 3
+        self.push_raw(b"undefined");       // 4
+        self.push_raw(b"badarg");          // 5
+        self.push_raw(b"badmatch");        // 6
+        self.push_raw(b"case_clause");     // 7
+        self.push_raw(b"if_clause");       // 8
+        self.push_raw(b"function_clause"); // 9
+        self.push_raw(b"badarith");        // 10
+        self.push_raw(b"undef");           // 11
+        self.push_raw(b"badfun");          // 12
+        self.push_raw(b"badarity");        // 13
+        self.push_raw(b"badkey");          // 14
+        self.push_raw(b"badmap");          // 15
+        self.push_raw(b"badrecord");       // 16
+        self.push_raw(b"system_limit");    // 17
+        self.push_raw(b"normal");          // 18
+        self.push_raw(b"shutdown");        // 19
+        self.push_raw(b"kill");            // 20
+        self.push_raw(b"killed");          // 21
+        self.push_raw(b"noproc");          // 22
+        self.push_raw(b"exit");            // 23
+        self.push_raw(b"throw");           // 24
+        self.push_raw(b"erlang");          // 25
+        self.push_raw(b"lists");           // 26
+        self.push_raw(b"maps");            // 27
+        self.push_raw(b"ets");             // 28
+        self.push_raw(b"math");            // 29
+        self.push_raw(b"binary");          // 30
+        self.push_raw(b"string");          // 31
+    }
+
+    fn init_well_known_b(&mut self) {
+        self.push_raw(b"process");         // 32
+        self.push_raw(b"EXIT");            // 33
+        self.push_raw(b"DOWN");            // 34
+        self.push_raw(b"timeout");         // 35
+        self.push_raw(b"all");             // 36
+        self.push_raw(b"infinity");        // 37
+        self.push_raw(b"none");            // 38
+        self.push_raw(b"try_clause");      // 39
+        self.push_raw(b"nonode@nohost");   // 40
+        self.push_raw(b"trap_exit");       // 41
+        self.push_raw(b"set");             // 42
+        self.push_raw(b"ordered_set");     // 43
+        self.push_raw(b"bag");             // 44
+        self.push_raw(b"duplicate_bag");   // 45
+        self.push_raw(b"public");          // 46
+        self.push_raw(b"protected");       // 47
+        self.push_raw(b"private");         // 48
+        self.push_raw(b"named_table");     // 49
+        self.push_raw(b"keypos");          // 50
+        self.push_raw(b"eof");             // 51
+        self.push_raw(b"little");          // 52
+        self.push_raw(b"big");             // 53
+        self.push_raw(b"native");          // 54
+        self.push_raw(b"signed");          // 55
+        self.push_raw(b"unsigned");        // 56
+        self.push_raw(b"integer");         // 57
+        self.push_raw(b"float");           // 58
+        self.push_raw(b"utf8");            // 59
+        self.push_raw(b"utf16");           // 60
+        self.push_raw(b"utf32");           // 61
+        self.push_raw(b"bytes");           // 62
+        self.push_raw(b"bits");            // 63
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn lookup(&self, name: &[u8]) -> Option<AtomId> {
+        let mut i: usize = 0;
+        while i < self.names.len() {
+            if bytes_eq(self.names[i].as_slice(), name) {
+                return Some(i as AtomId);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn intern(&mut self, name: &[u8]) -> AtomId {
+        if let Some(id) = self.lookup(name) {
+            return id;
+        }
+        let id = self.names.len() as AtomId;
+        self.names.push(copy_bytes(name));
+        id
+    }
+
+    pub fn get_bytes(&self, id: AtomId) -> &[u8] {
+        let idx = id as usize;
+        if idx < self.names.len() {
+            self.names[idx].as_slice()
+        } else {
+            b"bad_atom"
+        }
+    }
+
+    pub fn cmp_atoms(&self, a: AtomId, b: AtomId) -> i32 {
+        if a == b {
+            return 0;
+        }
+        bytes_cmp(self.get_bytes(a), self.get_bytes(b))
+    }
+}

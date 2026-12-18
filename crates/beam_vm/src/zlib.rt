@@ -1,0 +1,370 @@
+//! Phase B: Pure Rattle RFC 1950 (zlib) + RFC 1951 (DEFLATE) Decompressor.
+//!
+//! Used by the BEAM loader to decompress zlib-compressed `LitT` chunks and
+//! `COMPRESSED` (tag 80) External Term Format payloads without C FFI.
+
+use std::vec::Vec;
+
+#[derive(Drop)]
+struct BitReader {
+    data: Vec<u8>,
+    byte_pos: usize,
+    bit_buf: u32,
+    bit_cnt: u32,
+}
+
+impl BitReader {
+    fn new(src: &[u8], start: usize) -> BitReader {
+        let mut data = Vec::new();
+        let mut i = start;
+        while i < src.len() {
+            data.push(src[i]);
+            i += 1;
+        }
+        BitReader {
+            data,
+            byte_pos: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    fn ensure_bits(&mut self, n: u32) -> bool {
+        while self.bit_cnt < n {
+            if self.byte_pos >= self.data.len() {
+                return false;
+            }
+            self.bit_buf |= (self.data[self.byte_pos] as u32) << self.bit_cnt;
+            self.byte_pos += 1;
+            self.bit_cnt += 8;
+        }
+        true
+    }
+
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if !self.ensure_bits(n) {
+            return None;
+        }
+        let mask = (1u32 << n) - 1;
+        let val = self.bit_buf & mask;
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Some(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bit_cnt & 7;
+        self.bit_buf >>= drop;
+        self.bit_cnt -= drop;
+    }
+
+    fn read_u8_aligned(&mut self) -> Option<u8> {
+        if self.bit_cnt >= 8 {
+            let v = (self.bit_buf & 0xFF) as u8;
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+            return Some(v);
+        }
+        if self.byte_pos < self.data.len() {
+            let v = self.data[self.byte_pos];
+            self.byte_pos += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Drop)]
+struct HuffTable {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffTable {
+    fn build(lengths: &[u8]) -> Option<HuffTable> {
+        let mut counts: [u16; 16] = [0; 16];
+        let mut i: usize = 0;
+        while i < lengths.len() {
+            let l = lengths[i] as usize;
+            if l >= 16 {
+                return None;
+            }
+            counts[l] += 1;
+            i += 1;
+        }
+        counts[0] = 0;
+
+        let mut offsets: [u16; 16] = [0; 16];
+        let mut total: u16 = 0;
+        let mut bits: usize = 1;
+        while bits < 16 {
+            offsets[bits] = total;
+            total += counts[bits];
+            bits += 1;
+        }
+
+        let mut symbols: Vec<u16> = Vec::new();
+        let mut k: usize = 0;
+        while k < total as usize {
+            symbols.push(0);
+            k += 1;
+        }
+        i = 0;
+        while i < lengths.len() {
+            let l = lengths[i] as usize;
+            if l > 0 {
+                let pos = offsets[l] as usize;
+                symbols[pos] = i as u16;
+                offsets[l] += 1;
+            }
+            i += 1;
+        }
+        Some(HuffTable { counts, symbols })
+    }
+
+    fn decode(&self, br: &mut BitReader) -> Option<u16> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        let mut len: usize = 1;
+        while len < 16 {
+            let bit = match br.read_bits(1) {
+                Some(b) => b as i32,
+                None => return None,
+            };
+            code |= bit;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                let sym_idx = (index + (code - first)) as usize;
+                if sym_idx < self.symbols.len() {
+                    return Some(self.symbols[sym_idx]);
+                } else {
+                    return None;
+                }
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+            len += 1;
+        }
+        None
+    }
+}
+
+fn fixed_lit_table() -> Option<HuffTable> {
+    let mut lens: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 144 { lens.push(8); i += 1; }
+    while i < 256 { lens.push(9); i += 1; }
+    while i < 280 { lens.push(7); i += 1; }
+    while i < 288 { lens.push(8); i += 1; }
+    HuffTable::build(lens.as_slice())
+}
+
+fn fixed_dist_table() -> Option<HuffTable> {
+    let mut lens: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 { lens.push(5); i += 1; }
+    HuffTable::build(lens.as_slice())
+}
+
+fn length_base(code: usize) -> u32 {
+    let table: [u32; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    if code < 29 { table[code] } else { 0 }
+}
+
+fn length_extra(code: usize) -> u32 {
+    let table: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    if code < 29 { table[code] } else { 0 }
+}
+
+fn dist_base(code: usize) -> u32 {
+    let table: [u32; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    if code < 30 { table[code] } else { 0 }
+}
+
+fn dist_extra(code: usize) -> u32 {
+    let table: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+    if code < 30 { table[code] } else { 0 }
+}
+
+fn decode_huffman_block(
+    br: &mut BitReader,
+    lit_tbl: &HuffTable,
+    dist_tbl: &HuffTable,
+    out: &mut Vec<u8>,
+) -> bool {
+    loop {
+        let sym = match lit_tbl.decode(br) {
+            Some(s) => s as usize,
+            None => return false,
+        };
+        if sym < 256 {
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return true;
+        } else if sym <= 285 {
+            let lcode = sym - 257;
+            let extra = match br.read_bits(length_extra(lcode)) {
+                Some(v) => v,
+                None => return false,
+            };
+            let length = (length_base(lcode) + extra) as usize;
+
+            let dcode = match dist_tbl.decode(br) {
+                Some(d) => d as usize,
+                None => return false,
+            };
+            if dcode >= 30 {
+                return false;
+            }
+            let dextra = match br.read_bits(dist_extra(dcode)) {
+                Some(v) => v,
+                None => return false,
+            };
+            let dist = (dist_base(dcode) + dextra) as usize;
+            if dist == 0 || dist > out.len() {
+                return false;
+            }
+            let mut k: usize = 0;
+            while k < length {
+                let b = out[out.len() - dist];
+                out.push(b);
+                k += 1;
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+fn read_dynamic_tables(br: &mut BitReader) -> Option<(HuffTable, HuffTable)> {
+    let hlit = (match br.read_bits(5) { Some(v) => v, None => return None }) as usize + 257;
+    let hdist = (match br.read_bits(5) { Some(v) => v, None => return None }) as usize + 1;
+    let hclen = (match br.read_bits(4) { Some(v) => v, None => return None }) as usize + 4;
+
+    let order: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let mut clens: [u8; 19] = [0; 19];
+    let mut i: usize = 0;
+    while i < hclen {
+        let v = match br.read_bits(3) { Some(x) => x as u8, None => return None };
+        clens[order[i]] = v;
+        i += 1;
+    }
+    let code_tbl = match HuffTable::build(&clens) {
+        Some(t) => t,
+        None => return None,
+    };
+
+    let total = hlit + hdist;
+    let mut lens: Vec<u8> = Vec::new();
+    while lens.len() < total {
+        let sym = match code_tbl.decode(br) { Some(s) => s, None => return None };
+        if sym < 16 {
+            lens.push(sym as u8);
+        } else if sym == 16 {
+            if lens.is_empty() { return None; }
+            let prev = lens[lens.len() - 1];
+            let rep = (match br.read_bits(2) { Some(v) => v, None => return None }) as usize + 3;
+            let mut r: usize = 0;
+            while r < rep && lens.len() < total { lens.push(prev); r += 1; }
+        } else if sym == 17 {
+            let rep = (match br.read_bits(3) { Some(v) => v, None => return None }) as usize + 3;
+            let mut r: usize = 0;
+            while r < rep && lens.len() < total { lens.push(0); r += 1; }
+        } else if sym == 18 {
+            let rep = (match br.read_bits(7) { Some(v) => v, None => return None }) as usize + 11;
+            let mut r: usize = 0;
+            while r < rep && lens.len() < total { lens.push(0); r += 1; }
+        } else {
+            return None;
+        }
+    }
+
+    let lit_tbl = match HuffTable::build(&lens.as_slice()[0..hlit]) {
+        Some(t) => t,
+        None => return None,
+    };
+    let dist_tbl = match HuffTable::build(&lens.as_slice()[hlit..total]) {
+        Some(t) => t,
+        None => return None,
+    };
+    Some((lit_tbl, dist_tbl))
+}
+
+/// Decompresses an RFC 1950 zlib stream (`CMF`, `FLG`, DEFLATE blocks, Adler-32).
+pub fn decompress_zlib(src: &[u8]) -> Option<Vec<u8>> {
+    if src.len() < 6 {
+        return None;
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    if (cmf & 0x0F) != 8 {
+        return None;
+    }
+    if (((cmf as u32) * 256 + (flg as u32)) % 31) != 0 {
+        return None;
+    }
+    let start: usize = if (flg & 0x20) != 0 { 6 } else { 2 };
+    decompress_deflate(src, start)
+}
+
+pub fn decompress_deflate(src: &[u8], start: usize) -> Option<Vec<u8>> {
+    let mut br = BitReader::new(src, start);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let bfinal = match br.read_bits(1) { Some(v) => v, None => return None };
+        let btype = match br.read_bits(2) { Some(v) => v, None => return None };
+        if btype == 0 {
+            br.align_byte();
+            let l0 = match br.read_u8_aligned() { Some(v) => v as usize, None => return None };
+            let l1 = match br.read_u8_aligned() { Some(v) => v as usize, None => return None };
+            let _n0 = match br.read_u8_aligned() { Some(v) => v, None => return None };
+            let _n1 = match br.read_u8_aligned() { Some(v) => v, None => return None };
+            let len = l0 | (l1 << 8);
+            let mut k: usize = 0;
+            while k < len {
+                let b = match br.read_u8_aligned() { Some(v) => v, None => return None };
+                out.push(b);
+                k += 1;
+            }
+        } else if btype == 1 {
+            let lt = match fixed_lit_table() { Some(t) => t, None => return None };
+            let dt = match fixed_dist_table() { Some(t) => t, None => return None };
+            if !decode_huffman_block(&mut br, &lt, &dt, &mut out) {
+                return None;
+            }
+        } else if btype == 2 {
+            let (lt, dt) = match read_dynamic_tables(&mut br) {
+                Some(pair) => pair,
+                None => return None,
+            };
+            if !decode_huffman_block(&mut br, &lt, &dt, &mut out) {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        if bfinal != 0 {
+            return Some(out);
+        }
+    }
+}

@@ -1,0 +1,123 @@
+//! Phase A: Unbounded Dynamic BEAM Process Mailbox with Selective Receive & Recv Markers.
+//!
+//! Mirrors the BEAM `loop_rec` / `loop_rec_end` / `remove_message` / `recv_marker_*`
+//! save-queue semantics and the PROVED FIFO invariants in `antt/src/Mailbox.antt`.
+
+use std::vec::Vec;
+use crate::heap::Term;
+
+#[derive(Drop)]
+pub struct RecvMarker {
+    pub ref_id: u64,
+    pub pos: usize,
+}
+
+#[derive(Drop)]
+pub struct Mailbox {
+    pub messages: Vec<Term>,
+    /// Index of the next message to inspect during `loop_rec` (BEAM's `save` pointer).
+    pub save_pos: usize,
+    pub markers: Vec<RecvMarker>,
+}
+
+impl Mailbox {
+    pub fn new() -> Mailbox {
+        Mailbox {
+            messages: Vec::new(),
+            save_pos: 0,
+            markers: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Appends an incoming message to the tail (preserving FIFO order per sender pair).
+    pub fn enqueue(&mut self, msg: Term) {
+        self.messages.push(msg);
+    }
+
+    /// `loop_rec`: returns the message at `save_pos`, or `None` if at the end of the queue.
+    pub fn peek_current(&self) -> Option<Term> {
+        if self.save_pos < self.messages.len() {
+            Some(self.messages[self.save_pos])
+        } else {
+            None
+        }
+    }
+
+    /// `loop_rec_end`: advances `save_pos` past an unmatched message.
+    pub fn advance_save(&mut self) {
+        if self.save_pos < self.messages.len() {
+            self.save_pos += 1;
+        }
+    }
+
+    /// `remove_message`: removes the matched message at `save_pos`, resets `save_pos = 0`,
+    /// and shifts any active recv markers pointing after `save_pos`.
+    pub fn remove_current(&mut self) -> Option<Term> {
+        if self.save_pos >= self.messages.len() {
+            return None;
+        }
+        let idx = self.save_pos;
+        let msg = self.messages.remove(idx);
+        self.save_pos = 0;
+        let mut i: usize = 0;
+        while i < self.markers.len() {
+            if self.markers[i].pos > idx {
+                self.markers[i].pos -= 1;
+            }
+            i += 1;
+        }
+        Some(msg)
+    }
+
+    /// `timeout`: resets `save_pos = 0` when a `receive ... after T` expires.
+    pub fn reset_save(&mut self) {
+        self.save_pos = 0;
+    }
+
+    /// `recv_marker_reserve` / `recv_marker_bind`: binds `ref_id` to current tail of mailbox.
+    pub fn bind_marker(&mut self, ref_id: u64) {
+        let pos = self.messages.len();
+        let mut i: usize = 0;
+        while i < self.markers.len() {
+            if self.markers[i].ref_id == ref_id {
+                self.markers[i].pos = pos;
+                return;
+            }
+            i += 1;
+        }
+        self.markers.push(RecvMarker { ref_id, pos });
+    }
+
+    /// `recv_marker_use`: sets `save_pos` to the saved position for `ref_id`.
+    pub fn use_marker(&mut self, ref_id: u64) {
+        let mut i: usize = 0;
+        while i < self.markers.len() {
+            if self.markers[i].ref_id == ref_id {
+                let p = self.markers[i].pos;
+                self.save_pos = if p <= self.messages.len() { p } else { self.messages.len() };
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// `recv_marker_clear`: removes any marker associated with `ref_id`.
+    pub fn clear_marker(&mut self, ref_id: u64) {
+        let mut i: usize = 0;
+        while i < self.markers.len() {
+            if self.markers[i].ref_id == ref_id {
+                let _ = self.markers.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+}

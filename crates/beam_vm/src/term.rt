@@ -1,0 +1,577 @@
+//! Phase A: BEAM Term Operations, Exact Erlang Total Term Ordering, BigInt Math, and Term Printer.
+//!
+//! Implements the exact Erlang/BEAM term comparison order proved in `antt/src/BeamTerm.antt`:
+//!   number < atom < reference < fun < port < pid < tuple < map < nil < list < bitstring
+
+use std::vec::Vec;
+use crate::atom::{AtomTable, bytes_cmp};
+use crate::heap::{BigIntObj, BinaryObj, Heap, HeapObj, Term};
+use crate::softfloat::{F64_SIGN_MASK, F64_ZERO, f64_add, f64_cmp, f64_format, f64_from_i64, f64_from_u64_signed, f64_mul};
+
+/// Official BEAM primary type rank for total ordering.
+pub fn term_rank(heap: &Heap, t: Term) -> u32 {
+    match t {
+        Term::Small(_) => 0,
+        Term::Atom(_) => 1,
+        Term::Ref(_) => 2,
+        Term::Port(_) => 4,
+        Term::Pid(_) => 5,
+        Term::Nil => 8,
+        Term::Catch(_, _) => 11,
+        Term::None => 12,
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Float(_)) => 0,
+            Some(HeapObj::BigInt(_)) => 0,
+            Some(HeapObj::Fun(_)) => 3,
+            Some(HeapObj::Tuple(_)) => 6,
+            Some(HeapObj::Map(_)) => 7,
+            Some(HeapObj::Cons(_, _)) => 9,
+            Some(HeapObj::Binary(_)) => 10,
+            Some(HeapObj::MatchCtx(_)) => 10,
+            None => 12,
+        },
+    }
+}
+
+pub fn is_number(heap: &Heap, t: Term) -> bool {
+    term_rank(heap, t) == 0
+}
+
+pub fn is_integer(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Small(_) => true,
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::BigInt(_)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn is_float(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Float(_)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn term_to_f64_bits(heap: &Heap, t: Term) -> Option<u64> {
+    match t {
+        Term::Small(n) => Some(f64_from_i64(n)),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Float(bits)) => Some(*bits),
+            Some(HeapObj::BigInt(bi)) => Some(bigint_to_f64_bits(bi)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn bigint_to_f64_bits(bi: &BigIntObj) -> u64 {
+    let mut acc: u64 = F64_ZERO;
+    let base: u64 = f64_from_u64_signed(0, 4294967296);
+    let mut i = bi.limbs.len();
+    while i > 0 {
+        i -= 1;
+        acc = f64_add(f64_mul(acc, base), f64_from_u64_signed(0, bi.limbs[i] as u64));
+    }
+    if bi.neg { acc | F64_SIGN_MASK } else { acc }
+}
+
+pub fn i64_to_bigint(n: i64) -> BigIntObj {
+    if n == 0 {
+        return BigIntObj { neg: false, limbs: Vec::new() };
+    }
+    let neg = n < 0;
+    let mag: u64 = if neg {
+        (0u64).wrapping_sub(n as u64)
+    } else {
+        n as u64
+    };
+    let mut limbs = Vec::new();
+    limbs.push((mag & 0xFFFF_FFFF) as u32);
+    let hi = (mag >> 32) as u32;
+    if hi != 0 {
+        limbs.push(hi);
+    }
+    BigIntObj { neg, limbs }
+}
+
+pub fn bigint_normalize(mut bi: BigIntObj) -> BigIntObj {
+    while !bi.limbs.is_empty() && bi.limbs[bi.limbs.len() - 1] == 0 {
+        let _ = bi.limbs.pop();
+    }
+    if bi.limbs.is_empty() {
+        bi.neg = false;
+    }
+    bi
+}
+
+pub fn bigint_to_term(heap: &mut Heap, bi: BigIntObj) -> Term {
+    let norm = bigint_normalize(bi);
+    if norm.limbs.is_empty() {
+        return Term::Small(0);
+    }
+    if norm.limbs.len() == 1 {
+        let v = norm.limbs[0] as i64;
+        return Term::Small(if norm.neg { -v } else { v });
+    }
+    if norm.limbs.len() == 2 {
+        let mag = (norm.limbs[0] as u64) | ((norm.limbs[1] as u64) << 32);
+        if !norm.neg && mag <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+            return Term::Small(mag as i64);
+        }
+        if norm.neg && mag <= 0x8000_0000_0000_0000u64 {
+            return Term::Small((0u64).wrapping_sub(mag) as i64);
+        }
+    }
+    heap.alloc_bigint(norm.neg, norm.limbs)
+}
+
+pub fn cmp_limbs(a: &[u32], b: &[u32]) -> i32 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1 } else { 1 };
+    }
+    let mut i = a.len();
+    while i > 0 {
+        i -= 1;
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+pub fn cmp_bigint(a: &BigIntObj, b: &BigIntObj) -> i32 {
+    if a.neg != b.neg {
+        return if a.neg { -1 } else { 1 };
+    }
+    let c = cmp_limbs(a.limbs.as_slice(), b.limbs.as_slice());
+    if a.neg { -c } else { c }
+}
+
+pub fn read_bit(bin: &BinaryObj, bit_idx: usize) -> u8 {
+    let abs_bit = bin.bit_offset + bit_idx;
+    let byte_idx = abs_bit / 8;
+    let bit_in_byte = 7 - (abs_bit % 8);
+    if byte_idx < bin.bytes.len() {
+        (bin.bytes[byte_idx] >> bit_in_byte) & 1
+    } else {
+        0
+    }
+}
+
+pub fn cmp_binary(a: &BinaryObj, b: &BinaryObj) -> i32 {
+    // Fast path for byte-aligned whole binaries
+    if a.bit_offset == 0 && b.bit_offset == 0 && (a.bit_len % 8 == 0) && (b.bit_len % 8 == 0) {
+        let al = a.bit_len / 8;
+        let bl = b.bit_len / 8;
+        let min_l = if al < bl { al } else { bl };
+        let mut i: usize = 0;
+        while i < min_l {
+            if a.bytes[i] != b.bytes[i] {
+                return if a.bytes[i] < b.bytes[i] { -1 } else { 1 };
+            }
+            i += 1;
+        }
+        return if al < bl { -1 } else if al > bl { 1 } else { 0 };
+    }
+    let min_bits = if a.bit_len < b.bit_len { a.bit_len } else { b.bit_len };
+    let mut i: usize = 0;
+    while i < min_bits {
+        let ba = read_bit(a, i);
+        let bb = read_bit(b, i);
+        if ba != bb {
+            return if ba < bb { -1 } else { 1 };
+        }
+        i += 1;
+    }
+    if a.bit_len < b.bit_len { -1 } else if a.bit_len > b.bit_len { 1 } else { 0 }
+}
+
+/// Compares two numbers under Erlang arithmetic ordering (`==`, `<`, `>=`).
+fn cmp_numbers(heap: &Heap, a: Term, b: Term) -> i32 {
+    match (a, b) {
+        (Term::Small(x), Term::Small(y)) => {
+            if x < y { -1 } else if x > y { 1 } else { 0 }
+        }
+        _ => {
+            if is_integer(heap, a) && is_integer(heap, b) {
+                let ba = match a {
+                    Term::Small(x) => i64_to_bigint(x),
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::BigInt(bi)) => BigIntObj { neg: bi.neg, limbs: copy_u32(bi.limbs.as_slice()) },
+                        _ => i64_to_bigint(0),
+                    },
+                    _ => i64_to_bigint(0),
+                };
+                let bb = match b {
+                    Term::Small(y) => i64_to_bigint(y),
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::BigInt(bi)) => BigIntObj { neg: bi.neg, limbs: copy_u32(bi.limbs.as_slice()) },
+                        _ => i64_to_bigint(0),
+                    },
+                    _ => i64_to_bigint(0),
+                };
+                return cmp_bigint(&ba, &bb);
+            }
+            let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => F64_ZERO };
+            let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => F64_ZERO };
+            f64_cmp(fa, fb)
+        }
+    }
+}
+
+fn copy_u32(s: &[u32]) -> Vec<u32> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        v.push(s[i]);
+        i += 1;
+    }
+    v
+}
+
+/// Exact Erlang total term comparison (`exact = false` for `<`/`==`, `exact = true` for `=:=`).
+/// Under `exact = true`, `1` and `1.0` are NOT equal (integer < float in map key order).
+pub fn term_cmp(heap: &Heap, atoms: &AtomTable, a: Term, b: Term, exact: bool) -> i32 {
+    let ra = term_rank(heap, a);
+    let rb = term_rank(heap, b);
+    if ra != rb {
+        return if ra < rb { -1 } else { 1 };
+    }
+    if ra == 0 {
+        if exact {
+            let af = is_float(heap, a);
+            let bf = is_float(heap, b);
+            if af != bf {
+                return if af { 1 } else { -1 };
+            }
+        }
+        return cmp_numbers(heap, a, b);
+    }
+    match (a, b) {
+        (Term::Atom(x), Term::Atom(y)) => atoms.cmp_atoms(x, y),
+        (Term::Ref(x), Term::Ref(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+        (Term::Port(x), Term::Port(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+        (Term::Pid(x), Term::Pid(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+        (Term::Nil, Term::Nil) => 0,
+        (Term::Boxed(ia), Term::Boxed(ib)) => cmp_boxed(heap, atoms, ia, ib, exact),
+        _ => 0,
+    }
+}
+
+fn cmp_boxed(heap: &Heap, atoms: &AtomTable, ia: usize, ib: usize, exact: bool) -> i32 {
+    if ia == ib {
+        return 0;
+    }
+    match (heap.get(ia), heap.get(ib)) {
+        (Some(HeapObj::Cons(h1, t1)), Some(HeapObj::Cons(h2, t2))) => {
+            let ch = term_cmp(heap, atoms, *h1, *h2, exact);
+            if ch != 0 { ch } else { term_cmp(heap, atoms, *t1, *t2, exact) }
+        }
+        (Some(HeapObj::Tuple(e1)), Some(HeapObj::Tuple(e2))) => {
+            if e1.len() != e2.len() {
+                return if e1.len() < e2.len() { -1 } else { 1 };
+            }
+            let mut i: usize = 0;
+            while i < e1.len() {
+                let c = term_cmp(heap, atoms, e1[i], e2[i], exact);
+                if c != 0 { return c; }
+                i += 1;
+            }
+            0
+        }
+        (Some(HeapObj::Map(p1)), Some(HeapObj::Map(p2))) => {
+            if p1.len() != p2.len() {
+                return if p1.len() < p2.len() { -1 } else { 1 };
+            }
+            // Erlang map ordering: compare keys first, then values.
+            let mut i: usize = 0;
+            while i < p1.len() {
+                let ck = term_cmp(heap, atoms, p1[i].0, p2[i].0, exact);
+                if ck != 0 { return ck; }
+                i += 1;
+            }
+            let mut j: usize = 0;
+            while j < p1.len() {
+                let cv = term_cmp(heap, atoms, p1[j].1, p2[j].1, exact);
+                if cv != 0 { return cv; }
+                j += 1;
+            }
+            0
+        }
+        (Some(HeapObj::Binary(b1)), Some(HeapObj::Binary(b2))) => cmp_binary(b1, b2),
+        (Some(HeapObj::Fun(f1)), Some(HeapObj::Fun(f2))) => {
+            let cm = atoms.cmp_atoms(f1.mod_atom, f2.mod_atom);
+            if cm != 0 { return cm; }
+            if f1.fun_idx != f2.fun_idx {
+                return if f1.fun_idx < f2.fun_idx { -1 } else { 1 };
+            }
+            if f1.arity != f2.arity {
+                return if f1.arity < f2.arity { -1 } else { 1 };
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+pub fn term_eq_exact(heap: &Heap, atoms: &AtomTable, a: Term, b: Term) -> bool {
+    term_cmp(heap, atoms, a, b, true) == 0
+}
+
+pub fn term_eq_arith(heap: &Heap, atoms: &AtomTable, a: Term, b: Term) -> bool {
+    term_cmp(heap, atoms, a, b, false) == 0
+}
+
+/// Inserts or updates `(key, val)` in a sorted Erlang map pair list (using exact key equality).
+pub fn map_put_sorted(heap: &Heap, atoms: &AtomTable, pairs: &mut Vec<(Term, Term)>, key: Term, val: Term) {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let c = term_cmp(heap, atoms, key, pairs[i].0, true);
+        if c == 0 {
+            pairs[i].1 = val;
+            return;
+        }
+        if c < 0 {
+            pairs.insert(i, (key, val));
+            return;
+        }
+        i += 1;
+    }
+    pairs.push((key, val));
+}
+
+pub fn map_find(heap: &Heap, atoms: &AtomTable, pairs: &[(Term, Term)], key: Term) -> Option<Term> {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if term_eq_exact(heap, atoms, pairs[i].0, key) {
+            return Some(pairs[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+// ── Erlang Term Printer (exact printable syntax for differential testing) ────
+
+pub fn push_bytes(out: &mut Vec<u8>, s: &[u8]) {
+    let mut i: usize = 0;
+    while i < s.len() {
+        out.push(s[i]);
+        i += 1;
+    }
+}
+
+pub fn push_u64(out: &mut Vec<u8>, mut n: u64) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits: [u8; 24] = [0; 24];
+    let mut len: usize = 0;
+    while n > 0 {
+        digits[len] = b'0' + ((n % 10) as u8);
+        n /= 10;
+        len += 1;
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(digits[len]);
+    }
+}
+
+pub fn push_i64(out: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        out.push(b'-');
+        push_u64(out, (0u64).wrapping_sub(n as u64));
+    } else {
+        push_u64(out, n as u64);
+    }
+}
+
+pub fn format_term(heap: &Heap, atoms: &AtomTable, t: Term, out: &mut Vec<u8>) {
+    match t {
+        Term::Small(n) => push_i64(out, n),
+        Term::Atom(id) => format_atom(atoms.get_bytes(id), out),
+        Term::Nil => push_bytes(out, b"[]"),
+        Term::Pid(p) => {
+            push_bytes(out, b"<0.");
+            push_u64(out, p);
+            push_bytes(out, b".0>");
+        }
+        Term::Ref(r) => {
+            push_bytes(out, b"#Ref<0.0.0.");
+            push_u64(out, r);
+            out.push(b'>');
+        }
+        Term::Port(p) => {
+            push_bytes(out, b"#Port<0.");
+            push_u64(out, p);
+            out.push(b'>');
+        }
+        Term::Boxed(idx) => format_boxed(heap, atoms, idx, out),
+        Term::Catch(_, _) => push_bytes(out, b"#Catch<>"),
+        Term::None => push_bytes(out, b"#None"),
+    }
+}
+
+fn format_atom(bytes: &[u8], out: &mut Vec<u8>) {
+    let mut simple = !bytes.is_empty() && bytes[0] >= b'a' && bytes[0] <= b'z';
+    let mut i: usize = 0;
+    while simple && i < bytes.len() {
+        let c = bytes[i];
+        let ok = (c >= b'a' && c <= b'z')
+            || (c >= b'A' && c <= b'Z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'_'
+            || c == b'@';
+        if !ok {
+            simple = false;
+        }
+        i += 1;
+    }
+    if simple {
+        push_bytes(out, bytes);
+    } else {
+        out.push(b'\'');
+        push_bytes(out, bytes);
+        out.push(b'\'');
+    }
+}
+
+fn format_boxed(heap: &Heap, atoms: &AtomTable, idx: usize, out: &mut Vec<u8>) {
+    match heap.get(idx) {
+        Some(HeapObj::Cons(hd, tl)) => {
+            out.push(b'[');
+            format_term(heap, atoms, *hd, out);
+            let mut cur = *tl;
+            loop {
+                match cur {
+                    Term::Nil => break,
+                    Term::Boxed(next_idx) => match heap.get(next_idx) {
+                        Some(HeapObj::Cons(nh, nt)) => {
+                            out.push(b',');
+                            format_term(heap, atoms, *nh, out);
+                            cur = *nt;
+                        }
+                        _ => {
+                            out.push(b'|');
+                            format_term(heap, atoms, cur, out);
+                            break;
+                        }
+                    },
+                    _ => {
+                        out.push(b'|');
+                        format_term(heap, atoms, cur, out);
+                        break;
+                    }
+                }
+            }
+            out.push(b']');
+        }
+        Some(HeapObj::Tuple(elems)) => {
+            out.push(b'{');
+            let mut i: usize = 0;
+            while i < elems.len() {
+                if i > 0 { out.push(b','); }
+                format_term(heap, atoms, elems[i], out);
+                i += 1;
+            }
+            out.push(b'}');
+        }
+        Some(HeapObj::Map(pairs)) => {
+            push_bytes(out, b"#{");
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if i > 0 { out.push(b','); }
+                format_term(heap, atoms, pairs[i].0, out);
+                push_bytes(out, b"=>");
+                format_term(heap, atoms, pairs[i].1, out);
+                i += 1;
+            }
+            out.push(b'}');
+        }
+        Some(HeapObj::Binary(bin)) => format_binary(bin, out),
+        Some(HeapObj::Float(bits)) => f64_format(*bits, out),
+        Some(HeapObj::BigInt(bi)) => format_bigint(bi, out),
+        Some(HeapObj::Fun(fun)) => {
+            push_bytes(out, b"#Fun<");
+            push_bytes(out, atoms.get_bytes(fun.mod_atom));
+            out.push(b'.');
+            push_u64(out, fun.fun_idx as u64);
+            out.push(b'/');
+            push_u64(out, fun.arity as u64);
+            out.push(b'>');
+        }
+        Some(HeapObj::MatchCtx(_)) => push_bytes(out, b"#MatchCtx<>"),
+        None => push_bytes(out, b"#BadPtr"),
+    }
+}
+
+fn format_binary(bin: &BinaryObj, out: &mut Vec<u8>) {
+    push_bytes(out, b"<<");
+    let full_bytes = bin.bit_len / 8;
+    let rem_bits = bin.bit_len % 8;
+    let mut i: usize = 0;
+    while i < full_bytes {
+        if i > 0 { out.push(b','); }
+        let mut val: u8 = 0;
+        let mut b: usize = 0;
+        while b < 8 {
+            val = (val << 1) | read_bit(bin, i * 8 + b);
+            b += 1;
+        }
+        push_u64(out, val as u64);
+        i += 1;
+    }
+    if rem_bits > 0 {
+        if full_bytes > 0 { out.push(b','); }
+        let mut val: u8 = 0;
+        let mut b: usize = 0;
+        while b < rem_bits {
+            val = (val << 1) | read_bit(bin, full_bytes * 8 + b);
+            b += 1;
+        }
+        push_u64(out, val as u64);
+        out.push(b':');
+        push_u64(out, rem_bits as u64);
+    }
+    push_bytes(out, b">>");
+}
+
+fn format_bigint(bi: &BigIntObj, out: &mut Vec<u8>) {
+    if bi.limbs.is_empty() {
+        out.push(b'0');
+        return;
+    }
+    if bi.neg {
+        out.push(b'-');
+    }
+    // Base-2^32 to decimal string via repeated division by 10.
+    let mut work = copy_u32(bi.limbs.as_slice());
+    let mut digits: Vec<u8> = Vec::new();
+    while !work.is_empty() {
+        let mut rem: u64 = 0;
+        let mut i = work.len();
+        while i > 0 {
+            i -= 1;
+            let cur = (rem << 32) | (work[i] as u64);
+            work[i] = (cur / 10) as u32;
+            rem = cur % 10;
+        }
+        digits.push(b'0' + (rem as u8));
+        while !work.is_empty() && work[work.len() - 1] == 0 {
+            let _ = work.pop();
+        }
+    }
+    let mut j = digits.len();
+    while j > 0 {
+        j -= 1;
+        out.push(digits[j]);
+    }
+}

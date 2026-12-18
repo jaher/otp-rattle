@@ -1,0 +1,365 @@
+//! Phase A: Per-Process Dynamic BEAM Heap & Cheney Copying Garbage Collector.
+//!
+//! Mirrors the PROVED heap & GC invariants in `antt/src/BeamHeap.antt`.
+//! Every Erlang compound term (cons cell, tuple, map, binary/bitstring, float,
+//! arbitrary-precision bigint, closure/export fun, bit-syntax match context) lives
+//! in a process's dynamic `Vec<HeapObj>` heap and is addressed by `Term::Boxed(idx)`.
+
+use std::vec::Vec;
+use crate::atom::AtomId;
+
+/// Lightweight copyable BEAM term value.
+/// Immediates (`Small`, `Atom`, `Nil`, `Pid`, `Ref`, `Port`) take zero heap space;
+/// compound values point into the owning process's `Heap` via `Boxed(usize)`.
+#[derive(Copy, Clone)]
+pub enum Term {
+    Small(i64),
+    Atom(AtomId),
+    Nil,
+    Pid(u64),
+    Ref(u64),
+    Port(u64),
+    Boxed(usize),
+    Catch(usize, usize),
+    None,
+}
+
+#[derive(Drop)]
+pub struct FunObj {
+    pub is_export: bool,
+    pub mod_atom: AtomId,
+    pub fun_atom: AtomId,
+    pub fun_idx: usize,
+    pub arity: usize,
+    pub uniq: u32,
+    pub env: Vec<Term>,
+}
+
+#[derive(Drop)]
+pub struct MatchCtxObj {
+    pub data: Term,
+    pub bit_pos: usize,
+    pub slots: Vec<usize>,
+}
+
+#[derive(Drop)]
+pub struct BinaryObj {
+    pub bytes: Vec<u8>,
+    pub bit_offset: usize,
+    pub bit_len: usize,
+}
+
+#[derive(Drop)]
+pub struct BigIntObj {
+    pub neg: bool,
+    /// Little-endian base-2^32 limbs (canonical: no trailing zero limbs; 0 is empty).
+    pub limbs: Vec<u32>,
+}
+
+#[derive(Drop)]
+pub enum HeapObj {
+    Cons(Term, Term),
+    Tuple(Vec<Term>),
+    Map(Vec<(Term, Term)>),
+    Binary(BinaryObj),
+    /// IEEE-754 binary64 bit pattern (see `softfloat.rt`).
+    Float(u64),
+    BigInt(BigIntObj),
+    Fun(FunObj),
+    MatchCtx(MatchCtxObj),
+}
+
+#[derive(Drop)]
+pub struct Heap {
+    pub objects: Vec<HeapObj>,
+    pub gc_count: u64,
+    pub total_reclaimed: u64,
+    pub gc_threshold: usize,
+}
+
+impl Heap {
+    pub fn new() -> Heap {
+        Heap {
+            objects: Vec::new(),
+            gc_count: 0,
+            total_reclaimed: 0,
+            gc_threshold: 4096,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub fn needs_gc(&self) -> bool {
+        self.objects.len() >= self.gc_threshold
+    }
+
+    pub fn alloc(&mut self, obj: HeapObj) -> Term {
+        let idx = self.objects.len();
+        self.objects.push(obj);
+        Term::Boxed(idx)
+    }
+
+    pub fn get(&self, idx: usize) -> Option<&HeapObj> {
+        if idx < self.objects.len() {
+            Some(&self.objects[idx])
+        } else {
+            None
+        }
+    }
+
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut HeapObj> {
+        if idx < self.objects.len() {
+            Some(&mut self.objects[idx])
+        } else {
+            None
+        }
+    }
+
+    pub fn alloc_cons(&mut self, hd: Term, tl: Term) -> Term {
+        self.alloc(HeapObj::Cons(hd, tl))
+    }
+
+    pub fn alloc_tuple(&mut self, elems: Vec<Term>) -> Term {
+        self.alloc(HeapObj::Tuple(elems))
+    }
+
+    pub fn alloc_float(&mut self, bits: u64) -> Term {
+        self.alloc(HeapObj::Float(bits))
+    }
+
+    pub fn alloc_binary(&mut self, bytes: Vec<u8>) -> Term {
+        let bit_len = bytes.len() * 8;
+        self.alloc(HeapObj::Binary(BinaryObj {
+            bytes,
+            bit_offset: 0,
+            bit_len,
+        }))
+    }
+
+    pub fn alloc_bitstring(&mut self, bytes: Vec<u8>, bit_offset: usize, bit_len: usize) -> Term {
+        self.alloc(HeapObj::Binary(BinaryObj {
+            bytes,
+            bit_offset,
+            bit_len,
+        }))
+    }
+
+    pub fn alloc_map(&mut self, pairs: Vec<(Term, Term)>) -> Term {
+        self.alloc(HeapObj::Map(pairs))
+    }
+
+    pub fn alloc_fun(&mut self, fun: FunObj) -> Term {
+        self.alloc(HeapObj::Fun(fun))
+    }
+
+    pub fn alloc_match_ctx(&mut self, data: Term, bit_pos: usize, num_slots: usize) -> Term {
+        let mut slots = Vec::new();
+        let mut i: usize = 0;
+        while i < num_slots {
+            slots.push(0);
+            i += 1;
+        }
+        self.alloc(HeapObj::MatchCtx(MatchCtxObj {
+            data,
+            bit_pos,
+            slots,
+        }))
+    }
+
+    pub fn alloc_bigint(&mut self, neg: bool, limbs: Vec<u32>) -> Term {
+        self.alloc(HeapObj::BigInt(BigIntObj { neg, limbs }))
+    }
+
+    pub fn alloc_list_from_slice(&mut self, items: &[Term]) -> Term {
+        let mut acc = Term::Nil;
+        let mut i = items.len();
+        while i > 0 {
+            i -= 1;
+            acc = self.alloc_cons(items[i], acc);
+        }
+        acc
+    }
+
+    pub fn alloc_string(&mut self, bytes: &[u8]) -> Term {
+        let mut acc = Term::Nil;
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            acc = self.alloc_cons(Term::Small(bytes[i] as i64), acc);
+        }
+        acc
+    }
+
+    /// Deep-copies `term` from `src_heap` into `self` (used for Erlang share-nothing
+    /// message passing, `spawn` args, ETS inserts, and copying GC).
+    pub fn import_term(&mut self, src_heap: &Heap, term: Term) -> Term {
+        let mut fwd: Vec<Option<usize>> = Vec::new();
+        let mut i: usize = 0;
+        while i < src_heap.objects.len() {
+            fwd.push(None);
+            i += 1;
+        }
+        copy_term_with_fwd(src_heap, self, term, &mut fwd)
+    }
+
+    /// Cheney-style copying garbage collector over explicit root slices.
+    /// Rewrites every `Term::Boxed` reachable from `roots` to its compacted address
+    /// in `to_space`, preserves DAG sharing via `fwd`, and reclaims all dead objects.
+    pub fn collect_garbage(&mut self, roots: &mut Vec<Term>) {
+        let old_len = self.objects.len();
+        let mut to_heap = Heap::new();
+        let mut fwd: Vec<Option<usize>> = Vec::new();
+        let mut i: usize = 0;
+        while i < old_len {
+            fwd.push(None);
+            i += 1;
+        }
+
+        let mut r: usize = 0;
+        while r < roots.len() {
+            let old_t = roots[r];
+            roots[r] = copy_term_with_fwd(self, &mut to_heap, old_t, &mut fwd);
+            r += 1;
+        }
+
+        let new_len = to_heap.objects.len();
+        self.objects = to_heap.objects;
+        self.gc_count += 1;
+        if old_len >= new_len {
+            self.total_reclaimed += (old_len - new_len) as u64;
+        }
+        // Grow threshold dynamically so GC stays O(live) amortized.
+        let next_thresh = new_len * 2 + 1024;
+        self.gc_threshold = if next_thresh > 4096 { next_thresh } else { 4096 };
+    }
+}
+
+fn clone_bytes_vec(src: &Vec<u8>) -> Vec<u8> {
+    let mut dst = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+    dst
+}
+
+fn clone_u32_vec(src: &Vec<u32>) -> Vec<u32> {
+    let mut dst = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+    dst
+}
+
+fn clone_usize_vec(src: &Vec<usize>) -> Vec<usize> {
+    let mut dst = Vec::new();
+    let mut i: usize = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+    dst
+}
+
+/// Recursive deep-copy with forwarding table (`fwd`) preserving sharing & preventing duplication.
+fn copy_term_with_fwd(
+    src: &Heap,
+    dst: &mut Heap,
+    term: Term,
+    fwd: &mut Vec<Option<usize>>,
+) -> Term {
+    let idx = match term {
+        Term::Boxed(i) => i,
+        other => return other,
+    };
+    if idx >= src.objects.len() {
+        return term;
+    }
+    if let Some(mapped) = fwd[idx] {
+        return Term::Boxed(mapped);
+    }
+
+    // Reserve slot in `dst` and record forwarding entry before recursing.
+    let new_idx = dst.objects.len();
+    fwd[idx] = Some(new_idx);
+    dst.objects.push(HeapObj::Float(0));
+
+    let copied = copy_obj_with_fwd(src, dst, idx, fwd);
+    dst.objects[new_idx] = copied;
+    Term::Boxed(new_idx)
+}
+
+fn copy_obj_with_fwd(
+    src: &Heap,
+    dst: &mut Heap,
+    idx: usize,
+    fwd: &mut Vec<Option<usize>>,
+) -> HeapObj {
+    match &src.objects[idx] {
+        HeapObj::Cons(hd, tl) => {
+            let nh = copy_term_with_fwd(src, dst, *hd, fwd);
+            let nt = copy_term_with_fwd(src, dst, *tl, fwd);
+            HeapObj::Cons(nh, nt)
+        }
+        HeapObj::Tuple(elems) => {
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < elems.len() {
+                out.push(copy_term_with_fwd(src, dst, elems[i], fwd));
+                i += 1;
+            }
+            HeapObj::Tuple(out)
+        }
+        HeapObj::Map(pairs) => {
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                let k = copy_term_with_fwd(src, dst, pairs[i].0, fwd);
+                let v = copy_term_with_fwd(src, dst, pairs[i].1, fwd);
+                out.push((k, v));
+                i += 1;
+            }
+            HeapObj::Map(out)
+        }
+        HeapObj::Binary(bin) => HeapObj::Binary(BinaryObj {
+            bytes: clone_bytes_vec(&bin.bytes),
+            bit_offset: bin.bit_offset,
+            bit_len: bin.bit_len,
+        }),
+        HeapObj::Float(f) => HeapObj::Float(*f),
+        HeapObj::BigInt(bi) => HeapObj::BigInt(BigIntObj {
+            neg: bi.neg,
+            limbs: clone_u32_vec(&bi.limbs),
+        }),
+        HeapObj::Fun(fun) => {
+            let mut env = Vec::new();
+            let mut i: usize = 0;
+            while i < fun.env.len() {
+                env.push(copy_term_with_fwd(src, dst, fun.env[i], fwd));
+                i += 1;
+            }
+            HeapObj::Fun(FunObj {
+                is_export: fun.is_export,
+                mod_atom: fun.mod_atom,
+                fun_atom: fun.fun_atom,
+                fun_idx: fun.fun_idx,
+                arity: fun.arity,
+                uniq: fun.uniq,
+                env,
+            })
+        }
+        HeapObj::MatchCtx(mc) => {
+            let nd = copy_term_with_fwd(src, dst, mc.data, fwd);
+            HeapObj::MatchCtx(MatchCtxObj {
+                data: nd,
+                bit_pos: mc.bit_pos,
+                slots: clone_usize_vec(&mc.slots),
+            })
+        }
+    }
+}

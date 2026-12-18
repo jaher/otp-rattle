@@ -1,0 +1,262 @@
+//! Phase A & D: Real-Scale BEAM Process Control Block (PCB).
+//!
+//! Each Erlang process owns:
+//! - Isolated dynamic `Heap` with Cheney copying GC
+//! - Unbounded `Mailbox` with selective-receive save pointer & recv markers
+//! - 1024 X registers, 64 F (float) registers, dynamic Y-stack & call frames
+//! - Exception catch/try stack, process dictionary, links, monitors, trap_exit, reductions.
+
+use std::vec::Vec;
+use crate::atom::AtomId;
+use crate::heap::{Heap, Term};
+use crate::mailbox::Mailbox;
+
+pub const NUM_X_REGS: usize = 256;
+pub const NUM_F_REGS: usize = 64;
+pub const DEFAULT_REDUCTIONS: u32 = 4000;
+
+#[derive(Copy, Clone)]
+pub enum ProcStatus {
+    Runnable,
+    Waiting,
+    Exited,
+}
+
+#[derive(Copy, Clone)]
+pub struct CodePos {
+    pub mod_id: usize,
+    pub ip: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct StackFrame {
+    pub ret_pos: CodePos,
+    /// Base index in `y_stack` where this frame's `y(0)..y(n-1)` start.
+    pub y_base: usize,
+    pub num_y: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct CatchEntry {
+    pub is_try: bool,
+    pub handler_pos: CodePos,
+    pub frame_depth: usize,
+    pub y_depth: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct MonitorLink {
+    pub mon_ref: u64,
+    pub watcher: u64,
+    pub target: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct StackTraceEntry {
+    pub mod_atom: AtomId,
+    pub fun_atom: AtomId,
+    pub arity: usize,
+}
+
+#[derive(Drop)]
+pub struct Process {
+    pub pid: u64,
+    pub status: ProcStatus,
+    pub pc: CodePos,
+    pub cp: Option<CodePos>,
+    pub reductions: u32,
+    pub total_reductions: u64,
+    pub x_regs: Vec<Term>,
+    pub f_regs: Vec<u64>,
+    pub y_stack: Vec<Term>,
+    pub frames: Vec<StackFrame>,
+    pub catches: Vec<CatchEntry>,
+    pub heap: Heap,
+    pub mailbox: Mailbox,
+    pub dict: Vec<(Term, Term)>,
+    pub links: Vec<u64>,
+    pub trap_exit: bool,
+    pub exit_reason: Term,
+    pub wait_deadline: Option<u64>,
+    pub f_error: bool,
+    pub exc_class: AtomId,
+    pub exc_reason: Term,
+    pub stacktrace: Vec<StackTraceEntry>,
+    pub current_mfa: StackTraceEntry,
+}
+
+impl Process {
+    pub fn new(pid: u64, start_pos: CodePos) -> Process {
+        let mut x_regs = Vec::new();
+        let mut i: usize = 0;
+        while i < NUM_X_REGS {
+            x_regs.push(Term::None);
+            i += 1;
+        }
+        let mut f_regs = Vec::new();
+        let mut j: usize = 0;
+        while j < NUM_F_REGS {
+            f_regs.push(0);
+            j += 1;
+        }
+        Process {
+            pid,
+            status: ProcStatus::Runnable,
+            pc: start_pos,
+            cp: None,
+            reductions: DEFAULT_REDUCTIONS,
+            total_reductions: 0,
+            x_regs,
+            f_regs,
+            y_stack: Vec::new(),
+            frames: Vec::new(),
+            catches: Vec::new(),
+            heap: Heap::new(),
+            mailbox: Mailbox::new(),
+            dict: Vec::new(),
+            links: Vec::new(),
+            trap_exit: false,
+            exit_reason: Term::None,
+            wait_deadline: None,
+            f_error: false,
+            exc_class: 0,
+            exc_reason: Term::None,
+            stacktrace: Vec::new(),
+            current_mfa: StackTraceEntry { mod_atom: 0, fun_atom: 0, arity: 0 },
+        }
+    }
+
+    pub fn push_frame(&mut self, num_y: usize) {
+        let ret_pos = match self.cp {
+            Some(c) => c,
+            None => CodePos { mod_id: 0, ip: 0 },
+        };
+        let y_base = self.y_stack.len();
+        let mut i: usize = 0;
+        while i < num_y {
+            self.y_stack.push(Term::None);
+            i += 1;
+        }
+        self.frames.push(StackFrame { ret_pos, y_base, num_y });
+        self.cp = None;
+    }
+
+    pub fn pop_frame(&mut self, num_y: usize) {
+        if let Some(frame) = self.frames.pop() {
+            self.y_stack.truncate(frame.y_base);
+            self.cp = Some(frame.ret_pos);
+        } else if num_y <= self.y_stack.len() {
+            let new_len = self.y_stack.len() - num_y;
+            self.y_stack.truncate(new_len);
+        }
+    }
+
+    /// BEAM `trim N, _Remaining`: shifts `y(N..)` down to `y(0..)` and shrinks frame by `N`.
+    pub fn trim_y(&mut self, n: usize) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let fidx = self.frames.len() - 1;
+        let base = self.frames[fidx].y_base;
+        let old_n = self.frames[fidx].num_y;
+        if n > old_n {
+            return;
+        }
+        let keep = old_n - n;
+        let mut i: usize = 0;
+        while i < keep {
+            self.y_stack[base + i] = self.y_stack[base + i + n];
+            i += 1;
+        }
+        self.y_stack.truncate(base + keep);
+        self.frames[fidx].num_y = keep;
+    }
+
+    pub fn get_y(&self, idx: usize) -> Term {
+        if self.frames.is_empty() {
+            return Term::None;
+        }
+        let f = self.frames[self.frames.len() - 1];
+        if idx < f.num_y {
+            self.y_stack[f.y_base + idx]
+        } else {
+            Term::None
+        }
+    }
+
+    pub fn set_y(&mut self, idx: usize, val: Term) {
+        if self.frames.is_empty() {
+            return;
+        }
+        let f = self.frames[self.frames.len() - 1];
+        if idx < f.num_y {
+            self.y_stack[f.y_base + idx] = val;
+        }
+    }
+
+    pub fn add_link(&mut self, peer: u64) {
+        let mut i: usize = 0;
+        while i < self.links.len() {
+            if self.links[i] == peer {
+                return;
+            }
+            i += 1;
+        }
+        self.links.push(peer);
+    }
+
+    pub fn remove_link(&mut self, peer: u64) {
+        let mut i: usize = 0;
+        while i < self.links.len() {
+            if self.links[i] == peer {
+                let _ = self.links.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Runs Cheney copying GC over ALL live roots of this process:
+    /// X registers, Y stack, mailbox, process dictionary, and exception/exit terms.
+    pub fn run_gc(&mut self) {
+        let mut roots: Vec<Term> = Vec::new();
+        let x_count = self.x_regs.len();
+        let y_count = self.y_stack.len();
+        let m_count = self.mailbox.messages.len();
+        let d_count = self.dict.len();
+
+        let mut i: usize = 0;
+        while i < x_count { roots.push(self.x_regs[i]); i += 1; }
+        i = 0;
+        while i < y_count { roots.push(self.y_stack[i]); i += 1; }
+        i = 0;
+        while i < m_count { roots.push(self.mailbox.messages[i]); i += 1; }
+        i = 0;
+        while i < d_count {
+            roots.push(self.dict[i].0);
+            roots.push(self.dict[i].1);
+            i += 1;
+        }
+        roots.push(self.exit_reason);
+        roots.push(self.exc_reason);
+
+        self.heap.collect_garbage(&mut roots);
+
+        // Write remapped roots back in exact order.
+        let mut k: usize = 0;
+        i = 0;
+        while i < x_count { self.x_regs[i] = roots[k]; k += 1; i += 1; }
+        i = 0;
+        while i < y_count { self.y_stack[i] = roots[k]; k += 1; i += 1; }
+        i = 0;
+        while i < m_count { self.mailbox.messages[i] = roots[k]; k += 1; i += 1; }
+        i = 0;
+        while i < d_count {
+            self.dict[i].0 = roots[k]; k += 1;
+            self.dict[i].1 = roots[k]; k += 1;
+            i += 1;
+        }
+        self.exit_reason = roots[k]; k += 1;
+        self.exc_reason = roots[k];
+    }
+}

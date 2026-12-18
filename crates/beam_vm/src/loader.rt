@@ -1,0 +1,631 @@
+//! Phase B: Real Erlang/OTP 29 `.beam` IFF Bytecode Loader.
+//!
+//! Parses standard BEAM IFF files (`FOR1` / `BEAM`):
+//! - `AtU8` / `Atom` (both OTP 28/29 negative compact-length encoding AND legacy 1-byte lengths)
+//! - `ExpT` (exports), `ImpT` (imports), `FunT` (lambdas), `StrT` (string table)
+//! - `LitT` (both uncompressed OTP 28/29 AND zlib-compressed RFC 1950 literal tables via `etf` + `zlib`)
+//! - `Code` (full OTP 29.2 191-opcode table + compact term operands including `{tr, Reg, Type}` tag 5)
+
+use std::vec::Vec;
+use crate::atom::{AtomId, AtomTable, copy_bytes};
+use crate::etf::decode_etf;
+use crate::heap::{BigIntObj, Heap, Term};
+use crate::term::bigint_to_term;
+use crate::zlib::decompress_zlib;
+
+#[derive(Copy, Clone)]
+pub struct ExportEntry {
+    pub fun_atom: AtomId,
+    pub arity: usize,
+    pub label: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct ImportEntry {
+    pub mod_atom: AtomId,
+    pub fun_atom: AtomId,
+    pub arity: usize,
+}
+
+#[derive(Copy, Clone)]
+pub struct FunEntry {
+    pub fun_atom: AtomId,
+    pub arity: usize,
+    pub label: usize,
+    pub index: usize,
+    pub num_free: usize,
+    pub old_uniq: u32,
+}
+
+#[derive(Drop)]
+pub enum Operand {
+    U(u64),
+    Int(i64),
+    Atom(AtomId),
+    Nil,
+    X(usize),
+    Y(usize),
+    Label(usize),
+    FloatReg(usize),
+    Literal(usize),
+    List(Vec<Operand>),
+    AllocList(Vec<(u64, u64)>),
+    FloatVal(u64),
+}
+
+#[derive(Drop)]
+pub struct Instr {
+    pub opcode: u8,
+    pub args: Vec<Operand>,
+}
+
+#[derive(Drop)]
+pub struct BeamModule {
+    pub mod_atom: AtomId,
+    pub atom_map: Vec<AtomId>,
+    pub exports: Vec<ExportEntry>,
+    pub imports: Vec<ImportEntry>,
+    pub funs: Vec<FunEntry>,
+    pub str_table: Vec<u8>,
+    pub lit_heap: Heap,
+    pub literals: Vec<Term>,
+    pub code: Vec<Instr>,
+    pub label_to_ip: Vec<usize>,
+    pub opcode_max: u32,
+}
+
+impl BeamModule {
+    pub fn find_export(&self, fun_atom: AtomId, arity: usize) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.exports.len() {
+            if self.exports[i].fun_atom == fun_atom && self.exports[i].arity == arity {
+                return self.label_ip(self.exports[i].label);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn label_ip(&self, label: usize) -> Option<usize> {
+        if label < self.label_to_ip.len() {
+            let ip = self.label_to_ip[label];
+            if ip < self.code.len() {
+                return Some(ip);
+            }
+        }
+        None
+    }
+}
+
+/// Official OTP 29.2 opcode arity table (`beam_opcodes:opname/1`, opcodes 1..=191).
+pub fn opcode_arity(op: u8) -> Option<usize> {
+    let table: [u8; 192] = [
+        0, // 0 invalid
+        1, 3, 0, 2, 3, 2, 2, 3, 2, 4, // 1..10
+        5, 2, 3, 2, 3, 2, 1, 1, 0, 0, // 11..20
+        0, 0, 2, 1, 1, 2, 4, 4, 4, 4, // 21..30
+        4, 4, 4, 4, 4, 4, 4, 3, 3, 3, // 31..40
+        3, 3, 3, 3, 2, 2, 2, 2, 2, 2, // 41..50
+        2, 2, 2, 2, 2, 2, 2, 3, 3, 3, // 51..60
+        1, 2, 1, 2, 3, 3, 3, 3, 3, 2, // 61..70
+        1, 1, 0, 1, 1, 3, 2, 2, 2, 5, // 71..80
+        5, 5, 4, 2, 1, 1, 2, 2, 5, 5, // 81..90
+        5, 2, 1, 0, 1, 2, 2, 4, 4, 4, // 91..100
+        4, 3, 1, 2, 1, 1, 1, 2, 6, 3, // 101..110
+        5, 1, 2, 2, 3, 5, 7, 7, 7, 5, // 111..120
+        3, 2, 2, 5, 6, 2, 2, 2, 2, 1, // 121..130
+        3, 4, 0, 8, 6, 2, 6, 5, 4, 5, // 131..140
+        4, 5, 4, 3, 3, 3, 3, 3, 0, 1, // 141..150
+        1, 7, 1, 5, 5, 2, 3, 3, 4, 0, // 151..160
+        0, 2, 2, 2, 3, 4, 3, 2, 2, 4, // 161..170
+        3, 1, 2, 1, 1, 1, 6, 3, 0, 1, // 171..180
+        5, 3, 2, 4, 6, 2, 4, 3, 6, 3, // 181..190
+        5,                            // 191
+    ];
+    let idx = op as usize;
+    if idx >= 1 && idx <= 191 {
+        Some(table[idx] as usize)
+    } else {
+        None
+    }
+}
+
+fn read_u32_be(buf: &[u8], pos: usize) -> u32 {
+    ((buf[pos] as u32) << 24)
+        | ((buf[pos + 1] as u32) << 16)
+        | ((buf[pos + 2] as u32) << 8)
+        | (buf[pos + 3] as u32)
+}
+
+fn eq_tag4(buf: &[u8], pos: usize, tag: &[u8]) -> bool {
+    pos + 4 <= buf.len()
+        && buf[pos] == tag[0]
+        && buf[pos + 1] == tag[1]
+        && buf[pos + 2] == tag[2]
+        && buf[pos + 3] == tag[3]
+}
+
+/// Decodes a compact BEAM unsigned/signed integer value (returning `(is_big, i64_val, big_bytes)`).
+fn decode_compact_raw(
+    buf: &[u8],
+    pos: &mut usize,
+    first_byte: u8,
+    signed: bool,
+) -> Option<(i64, Vec<u8>)> {
+    if (first_byte & 0x08) == 0 {
+        return Some(((first_byte >> 4) as i64, Vec::new()));
+    }
+    if (first_byte & 0x10) == 0 {
+        if *pos >= buf.len() { return None; }
+        let b2 = buf[*pos] as u64;
+        *pos += 1;
+        let v = (((first_byte & 0xE0) as u64) << 3) | b2;
+        return Some((v as i64, Vec::new()));
+    }
+    let len_code = (first_byte >> 5) as usize;
+    let num_bytes: usize = if len_code < 7 {
+        len_code + 2
+    } else {
+        if *pos >= buf.len() { return None; }
+        let nb = buf[*pos];
+        *pos += 1;
+        let (extra, _) = match decode_compact_raw(buf, pos, nb, false) {
+            Some(v) => v,
+            None => return None,
+        };
+        (extra as usize) + 9
+    };
+    if *pos + num_bytes > buf.len() {
+        return None;
+    }
+    if num_bytes <= 8 {
+        let neg = signed && (buf[*pos] & 0x80) != 0;
+        let mut acc: u64 = if neg { 0xFFFF_FFFF_FFFF_FFFFu64 } else { 0 };
+        let mut i: usize = 0;
+        while i < num_bytes {
+            acc = (acc << 8) | (buf[*pos + i] as u64);
+            i += 1;
+        }
+        *pos += num_bytes;
+        return Some((acc as i64, Vec::new()));
+    }
+    // Big integer literal (> 8 bytes): return raw big-endian two's-complement bytes.
+    let bytes = copy_bytes(&buf[*pos..*pos + num_bytes]);
+    *pos += num_bytes;
+    Some((0, bytes))
+}
+
+fn big_twos_complement_to_term(heap: &mut Heap, be_bytes: &[u8]) -> Term {
+    if be_bytes.is_empty() {
+        return Term::Small(0);
+    }
+    let neg = (be_bytes[0] & 0x80) != 0;
+    // Convert big-endian two's complement to little-endian magnitude bytes.
+    let n = be_bytes.len();
+    let mut mag: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        mag.push(be_bytes[n - 1 - i]);
+        i += 1;
+    }
+    if neg {
+        let mut carry: u16 = 1;
+        let mut j: usize = 0;
+        while j < n {
+            let inv = (mag[j] ^ 0xFF) as u16 + carry;
+            mag[j] = (inv & 0xFF) as u8;
+            carry = inv >> 8;
+            j += 1;
+        }
+    }
+    let num_limbs = (n + 3) / 4;
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut li: usize = 0;
+    while li < num_limbs {
+        let mut w: u32 = 0;
+        let mut b: usize = 0;
+        while b < 4 {
+            let bi = li * 4 + b;
+            if bi < n {
+                w |= (mag[bi] as u32) << (b * 8);
+            }
+            b += 1;
+        }
+        limbs.push(w);
+        li += 1;
+    }
+    bigint_to_term(heap, BigIntObj { neg, limbs })
+}
+
+fn decode_operand(
+    buf: &[u8],
+    pos: &mut usize,
+    atom_map: &[AtomId],
+    lit_heap: &mut Heap,
+    literals: &mut Vec<Term>,
+) -> Option<Operand> {
+    if *pos >= buf.len() {
+        return None;
+    }
+    let b = buf[*pos];
+    *pos += 1;
+    let tag = b & 0x07;
+    if tag == 0 {
+        let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+        return Some(Operand::U(v as u64));
+    }
+    if tag == 1 {
+        let (v, big) = match decode_compact_raw(buf, pos, b, true) { Some(x) => x, None => return None };
+        if !big.is_empty() {
+            let t = big_twos_complement_to_term(lit_heap, big.as_slice());
+            let idx = literals.len();
+            literals.push(t);
+            return Some(Operand::Literal(idx));
+        }
+        return Some(Operand::Int(v));
+    }
+    if tag == 2 {
+        let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+        let idx = v as usize;
+        if idx == 0 {
+            return Some(Operand::Nil);
+        }
+        if idx <= atom_map.len() {
+            return Some(Operand::Atom(atom_map[idx - 1]));
+        }
+        return Some(Operand::Atom(0));
+    }
+    if tag == 3 {
+        let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+        return Some(Operand::X(v as usize));
+    }
+    if tag == 4 {
+        let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+        return Some(Operand::Y(v as usize));
+    }
+    if tag == 5 {
+        let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+        return Some(Operand::Label(v as usize));
+    }
+    if tag == 6 {
+        let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+        return Some(Operand::Int(v));
+    }
+    // tag == 7: extended tag z = b >> 4
+    decode_ext_operand(b >> 4, buf, pos, atom_map, lit_heap, literals)
+}
+
+fn decode_u_operand(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    if *pos >= buf.len() { return None; }
+    let b = buf[*pos];
+    *pos += 1;
+    let (v, _) = match decode_compact_raw(buf, pos, b, false) { Some(x) => x, None => return None };
+    Some(v as u64)
+}
+
+fn decode_ext_operand(
+    z: u8,
+    buf: &[u8],
+    pos: &mut usize,
+    atom_map: &[AtomId],
+    lit_heap: &mut Heap,
+    literals: &mut Vec<Term>,
+) -> Option<Operand> {
+    if z == 0 {
+        // Legacy inline f64 (8 big-endian bytes -> IEEE-754 bits)
+        if *pos + 8 > buf.len() { return None; }
+        let hi = read_u32_be(buf, *pos) as u64;
+        let lo = read_u32_be(buf, *pos + 4) as u64;
+        *pos += 8;
+        return Some(Operand::FloatVal((hi << 32) | lo));
+    }
+    if z == 1 {
+        // Operand list
+        let count = (match decode_u_operand(buf, pos) { Some(v) => v, None => return None }) as usize;
+        let mut items: Vec<Operand> = Vec::new();
+        let mut i: usize = 0;
+        while i < count {
+            let op = match decode_operand(buf, pos, atom_map, lit_heap, literals) {
+                Some(o) => o,
+                None => return None,
+            };
+            items.push(op);
+            i += 1;
+        }
+        return Some(Operand::List(items));
+    }
+    if z == 2 {
+        // Float register
+        let idx = (match decode_u_operand(buf, pos) { Some(v) => v, None => return None }) as usize;
+        return Some(Operand::FloatReg(idx));
+    }
+    if z == 3 {
+        // Alloc list: count pairs of (type, val)
+        let count = (match decode_u_operand(buf, pos) { Some(v) => v, None => return None }) as usize;
+        let mut pairs: Vec<(u64, u64)> = Vec::new();
+        let mut i: usize = 0;
+        while i < count {
+            let k = match decode_u_operand(buf, pos) { Some(v) => v, None => return None };
+            let v = match decode_u_operand(buf, pos) { Some(v) => v, None => return None };
+            pairs.push((k, v));
+            i += 1;
+        }
+        return Some(Operand::AllocList(pairs));
+    }
+    if z == 4 {
+        // Literal table index
+        let idx = (match decode_u_operand(buf, pos) { Some(v) => v, None => return None }) as usize;
+        return Some(Operand::Literal(idx));
+    }
+    if z == 5 {
+        // OTP 25-29 Typed Register `{tr, Reg, TypeIdx}` -> unwrap to `Reg`!
+        let reg = match decode_operand(buf, pos, atom_map, lit_heap, literals) {
+            Some(o) => o,
+            None => return None,
+        };
+        let _type_idx = match decode_u_operand(buf, pos) { Some(v) => v, None => return None };
+        return Some(reg);
+    }
+    None
+}
+
+fn parse_atom_chunk(chunk: &[u8], atoms: &mut AtomTable) -> Option<Vec<AtomId>> {
+    if chunk.len() < 4 { return None; }
+    let raw_count = read_u32_be(chunk, 0) as i32;
+    let mut map: Vec<AtomId> = Vec::new();
+    let mut pos: usize = 4;
+    if raw_count < 0 {
+        // OTP 28/29 compact-length UTF-8 atom table
+        let count = (0i64 - (raw_count as i64)) as usize;
+        let mut i: usize = 0;
+        while i < count {
+            if pos >= chunk.len() { return None; }
+            let b = chunk[pos];
+            pos += 1;
+            let (len_v, _) = match decode_compact_raw(chunk, &mut pos, b, false) {
+                Some(x) => x,
+                None => return None,
+            };
+            let len = len_v as usize;
+            if pos + len > chunk.len() { return None; }
+            let id = atoms.intern(&chunk[pos..pos + len]);
+            map.push(id);
+            pos += len;
+            i += 1;
+        }
+    } else {
+        // Legacy positive count + 1-byte lengths
+        let count = raw_count as usize;
+        let mut i: usize = 0;
+        while i < count {
+            if pos >= chunk.len() { return None; }
+            let len = chunk[pos] as usize;
+            pos += 1;
+            if pos + len > chunk.len() { return None; }
+            let id = atoms.intern(&chunk[pos..pos + len]);
+            map.push(id);
+            pos += len;
+            i += 1;
+        }
+    }
+    Some(map)
+}
+
+fn parse_lit_chunk(chunk: &[u8], lit_heap: &mut Heap, atoms: &mut AtomTable) -> Option<Vec<Term>> {
+    if chunk.len() < 4 { return Some(Vec::new()); }
+    let uncomp_len = read_u32_be(chunk, 0);
+    let data_buf: Vec<u8> = if uncomp_len == 0 {
+        copy_bytes(&chunk[4..chunk.len()])
+    } else {
+        match decompress_zlib(&chunk[4..chunk.len()]) {
+            Some(v) => v,
+            None => return None,
+        }
+    };
+    let data = data_buf.as_slice();
+    if data.len() < 4 { return Some(Vec::new()); }
+    let count = read_u32_be(data, 0) as usize;
+    let mut pos: usize = 4;
+    let mut lits: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < count {
+        if pos + 4 > data.len() { return None; }
+        let len = read_u32_be(data, pos) as usize;
+        pos += 4;
+        if pos + len > data.len() { return None; }
+        let t = match decode_etf(&data[pos..pos + len], lit_heap, atoms) {
+            Some(term) => term,
+            None => return None,
+        };
+        lits.push(t);
+        pos += len;
+        i += 1;
+    }
+    Some(lits)
+}
+
+fn parse_exports(chunk: &[u8], atom_map: &[AtomId]) -> Vec<ExportEntry> {
+    let mut out = Vec::new();
+    if chunk.len() < 4 { return out; }
+    let count = read_u32_be(chunk, 0) as usize;
+    let mut pos: usize = 4;
+    let mut i: usize = 0;
+    while i < count && pos + 12 <= chunk.len() {
+        let a_idx = read_u32_be(chunk, pos) as usize;
+        let arity = read_u32_be(chunk, pos + 4) as usize;
+        let label = read_u32_be(chunk, pos + 8) as usize;
+        let fun_atom = if a_idx >= 1 && a_idx <= atom_map.len() { atom_map[a_idx - 1] } else { 0 };
+        out.push(ExportEntry { fun_atom, arity, label });
+        pos += 12;
+        i += 1;
+    }
+    out
+}
+
+fn parse_imports(chunk: &[u8], atom_map: &[AtomId]) -> Vec<ImportEntry> {
+    let mut out = Vec::new();
+    if chunk.len() < 4 { return out; }
+    let count = read_u32_be(chunk, 0) as usize;
+    let mut pos: usize = 4;
+    let mut i: usize = 0;
+    while i < count && pos + 12 <= chunk.len() {
+        let m_idx = read_u32_be(chunk, pos) as usize;
+        let f_idx = read_u32_be(chunk, pos + 4) as usize;
+        let arity = read_u32_be(chunk, pos + 8) as usize;
+        let mod_atom = if m_idx >= 1 && m_idx <= atom_map.len() { atom_map[m_idx - 1] } else { 0 };
+        let fun_atom = if f_idx >= 1 && f_idx <= atom_map.len() { atom_map[f_idx - 1] } else { 0 };
+        out.push(ImportEntry { mod_atom, fun_atom, arity });
+        pos += 12;
+        i += 1;
+    }
+    out
+}
+
+fn parse_funs(chunk: &[u8], atom_map: &[AtomId]) -> Vec<FunEntry> {
+    let mut out = Vec::new();
+    if chunk.len() < 4 { return out; }
+    let count = read_u32_be(chunk, 0) as usize;
+    let mut pos: usize = 4;
+    let mut i: usize = 0;
+    while i < count && pos + 24 <= chunk.len() {
+        let f_idx = read_u32_be(chunk, pos) as usize;
+        let arity = read_u32_be(chunk, pos + 4) as usize;
+        let label = read_u32_be(chunk, pos + 8) as usize;
+        let index = read_u32_be(chunk, pos + 12) as usize;
+        let num_free = read_u32_be(chunk, pos + 16) as usize;
+        let old_uniq = read_u32_be(chunk, pos + 20);
+        let fun_atom = if f_idx >= 1 && f_idx <= atom_map.len() { atom_map[f_idx - 1] } else { 0 };
+        out.push(FunEntry { fun_atom, arity, label, index, num_free, old_uniq });
+        pos += 24;
+        i += 1;
+    }
+    out
+}
+
+/// Loads a complete `.beam` file from raw bytes into a decoded `BeamModule`.
+pub fn load_beam(bytes: &[u8], atoms: &mut AtomTable) -> Option<BeamModule> {
+    if bytes.len() < 12 || !eq_tag4(bytes, 0, b"FOR1") || !eq_tag4(bytes, 8, b"BEAM") {
+        return None;
+    }
+    let mut atom_slice: Vec<u8> = Vec::new();
+    let mut code_slice: Vec<u8> = Vec::new();
+    let mut exp_slice: Vec<u8> = Vec::new();
+    let mut imp_slice: Vec<u8> = Vec::new();
+    let mut fun_slice: Vec<u8> = Vec::new();
+    let mut lit_slice: Vec<u8> = Vec::new();
+    let mut str_table: Vec<u8> = Vec::new();
+
+    let mut pos: usize = 12;
+    while pos + 8 <= bytes.len() {
+        let size = read_u32_be(bytes, pos + 4) as usize;
+        let body_start = pos + 8;
+        if body_start + size > bytes.len() {
+            break;
+        }
+        let body = &bytes[body_start..body_start + size];
+        if eq_tag4(bytes, pos, b"AtU8") || eq_tag4(bytes, pos, b"Atom") {
+            atom_slice = copy_bytes(body);
+        } else if eq_tag4(bytes, pos, b"Code") {
+            code_slice = copy_bytes(body);
+        } else if eq_tag4(bytes, pos, b"ExpT") {
+            exp_slice = copy_bytes(body);
+        } else if eq_tag4(bytes, pos, b"ImpT") {
+            imp_slice = copy_bytes(body);
+        } else if eq_tag4(bytes, pos, b"FunT") {
+            fun_slice = copy_bytes(body);
+        } else if eq_tag4(bytes, pos, b"LitT") {
+            lit_slice = copy_bytes(body);
+        } else if eq_tag4(bytes, pos, b"StrT") {
+            str_table = copy_bytes(body);
+        }
+        let padded = (size + 3) & !3;
+        pos = body_start + padded;
+    }
+
+    let atom_map = match parse_atom_chunk(atom_slice.as_slice(), atoms) {
+        Some(m) => m,
+        None => return None,
+    };
+    let mod_atom = if !atom_map.is_empty() { atom_map[0] } else { 0 };
+    let exports = parse_exports(exp_slice.as_slice(), atom_map.as_slice());
+    let imports = parse_imports(imp_slice.as_slice(), atom_map.as_slice());
+    let funs = parse_funs(fun_slice.as_slice(), atom_map.as_slice());
+
+    let mut lit_heap = Heap::new();
+    let mut literals = match parse_lit_chunk(lit_slice.as_slice(), &mut lit_heap, atoms) {
+        Some(l) => l,
+        None => return None,
+    };
+
+    if code_slice.len() < 20 {
+        return None;
+    }
+    let sub_size = read_u32_be(code_slice.as_slice(), 0) as usize;
+    let opcode_max = read_u32_be(code_slice.as_slice(), 8);
+    let label_count = read_u32_be(code_slice.as_slice(), 12) as usize;
+
+    let mut label_to_ip: Vec<usize> = Vec::new();
+    let mut li: usize = 0;
+    while li <= label_count + 1 {
+        label_to_ip.push(usize::MAX);
+        li += 1;
+    }
+
+    let mut code: Vec<Instr> = Vec::new();
+    let mut cpos: usize = 4 + sub_size;
+    while cpos < code_slice.len() {
+        let op = code_slice[cpos];
+        cpos += 1;
+        if op == 3 {
+            // int_code_end
+            code.push(Instr { opcode: op, args: Vec::new() });
+            break;
+        }
+        let arity = match opcode_arity(op) {
+            Some(a) => a,
+            None => return None,
+        };
+        let mut args: Vec<Operand> = Vec::new();
+        let mut ai: usize = 0;
+        while ai < arity {
+            let operand = match decode_operand(
+                code_slice.as_slice(),
+                &mut cpos,
+                atom_map.as_slice(),
+                &mut lit_heap,
+                &mut literals,
+            ) {
+                Some(o) => o,
+                None => return None,
+            };
+            args.push(operand);
+            ai += 1;
+        }
+        if op == 1 {
+            // label L
+            if !args.is_empty() {
+                if let Operand::U(lbl) = &args[0] {
+                    let lu = *lbl as usize;
+                    if lu < label_to_ip.len() {
+                        label_to_ip[lu] = code.len();
+                    }
+                }
+            }
+        }
+        code.push(Instr { opcode: op, args });
+    }
+
+    Some(BeamModule {
+        mod_atom,
+        atom_map,
+        exports,
+        imports,
+        funs,
+        str_table,
+        lit_heap,
+        literals,
+        code,
+        label_to_ip,
+        opcode_max,
+    })
+}

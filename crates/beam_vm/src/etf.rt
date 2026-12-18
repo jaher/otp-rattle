@@ -1,0 +1,246 @@
+//! Phase B: Erlang External Term Format (ETF v131) Decoder.
+//!
+//! Decodes `.beam` `LitT` literal terms and `erlang:binary_to_term/1` payloads
+//! directly into a `Heap` + `AtomTable`.
+
+use std::vec::Vec;
+use crate::atom::{AtomTable, copy_bytes};
+use crate::heap::{BigIntObj, FunObj, Heap, Term};
+use crate::term::{bigint_to_term, map_put_sorted};
+use crate::zlib::decompress_zlib;
+
+fn read_u16_be(buf: &[u8], pos: &mut usize) -> Option<u16> {
+    if *pos + 2 > buf.len() { return None; }
+    let v = ((buf[*pos] as u16) << 8) | (buf[*pos + 1] as u16);
+    *pos += 2;
+    Some(v)
+}
+
+fn read_u32_be(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    if *pos + 4 > buf.len() { return None; }
+    let v = ((buf[*pos] as u32) << 24)
+        | ((buf[*pos + 1] as u32) << 16)
+        | ((buf[*pos + 2] as u32) << 8)
+        | (buf[*pos + 3] as u32);
+    *pos += 4;
+    Some(v)
+}
+
+fn read_u64_be(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let hi = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
+    let lo = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
+    Some((hi << 32) | lo)
+}
+
+pub fn decode_etf(buf: &[u8], heap: &mut Heap, atoms: &mut AtomTable) -> Option<Term> {
+    if buf.is_empty() || buf[0] != 131 {
+        return None;
+    }
+    let mut pos: usize = 1;
+    if pos < buf.len() && buf[pos] == 80 {
+        // COMPRESSED (tag 80): u32 uncompressed_size + zlib stream
+        pos += 1;
+        let _uncomp = match read_u32_be(buf, &mut pos) { Some(v) => v, None => return None };
+        let decomp = match decompress_zlib(&buf[pos..buf.len()]) {
+            Some(v) => v,
+            None => return None,
+        };
+        let mut dpos: usize = 0;
+        return decode_tag(decomp.as_slice(), &mut dpos, heap, atoms);
+    }
+    decode_tag(buf, &mut pos, heap, atoms)
+}
+
+fn decode_tag(buf: &[u8], pos: &mut usize, heap: &mut Heap, atoms: &mut AtomTable) -> Option<Term> {
+    if *pos >= buf.len() {
+        return None;
+    }
+    let tag = buf[*pos];
+    *pos += 1;
+    if tag == 97 {
+        // SMALL_INTEGER_EXT
+        if *pos >= buf.len() { return None; }
+        let v = buf[*pos] as i64;
+        *pos += 1;
+        return Some(Term::Small(v));
+    }
+    if tag == 98 {
+        // INTEGER_EXT (i32 big-endian)
+        let u = match read_u32_be(buf, pos) { Some(v) => v, None => return None };
+        return Some(Term::Small((u as i32) as i64));
+    }
+    if tag == 70 {
+        // NEW_FLOAT_EXT (IEEE-754 big-endian f64 bit pattern)
+        let bits = match read_u64_be(buf, pos) { Some(v) => v, None => return None };
+        return Some(heap.alloc_float(bits));
+    }
+    if tag == 106 {
+        // NIL_EXT
+        return Some(Term::Nil);
+    }
+    if tag == 100 || tag == 118 {
+        // ATOM_EXT / ATOM_UTF8_EXT
+        let len = (match read_u16_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        if *pos + len > buf.len() { return None; }
+        let id = atoms.intern(&buf[*pos..*pos + len]);
+        *pos += len;
+        return Some(Term::Atom(id));
+    }
+    if tag == 115 || tag == 119 {
+        // SMALL_ATOM_EXT / SMALL_ATOM_UTF8_EXT
+        if *pos >= buf.len() { return None; }
+        let len = buf[*pos] as usize;
+        *pos += 1;
+        if *pos + len > buf.len() { return None; }
+        let id = atoms.intern(&buf[*pos..*pos + len]);
+        *pos += len;
+        return Some(Term::Atom(id));
+    }
+    decode_compound_tag(tag, buf, pos, heap, atoms)
+}
+
+fn decode_compound_tag(
+    tag: u8,
+    buf: &[u8],
+    pos: &mut usize,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+) -> Option<Term> {
+    if tag == 104 || tag == 105 {
+        // SMALL_TUPLE_EXT / LARGE_TUPLE_EXT
+        let arity: usize = if tag == 104 {
+            if *pos >= buf.len() { return None; }
+            let a = buf[*pos] as usize;
+            *pos += 1;
+            a
+        } else {
+            (match read_u32_be(buf, pos) { Some(v) => v, None => return None }) as usize
+        };
+        let mut elems: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < arity {
+            let e = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            elems.push(e);
+            i += 1;
+        }
+        return Some(heap.alloc_tuple(elems));
+    }
+    if tag == 107 {
+        // STRING_EXT (list of u8 small ints)
+        let len = (match read_u16_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        if *pos + len > buf.len() { return None; }
+        let s = heap.alloc_string(&buf[*pos..*pos + len]);
+        *pos += len;
+        return Some(s);
+    }
+    if tag == 108 {
+        // LIST_EXT
+        let len = (match read_u32_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        let mut elems: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < len {
+            let e = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            elems.push(e);
+            i += 1;
+        }
+        let mut acc = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let mut j = elems.len();
+        while j > 0 {
+            j -= 1;
+            acc = heap.alloc_cons(elems[j], acc);
+        }
+        return Some(acc);
+    }
+    if tag == 109 {
+        // BINARY_EXT
+        let len = (match read_u32_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        if *pos + len > buf.len() { return None; }
+        let bytes = copy_bytes(&buf[*pos..*pos + len]);
+        *pos += len;
+        return Some(heap.alloc_binary(bytes));
+    }
+    if tag == 77 {
+        // BIT_BINARY_EXT
+        let len = (match read_u32_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        if *pos >= buf.len() { return None; }
+        let last_bits = buf[*pos] as usize;
+        *pos += 1;
+        if *pos + len > buf.len() { return None; }
+        let bytes = copy_bytes(&buf[*pos..*pos + len]);
+        *pos += len;
+        let total_bits = if len == 0 { 0 } else { (len - 1) * 8 + last_bits };
+        return Some(heap.alloc_bitstring(bytes, 0, total_bits));
+    }
+    decode_ext_tag(tag, buf, pos, heap, atoms)
+}
+
+fn decode_ext_tag(
+    tag: u8,
+    buf: &[u8],
+    pos: &mut usize,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+) -> Option<Term> {
+    if tag == 110 || tag == 111 {
+        // SMALL_BIG_EXT / LARGE_BIG_EXT
+        let n: usize = if tag == 110 {
+            if *pos >= buf.len() { return None; }
+            let v = buf[*pos] as usize;
+            *pos += 1;
+            v
+        } else {
+            (match read_u32_be(buf, pos) { Some(v) => v, None => return None }) as usize
+        };
+        if *pos >= buf.len() { return None; }
+        let neg = buf[*pos] != 0;
+        *pos += 1;
+        if *pos + n > buf.len() { return None; }
+        let num_limbs = (n + 3) / 4;
+        let mut limbs: Vec<u32> = Vec::new();
+        let mut li: usize = 0;
+        while li < num_limbs {
+            let mut w: u32 = 0;
+            let mut b: usize = 0;
+            while b < 4 {
+                let bi = li * 4 + b;
+                if bi < n {
+                    w |= (buf[*pos + bi] as u32) << (b * 8);
+                }
+                b += 1;
+            }
+            limbs.push(w);
+            li += 1;
+        }
+        *pos += n;
+        return Some(bigint_to_term(heap, BigIntObj { neg, limbs }));
+    }
+    if tag == 116 {
+        // MAP_EXT
+        let arity = (match read_u32_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let mut i: usize = 0;
+        while i < arity {
+            let k = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            let v = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            map_put_sorted(heap, atoms, &mut pairs, k, v);
+            i += 1;
+        }
+        return Some(heap.alloc_map(pairs));
+    }
+    if tag == 113 {
+        // EXPORT_EXT: Mod, Fun, Arity
+        let m = match decode_tag(buf, pos, heap, atoms) { Some(Term::Atom(a)) => a, _ => return None };
+        let f = match decode_tag(buf, pos, heap, atoms) { Some(Term::Atom(a)) => a, _ => return None };
+        let a = match decode_tag(buf, pos, heap, atoms) { Some(Term::Small(n)) => n as usize, _ => return None };
+        return Some(heap.alloc_fun(FunObj {
+            is_export: true,
+            mod_atom: m,
+            fun_atom: f,
+            fun_idx: 0,
+            arity: a,
+            uniq: 0,
+            env: Vec::new(),
+        }));
+    }
+    None
+}

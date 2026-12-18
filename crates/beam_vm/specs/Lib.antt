@@ -1,0 +1,8 @@
+-- Specification stub for `beam_vm` Bazel crate.
+-- Standalone proved BEAM invariants live in `antt/src/{BeamTerm,BeamHeap,Types,Mailbox,Runtime}.antt`.
+
+from Prim.Native.Nat use ℕ
+from std.Path use ◌≡◌
+
+abbrev pub valid_handle : ℕ → Type 0
+valid_handle _ = 0 ≡ 0

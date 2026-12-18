@@ -1,0 +1,304 @@
+//! Pure-integer IEEE-754 binary64 (soft-float) operations over `u64` bit patterns.
+//!
+//! Why: Rattle's stage-0 bootstrap backend (`bootstrap/backend`) does not lower hardware
+//! `f64` MIR ops (they are emitted as trap stubs; only the full x86-64 self-hosted
+//! compiler lowers float instructions). Representing BEAM floats as IEEE-754 `u64` bits
+//! preserves exact wire-level `NEW_FLOAT_EXT` fidelity, compiles with zero stubs under
+//! stage-0, and makes float operations amenable to integer-level AnTT verification.
+
+use std::vec::Vec;
+use crate::term::{push_bytes, push_u64};
+
+pub const F64_ZERO: u64 = 0x0000_0000_0000_0000;
+pub const F64_ONE: u64 = 0x3FF0_0000_0000_0000;
+pub const F64_PI: u64 = 0x4009_21FB_5444_2D18;
+pub const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000;
+pub const F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000;
+pub const F64_MANT_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+pub const F64_IMPLICIT_BIT: u64 = 0x0010_0000_0000_0000;
+
+pub fn f64_is_nan(bits: u64) -> bool {
+    (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_MANT_MASK) != 0
+}
+
+pub fn f64_is_inf(bits: u64) -> bool {
+    (bits & F64_EXP_MASK) == F64_EXP_MASK && (bits & F64_MANT_MASK) == 0
+}
+
+pub fn f64_is_zero(bits: u64) -> bool {
+    (bits & !F64_SIGN_MASK) == 0
+}
+
+pub fn f64_neg(bits: u64) -> u64 {
+    bits ^ F64_SIGN_MASK
+}
+
+pub fn f64_abs(bits: u64) -> u64 {
+    bits & !F64_SIGN_MASK
+}
+
+fn clz64(mut x: u64) -> u32 {
+    if x == 0 { return 64; }
+    let mut n: u32 = 0;
+    while (x & 0x8000_0000_0000_0000) == 0 {
+        x <<= 1;
+        n += 1;
+    }
+    n
+}
+
+fn clz128(mut x: u128) -> u32 {
+    if x == 0 { return 128; }
+    let hi = (x >> 64) as u64;
+    if hi != 0 {
+        clz64(hi)
+    } else {
+        64 + clz64(x as u64)
+    }
+}
+
+/// Converts a signed 64-bit integer to exact IEEE-754 binary64 bits.
+pub fn f64_from_i64(n: i64) -> u64 {
+    if n == 0 {
+        return F64_ZERO;
+    }
+    let sign: u64 = if n < 0 { F64_SIGN_MASK } else { 0 };
+    let mag: u64 = if n < 0 { (0u64).wrapping_sub(n as u64) } else { n as u64 };
+    f64_from_u64_signed(sign, mag)
+}
+
+pub fn f64_from_u64_signed(sign: u64, mag: u64) -> u64 {
+    if mag == 0 {
+        return F64_ZERO;
+    }
+    let lz = clz64(mag);
+    let bit_pos = 63 - lz; // 0..63
+    let mut exp: u64 = (1023 + bit_pos) as u64;
+    let mant: u64 = if bit_pos <= 52 {
+        (mag << (52 - bit_pos)) & F64_MANT_MASK
+    } else {
+        let shift = bit_pos - 52;
+        let shifted = mag >> shift;
+        let rem = mag & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        let rounded = if rem > half || (rem == half && (shifted & 1) != 0) {
+            shifted + 1
+        } else {
+            shifted
+        };
+        if (rounded & (F64_IMPLICIT_BIT << 1)) != 0 {
+            exp += 1;
+            (rounded >> 1) & F64_MANT_MASK
+        } else {
+            rounded & F64_MANT_MASK
+        }
+    };
+    sign | (exp << 52) | mant
+}
+
+/// Unpacks finite non-zero float bits into `(sign_bit, unbiased_exp, 53-bit significand)`.
+fn unpack(bits: u64) -> (u64, i32, u64) {
+    let sign = bits & F64_SIGN_MASK;
+    let raw_exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & F64_MANT_MASK;
+    if raw_exp == 0 {
+        // Subnormal
+        if frac == 0 {
+            return (sign, 0, 0);
+        }
+        let lz = clz64(frac);
+        let shift = lz - 11;
+        (sign, -1022 - (shift as i32), frac << shift)
+    } else {
+        (sign, raw_exp - 1023, frac | F64_IMPLICIT_BIT)
+    }
+}
+
+/// Packs `(sign, exp_of_bit52, sig_128)` normalizing so MSB is at bit 52.
+fn pack_norm(sign: u64, mut exp: i32, mut sig: u128) -> u64 {
+    if sig == 0 {
+        return F64_ZERO;
+    }
+    let lz = clz128(sig);
+    let bit_pos = 127 - (lz as i32);
+    let mant: u64 = if bit_pos < 52 {
+        let sh = (52 - bit_pos) as u32;
+        exp -= 52 - bit_pos;
+        ((sig << sh) as u64) & F64_MANT_MASK
+    } else if bit_pos == 52 {
+        (sig as u64) & F64_MANT_MASK
+    } else {
+        let sh = (bit_pos - 52) as u32;
+        exp += bit_pos - 52;
+        let shifted = sig >> sh;
+        let mask = (1u128 << sh) - 1;
+        let rem = sig & mask;
+        let half = 1u128 << (sh - 1);
+        let rounded = if rem > half || (rem == half && (shifted & 1) != 0) {
+            shifted + 1
+        } else {
+            shifted
+        };
+        if (rounded & ((F64_IMPLICIT_BIT as u128) << 1)) != 0 {
+            exp += 1;
+            ((rounded >> 1) as u64) & F64_MANT_MASK
+        } else {
+            (rounded as u64) & F64_MANT_MASK
+        }
+    };
+    let biased = exp + 1023;
+    if biased >= 2047 {
+        return sign | F64_EXP_MASK; // Infinity
+    }
+    if biased <= 0 {
+        return sign; // Underflow to 0
+    }
+    sign | ((biased as u64) << 52) | mant
+}
+
+/// Exact IEEE-754 comparison (`-0.0 == +0.0`).
+pub fn f64_cmp(a: u64, b: u64) -> i32 {
+    if f64_is_zero(a) && f64_is_zero(b) {
+        return 0;
+    }
+    let sa = (a & F64_SIGN_MASK) != 0;
+    let sb = (b & F64_SIGN_MASK) != 0;
+    if sa != sb {
+        return if sa { -1 } else { 1 };
+    }
+    let ma = a & !F64_SIGN_MASK;
+    let mb = b & !F64_SIGN_MASK;
+    if ma == mb {
+        0
+    } else if sa {
+        if ma > mb { -1 } else { 1 }
+    } else {
+        if ma < mb { -1 } else { 1 }
+    }
+}
+
+pub fn f64_add(a: u64, b: u64) -> u64 {
+    if f64_is_zero(a) { return if f64_is_zero(b) { F64_ZERO } else { b }; }
+    if f64_is_zero(b) { return a; }
+    let (sa, ea, ma) = unpack(a);
+    let (sb, eb, mb) = unpack(b);
+    // Align exponents with 3 guard bits (shift left by 3).
+    let (s1, e1, m1, s2, e2, m2) = if ea >= eb {
+        (sa, ea, (ma as u128) << 3, sb, eb, (mb as u128) << 3)
+    } else {
+        (sb, eb, (mb as u128) << 3, sa, ea, (ma as u128) << 3)
+    };
+    let diff = (e1 - e2) as u32;
+    let m2_aligned: u128 = if diff >= 60 { 0 } else { m2 >> diff };
+    if s1 == s2 {
+        pack_norm(s1, e1 - 3, m1 + m2_aligned)
+    } else if m1 >= m2_aligned {
+        pack_norm(s1, e1 - 3, m1 - m2_aligned)
+    } else {
+        pack_norm(s2, e1 - 3, m2_aligned - m1)
+    }
+}
+
+pub fn f64_sub(a: u64, b: u64) -> u64 {
+    f64_add(a, f64_neg(b))
+}
+
+pub fn f64_mul(a: u64, b: u64) -> u64 {
+    let sign = (a ^ b) & F64_SIGN_MASK;
+    if f64_is_zero(a) || f64_is_zero(b) {
+        return F64_ZERO;
+    }
+    let (_, ea, ma) = unpack(a);
+    let (_, eb, mb) = unpack(b);
+    let prod = (ma as u128) * (mb as u128);
+    pack_norm(sign, ea + eb - 52, prod)
+}
+
+pub fn f64_div(a: u64, b: u64) -> Option<u64> {
+    if f64_is_zero(b) {
+        return None;
+    }
+    if f64_is_zero(a) {
+        return Some(F64_ZERO);
+    }
+    let sign = (a ^ b) & F64_SIGN_MASK;
+    let (_, ea, ma) = unpack(a);
+    let (_, eb, mb) = unpack(b);
+    let num = (ma as u128) << 56;
+    let q = num / (mb as u128);
+    Some(pack_norm(sign, ea - eb - 56 + 52, q))
+}
+
+pub fn f64_to_i64_trunc(bits: u64) -> Option<i64> {
+    if f64_is_nan(bits) || f64_is_inf(bits) {
+        return None;
+    }
+    if f64_is_zero(bits) {
+        return Some(0);
+    }
+    let (sign, exp, mant) = unpack(bits);
+    if exp < 0 {
+        return Some(0);
+    }
+    if exp >= 63 {
+        return None;
+    }
+    let mag: u64 = if exp <= 52 {
+        mant >> ((52 - exp) as u32)
+    } else {
+        mant << ((exp - 52) as u32)
+    };
+    if sign != 0 {
+        Some((0u64).wrapping_sub(mag) as i64)
+    } else {
+        Some(mag as i64)
+    }
+}
+
+/// Formats IEEE-754 binary64 bits into human-readable decimal (e.g. `42.000000`).
+pub fn f64_format(bits: u64, out: &mut Vec<u8>) {
+    if f64_is_nan(bits) {
+        push_bytes(out, b"nan");
+        return;
+    }
+    if f64_is_inf(bits) {
+        if (bits & F64_SIGN_MASK) != 0 {
+            push_bytes(out, b"-inf");
+        } else {
+            push_bytes(out, b"inf");
+        }
+        return;
+    }
+    if f64_is_zero(bits) {
+        push_bytes(out, b"0.0");
+        return;
+    }
+    let neg = (bits & F64_SIGN_MASK) != 0;
+    let abs_bits = f64_abs(bits);
+    if neg {
+        out.push(b'-');
+    }
+    let whole: u64 = match f64_to_i64_trunc(abs_bits) {
+        Some(w) => w as u64,
+        None => {
+            push_bytes(out, b"1.0e20");
+            return;
+        }
+    };
+    push_u64(out, whole);
+    out.push(b'.');
+    let whole_f = f64_from_u64_signed(0, whole);
+    let mut frac = f64_sub(abs_bits, whole_f);
+    let ten = f64_from_i64(10);
+    let mut i: usize = 0;
+    while i < 6 {
+        frac = f64_mul(frac, ten);
+        let d = match f64_to_i64_trunc(frac) {
+            Some(v) => if v < 0 { 0u64 } else if v > 9 { 9u64 } else { v as u64 },
+            None => 0u64,
+        };
+        out.push(b'0' + (d as u8));
+        frac = f64_sub(frac, f64_from_u64_signed(0, d));
+        i += 1;
+    }
+}
