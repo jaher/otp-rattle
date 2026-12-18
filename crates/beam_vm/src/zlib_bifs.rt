@@ -209,9 +209,9 @@ impl ZlibManager {
             self.streams[si].buf.clear();
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
-        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"inflateInit") {
+        if args.len() >= 1 && args.len() <= 3 && bytes_eq(f, b"inflateInit") {
             let si = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
-            let wbits = if args.len() == 2 {
+            let wbits = if args.len() >= 2 {
                 match args[1] { Term::Small(n) => n as i32, _ => 15 }
             } else { 15 };
             self.streams[si].mode = 2;

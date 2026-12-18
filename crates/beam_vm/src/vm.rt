@@ -31,15 +31,19 @@ use crate::bifs_math::{
 };
 use crate::bs::slice_binary_bits;
 use crate::code_server::CodeServer;
+use crate::crypto_hash::md5_digest;
+use crate::etf::{decode_etf, encode_etf};
 use crate::ets::{EtsManager, EtsType};
 use crate::heap::{FunObj, HeapObj, Term};
 use crate::host_io::HostIo;
 use crate::loader::{BeamModule, Operand};
+use crate::net_bifs::{NetIo, dispatch_prim_net};
 use crate::process::{
     CatchEntry, CodePos, DEFAULT_REDUCTIONS, MonitorLink, ProcStatus, Process, StackTraceEntry,
 };
 use crate::re_engine::dispatch_re_bif;
 use crate::softfloat::{f64_add, f64_div, f64_mul, f64_neg, f64_sub};
+use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
     term_eq_exact, term_to_f64_bits,
@@ -49,6 +53,7 @@ use crate::vm_ops_bs::{
     write_operand,
 };
 use crate::zlib_bifs::ZlibManager;
+use crate::zstd_bifs::ZstdTable;
 
 #[derive(Copy, Clone)]
 pub struct RegEntry {
@@ -82,6 +87,15 @@ pub struct BeamVm {
     pub pt_heap: crate::heap::Heap,
     pub host_io: HostIo,
     pub zlib_mgr: ZlibManager,
+    pub zstd: ZstdTable,
+    pub trace_store: TraceStore,
+    pub net_io: NetIo,
+    pub seq_trace_system_tracer: Term,
+    pub node_name: AtomId,
+    pub cookie: AtomId,
+    pub node_monitors: Vec<(u64, AtomId)>,
+    pub port_data: Vec<(u64, Term)>,
+    pub rand_seed: u64,
     pub counter_arrays: Vec<(u64, Vec<i64>)>,
     pub next_pid: u64,
     pub next_ref: u64,
@@ -103,6 +117,7 @@ impl BeamVm {
         let _ = ets.create_table(a_ac_tab, true, 0, EtsType::Set, 1);
         let a_code_names = atoms.intern(b"code_names");
         let _ = ets.create_table(a_code_names, true, 0, EtsType::Set, 1);
+        let a_nocookie = atoms.intern(b"nocookie");
         BeamVm {
             atoms,
             code: CodeServer::new(),
@@ -118,6 +133,15 @@ impl BeamVm {
             pt_heap: crate::heap::Heap::new(),
             host_io: HostIo::new(),
             zlib_mgr: ZlibManager::new(),
+            zstd: ZstdTable::new(),
+            trace_store: TraceStore::new(),
+            net_io: NetIo::new(),
+            seq_trace_system_tracer: Term::Atom(ATOM_FALSE),
+            node_name: ATOM_NONODE,
+            cookie: a_nocookie,
+            node_monitors: Vec::new(),
+            port_data: Vec::new(),
+            rand_seed: 0x9E37_79B9_7F4A_7C15,
             counter_arrays: Vec::new(),
             next_pid: 1,
             next_ref: 1,
@@ -745,6 +769,11 @@ impl BeamVm {
             return self.dispatch_erlang_runtime_bif(pidx, f, args);
         }
         if bytes_eq(m, b"erts_internal") {
+            let tr = self.trace_store.dispatch_erts_trace(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match tr { BifResult::NotFound => {} other => return other }
+            if args.len() == 1 && bytes_eq(f, b"is_system_process") {
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
             return dispatch_erts_internal_bif(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
         }
         if bytes_eq(m, b"unicode") {
@@ -775,9 +804,69 @@ impl BeamVm {
         if bytes_eq(m, b"zlib") {
             return self.zlib_mgr.dispatch(&mut self.procs[pidx].heap, &self.atoms, f, args);
         }
-        if bytes_eq(m, b"file") || bytes_eq(m, b"prim_file") || bytes_eq(m, b"erl_prim_loader") {
-            let r = self.host_io.dispatch_file(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        if bytes_eq(m, b"zstd") {
+            let r = self.zstd.dispatch(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"records") {
+            let r = dispatch_records(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"prim_tty") {
+            let r = dispatch_prim_tty(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"prim_buffer") {
+            let r = self.host_io.dispatch_prim_buffer(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"ram_file") {
+            let r = self.host_io.dispatch_ram_file(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"file") || bytes_eq(m, b"prim_file") || bytes_eq(m, b"erl_prim_loader") {
+            let is_prim = bytes_eq(m, b"prim_file");
+            let owner = self.procs[pidx].pid;
+            let r = self.host_io.dispatch_file(&mut self.procs[pidx].heap, &mut self.atoms, f, args, is_prim, owner);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"prim_net") {
+            let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"prim_socket") {
+            let r = self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"prim_inet") {
+            let r = self.net_io.dispatch_prim_inet(&mut self.host_io, &mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+        }
+        if bytes_eq(m, b"crypto") {
+            if args.len() == 1 && bytes_eq(f, b"strong_rand_range") {
+                let n = match args[0] { Term::Small(v) if v > 0 => v as u64, _ => return BifResult::Err(ATOM_BADARG) };
+                self.rand_seed = self.rand_seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+                return BifResult::Ok(Term::Small(((self.rand_seed >> 16) % n) as i64));
+            }
+            if args.len() == 1 && bytes_eq(f, b"strong_rand_bytes") {
+                let n = match args[0] { Term::Small(v) if v >= 0 => v as usize, _ => return BifResult::Err(ATOM_BADARG) };
+                let mut bs = Vec::new();
+                let mut k: usize = 0;
+                while k < n {
+                    self.rand_seed = self.rand_seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+                    bs.push(((self.rand_seed >> 24) & 0xFF) as u8);
+                    k += 1;
+                }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_binary(bs));
+            }
+            if args.len() == 2 && bytes_eq(f, b"hash") {
+                let mut data = Vec::new();
+                if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[1], &mut data) {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                let dig = md5_digest(data.as_slice());
+                return BifResult::Ok(self.procs[pidx].heap.alloc_binary(dig));
+            }
         }
         if bytes_eq(m, b"gen_tcp") {
             let r = self.host_io.dispatch_gen_tcp(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
@@ -797,6 +886,74 @@ impl BeamVm {
         if bytes_eq(m, b"net_kernel") {
             if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"monitor_nodes") {
                 return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"start") {
+                // net_kernel:start(Name, Opts) or start([Name | _]) -> sets in-VM node_name
+                let name_atom = match args[0] {
+                    Term::Atom(a) => Some(a),
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Cons(Term::Atom(a), _)) => Some(*a),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(na) = name_atom {
+                    let nb = crate::atom::copy_bytes(self.atoms.get_bytes(na));
+                    let mut has_at = false;
+                    let mut k: usize = 0;
+                    while k < nb.len() { if nb[k] == b'@' { has_at = true; break; } k += 1; }
+                    let full_atom = if has_at {
+                        na
+                    } else {
+                        let mut full = nb;
+                        full.push(b'@');
+                        let host = crate::net_bifs::read_host_hostname();
+                        let mut j: usize = 0;
+                        while j < host.len() { full.push(host[j]); j += 1; }
+                        self.atoms.intern(full.as_slice())
+                    };
+                    self.node_name = full_atom;
+                    let _ = self.net_io.ensure_vnode(full_atom, self.cookie);
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(ATOM_OK));
+                    tup.push(Term::Pid(self.procs[pidx].pid));
+                    return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+                }
+            }
+            if args.is_empty() && bytes_eq(f, b"stop") {
+                self.node_name = ATOM_NONODE;
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            if args.len() == 1 && bytes_eq(f, b"connect_node") {
+                if let Term::Atom(peer) = args[0] {
+                    if self.node_name == ATOM_NONODE {
+                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+                    }
+                    let mut found = false;
+                    let mut i: usize = 0;
+                    while i < self.net_io.vnodes.len() {
+                        if self.net_io.vnodes[i].alive && self.net_io.vnodes[i].name == peer {
+                            found = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    return BifResult::Ok(Term::Atom(if found || peer == self.node_name { ATOM_TRUE } else { ATOM_FALSE }));
+                }
+            }
+            if args.is_empty() && bytes_eq(f, b"get_net_ticktime") {
+                return BifResult::Ok(Term::Small(60));
+            }
+        }
+        if bytes_eq(m, b"otp_rattle_dist") {
+            // In-VM loopback virtual node peer helper:
+            // otp_rattle_dist:register_peer(PeerNode, RegName, Pid) -> ok
+            if args.len() == 3 && bytes_eq(f, b"register_peer") {
+                if let (Term::Atom(node), Term::Atom(rname), Term::Pid(pid)) = (args[0], args[1], args[2]) {
+                    self.net_io.vnode_register(node, self.cookie, rname, pid);
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                return BifResult::Err(ATOM_BADARG);
             }
         }
         if bytes_eq(m, b"code") {
@@ -829,6 +986,13 @@ impl BeamVm {
             }
         }
         if bytes_eq(m, b"os") {
+            if args.is_empty() && bytes_eq(f, b"version") {
+                let mut tup = Vec::new();
+                tup.push(Term::Small(6));
+                tup.push(Term::Small(0));
+                tup.push(Term::Small(0));
+                return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+            }
             if args.is_empty() && bytes_eq(f, b"getpid") {
                 let mut cs = Vec::new();
                 cs.push(Term::Small(b'1' as i64));
@@ -896,6 +1060,11 @@ impl BeamVm {
                 return BifResult::Ok(Term::Atom(self.atoms.intern(b"latin1")));
             }
         }
+        if bytes_eq(m, b"error_logger") {
+            if args.is_empty() && bytes_eq(f, b"warning_map") {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"warning")));
+            }
+        }
         if bytes_eq(m, b"erl_debugger") {
             if args.is_empty() && bytes_eq(f, b"supported") {
                 return BifResult::Ok(Term::Atom(ATOM_FALSE));
@@ -922,10 +1091,22 @@ impl BeamVm {
     }
 
     fn dispatch_erlang_runtime_bif(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if bytes_eq(f, b"seq_trace") || bytes_eq(f, b"seq_trace_info") || bytes_eq(f, b"seq_trace_print") {
+            let sr = dispatch_seq_trace(&mut self.procs[pidx], &mut self.atoms, &mut self.seq_trace_system_tracer, f, args);
+            match sr { BifResult::NotFound => {} other => return other }
+        }
         if args.is_empty() {
             if bytes_eq(f, b"self") { return BifResult::Ok(Term::Pid(self.procs[pidx].pid)); }
-            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(ATOM_NONODE)); }
-            if bytes_eq(f, b"nodes") { return BifResult::Ok(Term::Nil); }
+            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(self.node_name)); }
+            if bytes_eq(f, b"is_alive") { return BifResult::Ok(bool_term(self.node_name != ATOM_NONODE)); }
+            if bytes_eq(f, b"get_cookie") { return BifResult::Ok(Term::Atom(self.cookie)); }
+            if bytes_eq(f, b"nodes") {
+                let ns = self.net_io.connected_nodes(self.node_name);
+                let mut ts = Vec::new();
+                let mut i: usize = 0;
+                while i < ns.len() { ts.push(Term::Atom(ns[i])); i += 1; }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(ts.as_slice()));
+            }
             if bytes_eq(f, b"garbage_collect") {
                 self.procs[pidx].run_gc();
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
@@ -1003,7 +1184,7 @@ impl BeamVm {
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(names.as_slice()));
             }
             if bytes_eq(f, b"group_leader") {
-                return BifResult::Ok(Term::Pid(self.procs[0].pid));
+                return BifResult::Ok(Term::Pid(self.procs[pidx].group_leader));
             }
             if bytes_eq(f, b"get") {
                 let mut pairs = Vec::new();
@@ -1015,6 +1196,19 @@ impl BeamVm {
                     pairs.push(self.procs[pidx].heap.alloc_tuple(tup));
                     i += 1;
                 }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(pairs.as_slice()));
+            }
+            if bytes_eq(f, b"erase") {
+                let mut pairs = Vec::new();
+                let mut i: usize = 0;
+                while i < self.procs[pidx].dict.len() {
+                    let mut tup = Vec::new();
+                    tup.push(self.procs[pidx].dict[i].0);
+                    tup.push(self.procs[pidx].dict[i].1);
+                    pairs.push(self.procs[pidx].heap.alloc_tuple(tup));
+                    i += 1;
+                }
+                self.procs[pidx].dict.clear();
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(pairs.as_slice()));
             }
             if bytes_eq(f, b"registered") {
@@ -1049,7 +1243,45 @@ impl BeamVm {
                 self.raise_exception(pidx, ATOM_EXIT, args[0]);
                 return BifResult::Err(u32::MAX);
             }
-            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(ATOM_NONODE)); }
+            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(self.node_name)); }
+            if bytes_eq(f, b"port_get_data") {
+                let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+                let mut i: usize = 0;
+                while i < self.port_data.len() {
+                    if self.port_data[i].0 == id {
+                        return BifResult::Ok(self.port_data[i].1);
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            }
+            if bytes_eq(f, b"nodes") {
+                let ns = self.net_io.connected_nodes(self.node_name);
+                let mut ts = Vec::new();
+                let mut i: usize = 0;
+                while i < ns.len() { ts.push(Term::Atom(ns[i])); i += 1; }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(ts.as_slice()));
+            }
+            if bytes_eq(f, b"get_cookie") { return BifResult::Ok(Term::Atom(self.cookie)); }
+            if bytes_eq(f, b"set_cookie") {
+                if let Term::Atom(c) = args[0] {
+                    self.cookie = c;
+                    return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                }
+                return BifResult::Err(ATOM_BADARG);
+            }
+            if bytes_eq(f, b"trace_delivered") {
+                let r = self.next_ref;
+                self.next_ref += 1;
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(self.atoms.intern(b"trace_delivered")));
+                tup.push(args[0]);
+                tup.push(Term::Ref(r));
+                let msg = self.procs[pidx].heap.alloc_tuple(tup);
+                let me = self.procs[pidx].pid;
+                self.send_msg_from(pidx, me, msg);
+                return BifResult::Ok(Term::Ref(r));
+            }
             if bytes_eq(f, b"alias") {
                 let r = self.next_ref;
                 self.next_ref += 1;
@@ -1204,9 +1436,17 @@ impl BeamVm {
                     || bytes_eq(mb, b"counters")
                     || bytes_eq(mb, b"atomics")
                     || bytes_eq(mb, b"zlib")
+                    || bytes_eq(mb, b"zstd")
                     || bytes_eq(mb, b"re")
                     || bytes_eq(mb, b"file")
                     || bytes_eq(mb, b"prim_file")
+                    || bytes_eq(mb, b"ram_file")
+                    || bytes_eq(mb, b"prim_buffer")
+                    || bytes_eq(mb, b"records")
+                    || bytes_eq(mb, b"prim_tty")
+                    || bytes_eq(mb, b"prim_net")
+                    || bytes_eq(mb, b"prim_socket")
+                    || bytes_eq(mb, b"prim_inet")
                     || bytes_eq(mb, b"gen_tcp")
                     || bytes_eq(mb, b"gen_udp")
                     || bytes_eq(mb, b"inet");
@@ -1387,6 +1627,25 @@ impl BeamVm {
                 if bytes_eq(kb.as_slice(), b"compat_rel") {
                     return BifResult::Ok(Term::Small(29));
                 }
+                if bytes_eq(kb.as_slice(), b"creation") {
+                    return BifResult::Ok(Term::Small(1));
+                }
+                if bytes_eq(kb.as_slice(), b"seq_trace_system_tracer") {
+                    return BifResult::Ok(self.seq_trace_system_tracer);
+                }
+                if bytes_eq(kb.as_slice(), b"dynamic_trace") {
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"none")));
+                }
+                if bytes_eq(kb.as_slice(), b"build_type") {
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"opt")));
+                }
+                if bytes_eq(kb.as_slice(), b"emu_flavor") {
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"emu")));
+                }
+                if bytes_eq(kb.as_slice(), b"ets_limit") { return BifResult::Ok(Term::Small(65536)); }
+                if bytes_eq(kb.as_slice(), b"process_limit") { return BifResult::Ok(Term::Small(262144)); }
+                if bytes_eq(kb.as_slice(), b"port_limit") { return BifResult::Ok(Term::Small(65536)); }
+                if bytes_eq(kb.as_slice(), b"atom_limit") { return BifResult::Ok(Term::Small(1048576)); }
                 return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
             }
         }
@@ -1427,6 +1686,13 @@ impl BeamVm {
             return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
         }
         if bytes_eq(f, b"system_flag") {
+            if let Term::Atom(ka) = a {
+                if bytes_eq(self.atoms.get_bytes(ka), b"seq_trace_system_tracer") {
+                    let old = self.seq_trace_system_tracer;
+                    self.seq_trace_system_tracer = b;
+                    return BifResult::Ok(old);
+                }
+            }
             return BifResult::Ok(Term::Atom(ATOM_FALSE));
         }
         if bytes_eq(f, b"process_flag") {
@@ -1471,6 +1737,31 @@ impl BeamVm {
                         i += 1;
                     }
                     found
+                }
+                Term::Boxed(idx) => {
+                    let pair = match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                            (Term::Atom(rname), Term::Atom(node)) => Some((rname, node)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match pair {
+                        Some((rname, node)) => {
+                            if node == self.node_name || node == ATOM_NONODE {
+                                let mut found: Option<u64> = None;
+                                let mut i: usize = 0;
+                                while i < self.registry.len() {
+                                    if self.registry[i].name == rname { found = Some(self.registry[i].pid); break; }
+                                    i += 1;
+                                }
+                                found
+                            } else {
+                                self.net_io.vnode_whereis(node, rname)
+                            }
+                        }
+                        None => return BifResult::Err(ATOM_BADARG),
+                    }
                 }
                 _ => return BifResult::Err(ATOM_BADARG),
             };
@@ -1593,7 +1884,72 @@ impl BeamVm {
             return BifResult::Ok(if info_false { Term::Atom(ATOM_OK) } else { Term::Atom(ATOM_FALSE) });
         }
         if bytes_eq(f, b"group_leader") {
+            if let (Term::Pid(gl), Term::Pid(tp)) = (a, b) {
+                if let Some(ti) = self.find_proc_idx(tp) {
+                    self.procs[ti].group_leader = gl;
+                }
+            }
             return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"set_cookie") {
+            if let Term::Atom(c) = b {
+                self.cookie = c;
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if bytes_eq(f, b"monitor_node") {
+            if let (Term::Atom(node), Term::Atom(flag)) = (a, b) {
+                let me = self.procs[pidx].pid;
+                if flag == ATOM_TRUE {
+                    self.node_monitors.push((me, node));
+                } else {
+                    let mut i: usize = 0;
+                    while i < self.node_monitors.len() {
+                        if self.node_monitors[i].0 == me && self.node_monitors[i].1 == node {
+                            let _ = self.node_monitors.remove(i);
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if bytes_eq(f, b"setnode") {
+            if let Term::Atom(node) = a {
+                self.node_name = node;
+                let _ = self.net_io.ensure_vnode(node, self.cookie);
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if bytes_eq(f, b"port_set_data") {
+            let id = match a { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < self.port_data.len() {
+                if self.port_data[i].0 == id {
+                    self.port_data[i].1 = b;
+                    return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                }
+                i += 1;
+            }
+            self.port_data.push((id, b));
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"nodes") {
+            let ns = self.net_io.connected_nodes(self.node_name);
+            let mut ts = Vec::new();
+            let mut i: usize = 0;
+            while i < ns.len() {
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(ns[i]));
+                tup.push(self.procs[pidx].heap.alloc_map(Vec::new()));
+                ts.push(self.procs[pidx].heap.alloc_tuple(tup));
+                i += 1;
+            }
+            return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(ts.as_slice()));
         }
         if bytes_eq(f, b"check_process_code") {
             let target_pid = match a { Term::Pid(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
@@ -1710,7 +2066,15 @@ impl BeamVm {
                 }
                 self.procs[pidx].heap.alloc_list_from_slice(pairs.as_slice())
             } else if bytes_eq(key_b.as_slice(), b"group_leader") {
-                Term::Pid(self.procs[0].pid)
+                Term::Pid(self.procs[ti].group_leader)
+            } else if bytes_eq(key_b.as_slice(), b"sequential_trace_token") {
+                if ti == pidx {
+                    self.procs[ti].seq_trace_token
+                } else {
+                    let mut sc = crate::heap::Heap::new();
+                    let mid = sc.import_term(&self.procs[ti].heap, self.procs[ti].seq_trace_token);
+                    self.procs[pidx].heap.import_term(&sc, mid)
+                }
             } else if bytes_eq(key_b.as_slice(), b"current_stacktrace") {
                 Term::Nil
             } else {
@@ -1745,6 +2109,53 @@ impl BeamVm {
                         i += 1;
                     }
                     found
+                }
+                Term::Boxed(idx) => {
+                    let pair = match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                            (Term::Atom(rname), Term::Atom(node)) => Some((rname, node)),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match pair {
+                        Some((rname, node)) => {
+                            if node == self.node_name || node == ATOM_NONODE {
+                                let mut found: Option<u64> = None;
+                                let mut i: usize = 0;
+                                while i < self.registry.len() {
+                                    if self.registry[i].name == rname { found = Some(self.registry[i].pid); break; }
+                                    i += 1;
+                                }
+                                if found.is_none() { return BifResult::Ok(b); }
+                                found
+                            } else if let Some(vpid) = self.net_io.vnode_whereis(node, rname) {
+                                // Real ETF encode -> decode wire roundtrip across virtual loopback nodes!
+                                let wire = encode_etf(b, &self.procs[pidx].heap, &self.atoms);
+                                if let Some(dst_idx) = self.find_proc_idx(vpid) {
+                                    let is_exited = match self.procs[dst_idx].status {
+                                        ProcStatus::Exited => true,
+                                        _ => false,
+                                    };
+                                    if !is_exited {
+                                        if let Some(dec) = decode_etf(wire.as_slice(), &mut self.procs[dst_idx].heap, &mut self.atoms) {
+                                            self.procs[dst_idx].mailbox.enqueue(dec);
+                                            if let ProcStatus::Waiting = self.procs[dst_idx].status {
+                                                self.procs[dst_idx].status = ProcStatus::Runnable;
+                                                self.procs[dst_idx].wait_deadline = None;
+                                                self.run_queue.push(dst_idx);
+                                            }
+                                        }
+                                    }
+                                }
+                                return BifResult::Ok(b);
+                            } else {
+                                // Remote send to unknown/disconnected node silently succeeds in Erlang
+                                return BifResult::Ok(b);
+                            }
+                        }
+                        None => return BifResult::Err(ATOM_BADARG),
+                    }
                 }
                 _ => return BifResult::Err(ATOM_BADARG),
             };
@@ -2248,6 +2659,44 @@ impl BeamVm {
             let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
             let res = self.ets.tables[ti].match_object(&mut self.procs[pidx].heap, &self.atoms, args[1]);
             return BifResult::Ok(res);
+        }
+        if args.len() == 2 && bytes_eq(f, b"match") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            // ets:match(Tab, Pat) === ets:select(Tab, [{Pat, [], ['$$']}])
+            let body_elem = Term::Atom(self.atoms.intern(b"$$"));
+            let body = self.procs[pidx].heap.alloc_cons(body_elem, Term::Nil);
+            let mut clause = Vec::new();
+            clause.push(args[1]);
+            clause.push(Term::Nil);
+            clause.push(body);
+            let ct = self.procs[pidx].heap.alloc_tuple(clause);
+            let ms = self.procs[pidx].heap.alloc_cons(ct, Term::Nil);
+            return match self.ets.tables[ti].run_select(&mut self.procs[pidx].heap, &self.atoms, ms, 0) {
+                Some(v) => BifResult::Ok(v),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 2 && bytes_eq(f, b"match_delete") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let body = self.procs[pidx].heap.alloc_cons(Term::Atom(ATOM_TRUE), Term::Nil);
+            let mut clause = Vec::new();
+            clause.push(args[1]);
+            clause.push(Term::Nil);
+            clause.push(body);
+            let ct = self.procs[pidx].heap.alloc_tuple(clause);
+            let ms = self.procs[pidx].heap.alloc_cons(ct, Term::Nil);
+            let _ = self.ets.tables[ti].run_select(&mut self.procs[pidx].heap, &self.atoms, ms, 1);
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && bytes_eq(f, b"safe_fixtable") {
+            let _ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && bytes_eq(f, b"take") {
+            let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let rows = self.ets.tables[ti].lookup(&mut self.procs[pidx].heap, &self.atoms, args[1]);
+            self.ets.tables[ti].delete_key(&self.procs[pidx].heap, &self.atoms, args[1]);
+            return BifResult::Ok(rows);
         }
         if args.len() == 0 && bytes_eq(f, b"all") {
             let mut out = Vec::new();

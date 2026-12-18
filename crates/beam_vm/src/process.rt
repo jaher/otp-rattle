@@ -84,6 +84,8 @@ pub struct Process {
     pub exc_reason: Term,
     pub stacktrace: Vec<StackTraceEntry>,
     pub current_mfa: StackTraceEntry,
+    pub group_leader: u64,
+    pub seq_trace_token: Term,
 }
 
 impl Process {
@@ -125,6 +127,8 @@ impl Process {
             exc_reason: Term::None,
             stacktrace: Vec::new(),
             current_mfa: StackTraceEntry { mod_atom: 0, fun_atom: 0, arity: 0 },
+            group_leader: 1,
+            seq_trace_token: Term::Nil,
         }
     }
 
@@ -238,6 +242,7 @@ impl Process {
         }
         roots.push(self.exit_reason);
         roots.push(self.exc_reason);
+        roots.push(self.seq_trace_token);
 
         self.heap.collect_garbage(&mut roots);
 
@@ -256,6 +261,7 @@ impl Process {
             i += 1;
         }
         self.exit_reason = roots[k]; k += 1;
-        self.exc_reason = roots[k];
+        self.exc_reason = roots[k]; k += 1;
+        self.seq_trace_token = roots[k];
     }
 }

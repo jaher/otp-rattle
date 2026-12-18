@@ -56,6 +56,15 @@ pub struct BigIntObj {
     pub limbs: Vec<u32>,
 }
 
+/// OTP 29 Native Record (`records` module, `erts/emulator/beam/erl_record.c`).
+#[derive(Drop)]
+pub struct NativeRecordObj {
+    pub module: AtomId,
+    pub name: AtomId,
+    pub is_exported: bool,
+    pub fields: Vec<(AtomId, Term)>,
+}
+
 #[derive(Drop)]
 pub enum HeapObj {
     Cons(Term, Term),
@@ -67,6 +76,7 @@ pub enum HeapObj {
     BigInt(BigIntObj),
     Fun(FunObj),
     MatchCtx(MatchCtxObj),
+    NativeRecord(NativeRecordObj),
 }
 
 #[derive(Drop)]
@@ -359,6 +369,21 @@ fn copy_obj_with_fwd(
                 data: nd,
                 bit_pos: mc.bit_pos,
                 slots: clone_usize_vec(&mc.slots),
+            })
+        }
+        HeapObj::NativeRecord(nr) => {
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < nr.fields.len() {
+                let v = copy_term_with_fwd(src, dst, nr.fields[i].1, fwd);
+                out.push((nr.fields[i].0, v));
+                i += 1;
+            }
+            HeapObj::NativeRecord(NativeRecordObj {
+                module: nr.module,
+                name: nr.name,
+                is_exported: nr.is_exported,
+                fields: out,
             })
         }
     }

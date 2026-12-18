@@ -28,6 +28,7 @@ pub fn term_rank(heap: &Heap, t: Term) -> u32 {
             Some(HeapObj::Cons(_, _)) => 9,
             Some(HeapObj::Binary(_)) => 10,
             Some(HeapObj::MatchCtx(_)) => 10,
+            Some(HeapObj::NativeRecord(_)) => 7,
             None => 12,
         },
     }
@@ -509,6 +510,22 @@ fn format_boxed(heap: &Heap, atoms: &AtomTable, idx: usize, out: &mut Vec<u8>) {
             out.push(b'>');
         }
         Some(HeapObj::MatchCtx(_)) => push_bytes(out, b"#MatchCtx<>"),
+        Some(HeapObj::NativeRecord(nr)) => {
+            out.push(b'#');
+            push_bytes(out, atoms.get_bytes(nr.module));
+            out.push(b':');
+            push_bytes(out, atoms.get_bytes(nr.name));
+            out.push(b'{');
+            let mut i: usize = 0;
+            while i < nr.fields.len() {
+                if i > 0 { out.push(b','); }
+                push_bytes(out, atoms.get_bytes(nr.fields[i].0));
+                out.push(b'=');
+                format_term(heap, atoms, nr.fields[i].1, out);
+                i += 1;
+            }
+            out.push(b'}');
+        }
         None => push_bytes(out, b"#BadPtr"),
     }
 }

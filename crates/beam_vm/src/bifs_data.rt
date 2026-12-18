@@ -70,6 +70,33 @@ pub fn collect_iolist(heap: &Heap, term: Term, out: &mut Vec<u8>) -> bool {
                 }
                 true
             }
+            Some(HeapObj::MatchCtx(mc)) => {
+                let bpos = mc.bit_pos;
+                match mc.data {
+                    Term::Boxed(bi) => match heap.get(bi) {
+                        Some(HeapObj::Binary(bin)) => {
+                            if bpos > bin.bit_len { return false; }
+                            let rem = bin.bit_len - bpos;
+                            if (rem % 8) != 0 { return false; }
+                            let nbytes = rem / 8;
+                            let mut i: usize = 0;
+                            while i < nbytes {
+                                let mut byte_val: u8 = 0;
+                                let mut b: usize = 0;
+                                while b < 8 {
+                                    byte_val = (byte_val << 1) | read_bit(bin, bpos + i * 8 + b);
+                                    b += 1;
+                                }
+                                out.push(byte_val);
+                                i += 1;
+                            }
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
             Some(HeapObj::Cons(hd, tl)) => {
                 let h = *hd;
                 let t = *tl;
@@ -378,6 +405,16 @@ pub fn dispatch_erlang_data_bif(
             return match a {
                 Term::Boxed(idx) => match heap.get(idx) {
                     Some(HeapObj::Binary(b)) => BifResult::Ok(Term::Small(((b.bit_len + 7) / 8) as i64)),
+                    Some(HeapObj::MatchCtx(mc)) => match mc.data {
+                        Term::Boxed(bi) => match heap.get(bi) {
+                            Some(HeapObj::Binary(b)) if b.bit_len >= mc.bit_pos => {
+                                let rem = b.bit_len - mc.bit_pos;
+                                BifResult::Ok(Term::Small(((rem + 7) / 8) as i64))
+                            }
+                            _ => BifResult::Err(ATOM_BADARG),
+                        },
+                        _ => BifResult::Err(ATOM_BADARG),
+                    },
                     _ => BifResult::Err(ATOM_BADARG),
                 },
                 _ => BifResult::Err(ATOM_BADARG),
@@ -387,6 +424,15 @@ pub fn dispatch_erlang_data_bif(
             return match a {
                 Term::Boxed(idx) => match heap.get(idx) {
                     Some(HeapObj::Binary(b)) => BifResult::Ok(Term::Small(b.bit_len as i64)),
+                    Some(HeapObj::MatchCtx(mc)) => match mc.data {
+                        Term::Boxed(bi) => match heap.get(bi) {
+                            Some(HeapObj::Binary(b)) if b.bit_len >= mc.bit_pos => {
+                                BifResult::Ok(Term::Small((b.bit_len - mc.bit_pos) as i64))
+                            }
+                            _ => BifResult::Err(ATOM_BADARG),
+                        },
+                        _ => BifResult::Err(ATOM_BADARG),
+                    },
                     _ => BifResult::Err(ATOM_BADARG),
                 },
                 _ => BifResult::Err(ATOM_BADARG),
@@ -509,6 +555,10 @@ pub fn dispatch_erlang_data_bif(
             let b = heap.alloc_binary(enc);
             return BifResult::Ok(heap.alloc_cons(b, Term::Nil));
         }
+        if bytes_eq(name, b"external_size") {
+            let enc = encode_etf(a, heap, atoms);
+            return BifResult::Ok(Term::Small(enc.len() as i64));
+        }
         if bytes_eq(name, b"phash2") {
             return BifResult::Ok(Term::Small((hash_term(heap, atoms, a) & 0x7FF_FFFF) as i64));
         }
@@ -545,6 +595,10 @@ fn dispatch_erlang_data_bif2(
         let enc = encode_etf(a, heap, atoms);
         let bin = heap.alloc_binary(enc);
         return BifResult::Ok(heap.alloc_cons(bin, Term::Nil));
+    }
+    if bytes_eq(name, b"external_size") {
+        let enc = encode_etf(a, heap, atoms);
+        return BifResult::Ok(Term::Small(enc.len() as i64));
     }
     if bytes_eq(name, b"++") {
         let lhs = match list_to_vec(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };

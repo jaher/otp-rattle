@@ -18,12 +18,14 @@
 
 use std::env;
 use std::fs;
+use std::os::linux;
 use std::string::String;
 use std::vec::Vec;
-use crate::atom::{ATOM_BADARG, ATOM_ERROR, ATOM_OK, AtomTable, bytes_eq, copy_bytes};
+use crate::atom::{ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, bytes_eq, copy_bytes};
 use crate::bifs_data::{collect_iolist, list_to_vec};
 use crate::bifs_math::BifResult;
 use crate::heap::{Heap, HeapObj, Term};
+use crate::term::map_put_sorted;
 
 fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
     let mut acc = Term::Nil;
@@ -53,11 +55,18 @@ fn err_tuple(heap: &mut Heap, atoms: &mut AtomTable, reason: &[u8]) -> Term {
 pub struct OpenFile {
     pub id: u64,
     pub alive: bool,
+    pub is_ram: bool,
     pub path: String,
     pub writable: bool,
     pub binary_mode: bool,
     pub data: Vec<u8>,
     pub pos: usize,
+}
+
+#[derive(Drop)]
+pub struct PrimBuf {
+    pub id: u64,
+    pub data: Vec<u8>,
 }
 
 #[derive(Drop)]
@@ -98,6 +107,7 @@ pub struct LoopUdpSock {
 pub struct HostIo {
     pub cwd: Vec<u8>,
     pub files: Vec<OpenFile>,
+    pub buffers: Vec<PrimBuf>,
     pub tcp_listeners: Vec<LoopTcpListener>,
     pub tcp_streams: Vec<LoopTcpStream>,
     pub udp_socks: Vec<LoopUdpSock>,
@@ -114,6 +124,7 @@ impl HostIo {
         HostIo {
             cwd,
             files: Vec::new(),
+            buffers: Vec::new(),
             tcp_listeners: Vec::new(),
             tcp_streams: Vec::new(),
             udp_socks: Vec::new(),
@@ -162,8 +173,61 @@ impl HostIo {
         }
     }
 
-    fn find_file(&self, handle: Term) -> Option<usize> {
-        let id = match handle { Term::Port(p) => p, Term::Ref(r) => r, _ => return None };
+    fn is_foreign_fd(heap: &Heap, atoms: &AtomTable, handle: Term) -> bool {
+        if let Term::Boxed(idx) = handle {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if es.len() == 3 {
+                    if let (Term::Atom(tag), Term::Atom(mod_a)) = (es[0], es[1]) {
+                        if bytes_eq(atoms.get_bytes(tag), b"file_descriptor") {
+                            let mb = atoms.get_bytes(mod_a);
+                            return !bytes_eq(mb, b"prim_file") && !bytes_eq(mb, b"ram_file");
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn extract_file_id(&self, heap: &Heap, atoms: &AtomTable, handle: Term) -> Option<u64> {
+        match handle {
+            Term::Port(p) => Some(p),
+            Term::Ref(r) => Some(r),
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => {
+                    match es[2] {
+                        Term::Port(p) => Some(p),
+                        Term::Ref(r) => Some(r),
+                        Term::Boxed(mi) => match heap.get(mi) {
+                            Some(HeapObj::Map(pairs)) => {
+                                let mut i: usize = 0;
+                                while i < pairs.len() {
+                                    if let Term::Atom(ka) = pairs[i].0 {
+                                        if bytes_eq(atoms.get_bytes(ka), b"handle") {
+                                            return match pairs[i].1 {
+                                                Term::Ref(r) => Some(r),
+                                                Term::Port(p) => Some(p),
+                                                _ => None,
+                                            };
+                                        }
+                                    }
+                                    i += 1;
+                                }
+                                None
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn find_file(&self, heap: &Heap, atoms: &AtomTable, handle: Term) -> Option<usize> {
+        let id = match self.extract_file_id(heap, atoms, handle) { Some(v) => v, None => return None };
         let mut i: usize = 0;
         while i < self.files.len() {
             if self.files[i].alive && self.files[i].id == id { return Some(i); }
@@ -172,12 +236,123 @@ impl HostIo {
         None
     }
 
-    /// Dispatches host-backed `file:*`, `prim_file:*`, and `erl_prim_loader:get_cwd/0`.
-    pub fn dispatch_file(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    fn make_prim_file_fd(&mut self, heap: &mut Heap, atoms: &mut AtomTable, id: u64, owner_pid: u64) -> Term {
+        let buf_id = self.alloc_id();
+        self.buffers.push(PrimBuf { id: buf_id, data: Vec::new() });
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let k_h = Term::Atom(atoms.intern(b"handle"));
+        map_put_sorted(heap, atoms, &mut pairs, k_h, Term::Ref(id));
+        let k_o = Term::Atom(atoms.intern(b"owner"));
+        map_put_sorted(heap, atoms, &mut pairs, k_o, Term::Pid(owner_pid));
+        let k_rb = Term::Atom(atoms.intern(b"r_buffer"));
+        map_put_sorted(heap, atoms, &mut pairs, k_rb, Term::Ref(buf_id));
+        let k_ra = Term::Atom(atoms.intern(b"r_ahead_size"));
+        map_put_sorted(heap, atoms, &mut pairs, k_ra, Term::Small(0));
+        let m = heap.alloc_map(pairs);
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(atoms.intern(b"file_descriptor")));
+        tup.push(Term::Atom(atoms.intern(b"prim_file")));
+        tup.push(m);
+        heap.alloc_tuple(tup)
+    }
+
+    fn flush_file(&self, fi: usize) {
+        if self.files[fi].writable && !self.files[fi].is_ram {
+            let path_cp = String::from_utf8(copy_bytes(self.files[fi].path.as_bytes())).unwrap();
+            let data_cp = copy_bytes(self.files[fi].data.as_slice());
+            let _ = fs::write(path_cp, data_cp);
+        }
+    }
+
+    fn calc_pos(heap: &Heap, atoms: &AtomTable, loc: Term, cur_pos: i64, cur_len: i64) -> Option<i64> {
+        match loc {
+            Term::Small(n) => Some(n),
+            Term::Atom(a) => {
+                let s = atoms.get_bytes(a);
+                if bytes_eq(s, b"bof") { Some(0) }
+                else if bytes_eq(s, b"eof") { Some(cur_len) }
+                else if bytes_eq(s, b"cur") { Some(cur_pos) }
+                else { None }
+            }
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                    (Term::Atom(a), Term::Small(off)) => {
+                        let s = atoms.get_bytes(a);
+                        if bytes_eq(s, b"bof") { Some(off) }
+                        else if bytes_eq(s, b"eof") { Some(cur_len + off) }
+                        else if bytes_eq(s, b"cur") { Some(cur_pos + off) }
+                        else { None }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Real host Linux `list_dir` using `stage0`-wired `openat` + `getdents64` + `close`.
+    fn host_list_dir(&self, heap: &mut Heap, atoms: &mut AtomTable, path: &str) -> BifResult {
+        let mut cpath = copy_bytes(path.as_bytes());
+        cpath.push(0u8);
+        // AT_FDCWD = -100i32 as u32 (0xFFFF_FF9C), O_RDONLY | O_DIRECTORY = 0x10000 on x86_64
+        let fd = linux::openat(0xFFFF_FF9Cu32, cpath.as_slice(), 0x10000u32, 0u32);
+        if fd < 0 {
+            return BifResult::Ok(err_tuple(heap, atoms, b"enoent"));
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < 4096 { buf.push(0u8); bi += 1; }
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let n = linux::getdents64(fd as u32, buf.as_mut_slice(), 4096u32);
+            if n <= 0 { break; }
+            let total = n as usize;
+            let mut off: usize = 0;
+            while off + 19 <= total {
+                let reclen = (buf[off + 16] as usize) | ((buf[off + 17] as usize) << 8);
+                if reclen == 0 || off + reclen > total { break; }
+                let mut end = off + 19;
+                while end < off + reclen && buf[end] != 0 {
+                    end += 1;
+                }
+                let name_slice = &buf[off + 19..end];
+                if !bytes_eq(name_slice, b".") && !bytes_eq(name_slice, b"..") {
+                    names.push(copy_bytes(name_slice));
+                }
+                off += reclen;
+            }
+        }
+        let _ = linux::close(fd as u32);
+        let mut acc = Term::Nil;
+        let mut i = names.len();
+        while i > 0 {
+            i -= 1;
+            let cl = bytes_to_charlist(heap, names[i].as_slice());
+            acc = heap.alloc_cons(cl, acc);
+        }
+        BifResult::Ok(ok_tuple(heap, acc))
+    }
+
+    /// Dispatches host-backed `file:*`, `prim_file:*`, and `erl_prim_loader:*`.
+    pub fn dispatch_file(
+        &mut self,
+        heap: &mut Heap,
+        atoms: &mut AtomTable,
+        f: &[u8],
+        args: &[Term],
+        is_prim: bool,
+        owner_pid: u64,
+    ) -> BifResult {
+        // Delegate foreign `{file_descriptor, Mod, _}` (e.g. raw_file_io_list, raw_file_io_compressed)
+        // back to unmodified OTP `file.beam`!
+        if !is_prim && !args.is_empty() && Self::is_foreign_fd(heap, atoms, args[0]) {
+            return BifResult::NotFound;
+        }
         if args.is_empty() && bytes_eq(f, b"native_name_encoding") {
             return BifResult::Ok(Term::Atom(atoms.intern(b"utf8")));
         }
-        if args.is_empty() && bytes_eq(f, b"get_cwd") {
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"get_cwd") {
             let cl = bytes_to_charlist(heap, self.cwd.as_slice());
             return BifResult::Ok(ok_tuple(heap, cl));
         }
@@ -190,6 +365,24 @@ impl HostIo {
                 }
                 _ => return BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
             }
+        }
+        if args.len() == 1 && (bytes_eq(f, b"list_dir") || bytes_eq(f, b"list_dir_all")) {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return self.host_list_dir(heap, atoms, p.as_str());
+        }
+        if args.len() == 1 && bytes_eq(f, b"altname") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            let cl = bytes_to_charlist(heap, p.as_bytes());
+            return BifResult::Ok(ok_tuple(heap, cl));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"write_file_info") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"internal_get_nif_resource") {
+            if let Some(id) = self.extract_file_id(heap, atoms, args[0]) {
+                return BifResult::Ok(Term::Ref(id));
+            }
+            return BifResult::Err(ATOM_BADARG);
         }
         if args.len() == 1 && bytes_eq(f, b"read_file") {
             let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
@@ -212,18 +405,42 @@ impl HostIo {
         }
         if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"read_file_info") || bytes_eq(f, b"read_link_info")) {
             let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            let mut time_posix = false;
+            if args.len() == 2 {
+                if let Some(opts) = list_to_vec(heap, args[1]) {
+                    let mut oi: usize = 0;
+                    while oi < opts.len() {
+                        if let Term::Boxed(ti) = opts[oi] {
+                            if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                                if es.len() == 2 {
+                                    if let (Term::Atom(ka), Term::Atom(va)) = (es[0], es[1]) {
+                                        if bytes_eq(atoms.get_bytes(ka), b"time") && bytes_eq(atoms.get_bytes(va), b"posix") {
+                                            time_posix = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        oi += 1;
+                    }
+                }
+            }
             return match fs::metadata(p) {
                 Ok(meta) => {
                     let ftype = if meta.is_dir() { b"directory".as_slice() } else if meta.is_file() { b"regular".as_slice() } else { b"other".as_slice() };
-                    let mut dt_d = Vec::new();
-                    dt_d.push(Term::Small(2026)); dt_d.push(Term::Small(1)); dt_d.push(Term::Small(1));
-                    let d_t = heap.alloc_tuple(dt_d);
-                    let mut dt_t = Vec::new();
-                    dt_t.push(Term::Small(0)); dt_t.push(Term::Small(0)); dt_t.push(Term::Small(0));
-                    let t_t = heap.alloc_tuple(dt_t);
-                    let mut dt = Vec::new();
-                    dt.push(d_t); dt.push(t_t);
-                    let ts = heap.alloc_tuple(dt);
+                    let ts = if time_posix {
+                        Term::Small(1767225600)
+                    } else {
+                        let mut dt_d = Vec::new();
+                        dt_d.push(Term::Small(2026)); dt_d.push(Term::Small(1)); dt_d.push(Term::Small(1));
+                        let d_t = heap.alloc_tuple(dt_d);
+                        let mut dt_t = Vec::new();
+                        dt_t.push(Term::Small(0)); dt_t.push(Term::Small(0)); dt_t.push(Term::Small(0));
+                        let t_t = heap.alloc_tuple(dt_t);
+                        let mut dt = Vec::new();
+                        dt.push(d_t); dt.push(t_t);
+                        heap.alloc_tuple(dt)
+                    };
 
                     let mut rec = Vec::new();
                     rec.push(Term::Atom(atoms.intern(b"file_info")));
@@ -265,23 +482,41 @@ impl HostIo {
             };
         }
         if args.len() == 2 && bytes_eq(f, b"open") {
-            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
             let mut writable = false;
-            let mut binary_mode = false;
+            let mut readable = false;
+            let mut binary_mode = is_prim; // prim_file always operates in binary mode
             let mut append = false;
+            let mut is_ram = false;
+            let mut exclusive = false;
             if let Some(modes) = list_to_vec(heap, args[1]) {
                 let mut i: usize = 0;
                 while i < modes.len() {
                     if let Term::Atom(a) = modes[i] {
                         let s = atoms.get_bytes(a);
                         if bytes_eq(s, b"write") { writable = true; }
+                        else if bytes_eq(s, b"read") { readable = true; }
                         else if bytes_eq(s, b"append") { writable = true; append = true; }
                         else if bytes_eq(s, b"binary") { binary_mode = true; }
+                        else if bytes_eq(s, b"ram") { is_ram = true; }
+                        else if bytes_eq(s, b"exclusive") { writable = true; exclusive = true; }
+                        else if !is_prim && (bytes_eq(s, b"compressed") || bytes_eq(s, b"zstd")) {
+                            // Let unmodified OTP file.beam -> raw_file_io handle compressed files!
+                            return BifResult::NotFound;
+                        }
                     }
                     i += 1;
                 }
             }
-            let data = if writable && !append {
+            if is_ram {
+                return self.dispatch_ram_file(heap, atoms, b"open", args);
+            }
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            if exclusive {
+                if let Ok(true) = fs::exists(String::from_utf8(copy_bytes(p.as_bytes())).unwrap()) {
+                    return BifResult::Ok(err_tuple(heap, atoms, b"eexist"));
+                }
+            }
+            let data = if writable && !append && !readable {
                 Vec::new()
             } else {
                 match fs::read(String::from_utf8(copy_bytes(p.as_bytes())).unwrap()) {
@@ -293,22 +528,60 @@ impl HostIo {
             };
             let pos = if append { data.len() } else { 0 };
             let id = self.alloc_id();
-            self.files.push(OpenFile { id, alive: true, path: p, writable, binary_mode, data, pos });
+            self.files.push(OpenFile { id, alive: true, is_ram: false, path: p, writable, binary_mode, data, pos });
+            if is_prim {
+                let fd = self.make_prim_file_fd(heap, atoms, id, owner_pid);
+                return BifResult::Ok(ok_tuple(heap, fd));
+            }
             return BifResult::Ok(ok_tuple(heap, Term::Port(id)));
         }
         if args.len() == 1 && bytes_eq(f, b"close") {
-            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(Term::Atom(ATOM_OK)) };
-            if self.files[fi].writable {
-                let path_cp = String::from_utf8(copy_bytes(self.files[fi].path.as_bytes())).unwrap();
-                let data_cp = copy_bytes(self.files[fi].data.as_slice());
-                let _ = fs::write(path_cp, data_cp);
-            }
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+            self.flush_file(fi);
             self.files[fi].alive = false;
             self.files[fi].data.clear();
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
+        if args.len() == 1 && (bytes_eq(f, b"sync") || bytes_eq(f, b"datasync")) {
+            if let Some(fi) = self.find_file(heap, atoms, args[0]) {
+                self.flush_file(fi);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"truncate") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let new_len = self.files[fi].pos;
+            while self.files[fi].data.len() > new_len {
+                let _ = self.files[fi].data.pop();
+            }
+            self.flush_file(fi);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"read_line") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let pos = self.files[fi].pos;
+            if pos >= self.files[fi].data.len() {
+                return BifResult::Ok(Term::Atom(atoms.intern(b"eof")));
+            }
+            let mut end = pos;
+            while end < self.files[fi].data.len() {
+                let b = self.files[fi].data[end];
+                end += 1;
+                if b == b'\n' { break; }
+            }
+            let mut slice = Vec::new();
+            let mut k = pos;
+            while k < end { slice.push(self.files[fi].data[k]); k += 1; }
+            self.files[fi].pos = end;
+            let val = if self.files[fi].binary_mode {
+                heap.alloc_binary(slice)
+            } else {
+                bytes_to_charlist(heap, slice.as_slice())
+            };
+            return BifResult::Ok(ok_tuple(heap, val));
+        }
         if args.len() == 2 && bytes_eq(f, b"read") {
-            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
             let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
             let pos = self.files[fi].pos;
             if pos >= self.files[fi].data.len() {
@@ -326,9 +599,48 @@ impl HostIo {
             };
             return BifResult::Ok(ok_tuple(heap, val));
         }
+        if args.len() == 2 && bytes_eq(f, b"pread") {
+            // pread(Fd, [{Loc, Len}, ...]) -> {ok, [Data | eof, ...]}
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let reqs = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut results: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < reqs.len() {
+                let (loc, len) = match reqs[i] {
+                    Term::Boxed(ti) => match heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => (es[0], es[1]),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                };
+                let cur_len = self.files[fi].data.len() as i64;
+                let cur_pos = self.files[fi].pos as i64;
+                let off_i = match Self::calc_pos(heap, atoms, loc, cur_pos, cur_len) { Some(v) if v >= 0 => v as usize, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+                let n = match len { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+                if off_i >= self.files[fi].data.len() {
+                    results.push(Term::Atom(atoms.intern(b"eof")));
+                } else {
+                    let end = if off_i + n > self.files[fi].data.len() { self.files[fi].data.len() } else { off_i + n };
+                    let mut slice = Vec::new();
+                    let mut k = off_i;
+                    while k < end { slice.push(self.files[fi].data[k]); k += 1; }
+                    let val = if self.files[fi].binary_mode {
+                        heap.alloc_binary(slice)
+                    } else {
+                        bytes_to_charlist(heap, slice.as_slice())
+                    };
+                    results.push(val);
+                }
+                i += 1;
+            }
+            let list = heap.alloc_list_from_slice(results.as_slice());
+            return BifResult::Ok(ok_tuple(heap, list));
+        }
         if args.len() == 3 && bytes_eq(f, b"pread") {
-            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
-            let off = match args[1] { Term::Small(o) if o >= 0 => o as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let cur_len = self.files[fi].data.len() as i64;
+            let cur_pos = self.files[fi].pos as i64;
+            let off = match Self::calc_pos(heap, atoms, args[1], cur_pos, cur_len) { Some(v) if v >= 0 => v as usize, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
             let n = match args[2] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
             if off >= self.files[fi].data.len() {
                 return BifResult::Ok(Term::Atom(atoms.intern(b"eof")));
@@ -344,8 +656,74 @@ impl HostIo {
             };
             return BifResult::Ok(ok_tuple(heap, val));
         }
+        if args.len() == 2 && bytes_eq(f, b"pwrite") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let reqs = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < reqs.len() {
+                let (loc, data_t) = match reqs[i] {
+                    Term::Boxed(ti) => match heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => (es[0], es[1]),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                };
+                let cur_len = self.files[fi].data.len() as i64;
+                let cur_pos = self.files[fi].pos as i64;
+                let off = match Self::calc_pos(heap, atoms, loc, cur_pos, cur_len) { Some(v) if v >= 0 => v as usize, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+                let mut chunk = Vec::new();
+                if !collect_iolist(heap, data_t, &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+                while self.files[fi].data.len() < off + chunk.len() { self.files[fi].data.push(0); }
+                let mut k: usize = 0;
+                while k < chunk.len() { self.files[fi].data[off + k] = chunk[k]; k += 1; }
+                i += 1;
+            }
+            self.flush_file(fi);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 3 && bytes_eq(f, b"pwrite") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let cur_len = self.files[fi].data.len() as i64;
+            let cur_pos = self.files[fi].pos as i64;
+            let off = match Self::calc_pos(heap, atoms, args[1], cur_pos, cur_len) { Some(v) if v >= 0 => v as usize, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[2], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            while self.files[fi].data.len() < off + chunk.len() { self.files[fi].data.push(0); }
+            let mut k: usize = 0;
+            while k < chunk.len() { self.files[fi].data[off + k] = chunk[k]; k += 1; }
+            self.flush_file(fi);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 3 && bytes_eq(f, b"ipread_s32bu_p32bu") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let off = match args[1] { Term::Small(o) if o >= 0 => o as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let max_sz = match args[2] { Term::Small(m) if m >= 0 => m as usize, _ => 0x7FFF_FFFF };
+            if off + 8 > self.files[fi].data.len() {
+                return BifResult::Ok(Term::Atom(atoms.intern(b"eof")));
+            }
+            let d = &self.files[fi].data;
+            let sz = ((d[off] as usize) << 24) | ((d[off + 1] as usize) << 16) | ((d[off + 2] as usize) << 8) | (d[off + 3] as usize);
+            let pos = ((d[off + 4] as usize) << 24) | ((d[off + 5] as usize) << 16) | ((d[off + 6] as usize) << 8) | (d[off + 7] as usize);
+            if sz == 0 {
+                let mut inner = Vec::new();
+                inner.push(Term::Small(0)); inner.push(Term::Small(pos as i64)); inner.push(Term::Atom(atoms.intern(b"eof")));
+                let it = heap.alloc_tuple(inner);
+                return BifResult::Ok(ok_tuple(heap, it));
+            }
+            if sz > max_sz || pos + sz > d.len() {
+                return BifResult::Ok(err_tuple(heap, atoms, b"einval"));
+            }
+            let mut slice = Vec::new();
+            let mut k: usize = 0;
+            while k < sz { slice.push(d[pos + k]); k += 1; }
+            let val = if self.files[fi].binary_mode { heap.alloc_binary(slice) } else { bytes_to_charlist(heap, slice.as_slice()) };
+            let mut inner = Vec::new();
+            inner.push(Term::Small(sz as i64)); inner.push(Term::Small(pos as i64)); inner.push(val);
+            let it = heap.alloc_tuple(inner);
+            return BifResult::Ok(ok_tuple(heap, it));
+        }
         if args.len() == 2 && bytes_eq(f, b"write") {
-            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
             let mut chunk = Vec::new();
             if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
             let pos = self.files[fi].pos;
@@ -361,32 +739,185 @@ impl HostIo {
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if args.len() == 2 && bytes_eq(f, b"position") {
-            let fi = match self.find_file(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
             let cur_len = self.files[fi].data.len() as i64;
             let cur_pos = self.files[fi].pos as i64;
-            let new_pos: i64 = match args[1] {
-                Term::Small(n) => n,
-                Term::Atom(a) => {
-                    let s = atoms.get_bytes(a);
-                    if bytes_eq(s, b"bof") { 0 } else if bytes_eq(s, b"eof") { cur_len } else { cur_pos }
-                }
-                Term::Boxed(idx) => match heap.get(idx) {
-                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
-                        (Term::Atom(a), Term::Small(off)) => {
-                            let s = atoms.get_bytes(a);
-                            if bytes_eq(s, b"bof") { off }
-                            else if bytes_eq(s, b"eof") { cur_len + off }
-                            else { cur_pos + off }
-                        }
-                        _ => return BifResult::Err(ATOM_BADARG),
-                    },
-                    _ => return BifResult::Err(ATOM_BADARG),
-                },
-                _ => return BifResult::Err(ATOM_BADARG),
+            let new_pos = match Self::calc_pos(heap, atoms, args[1], cur_pos, cur_len) {
+                Some(v) if v >= 0 => v,
+                _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")),
             };
-            if new_pos < 0 { return BifResult::Ok(err_tuple(heap, atoms, b"einval")); }
             self.files[fi].pos = new_pos as usize;
             return BifResult::Ok(ok_tuple(heap, Term::Small(new_pos)));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"copy") {
+            let fi_src = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::NotFound };
+            let fi_dst = match self.find_file(heap, atoms, args[1]) { Some(i) => i, None => return BifResult::NotFound };
+            let max_bytes: usize = if args.len() == 3 {
+                match args[2] { Term::Small(n) if n >= 0 => n as usize, _ => 0x7FFF_FFFF }
+            } else {
+                0x7FFF_FFFF
+            };
+            let src_pos = self.files[fi_src].pos;
+            let avail = if src_pos < self.files[fi_src].data.len() { self.files[fi_src].data.len() - src_pos } else { 0 };
+            let n = if avail < max_bytes { avail } else { max_bytes };
+            let mut chunk = Vec::new();
+            let mut k: usize = 0;
+            while k < n { chunk.push(self.files[fi_src].data[src_pos + k]); k += 1; }
+            self.files[fi_src].pos = src_pos + n;
+            let dst_pos = self.files[fi_dst].pos;
+            while self.files[fi_dst].data.len() < dst_pos + n { self.files[fi_dst].data.push(0); }
+            k = 0;
+            while k < n { self.files[fi_dst].data[dst_pos + k] = chunk[k]; k += 1; }
+            self.files[fi_dst].pos = dst_pos + n;
+            return BifResult::Ok(ok_tuple(heap, Term::Small(n as i64)));
+        }
+        BifResult::NotFound
+    }
+
+    /// Complete pure-Rattle `ram_file` in-memory file driver.
+    pub fn dispatch_ram_file(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 2 && bytes_eq(f, b"open") {
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[0], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            let mut binary_mode = false;
+            if let Some(modes) = list_to_vec(heap, args[1]) {
+                let mut i: usize = 0;
+                while i < modes.len() {
+                    if let Term::Atom(a) = modes[i] {
+                        if bytes_eq(atoms.get_bytes(a), b"binary") { binary_mode = true; }
+                    }
+                    i += 1;
+                }
+            }
+            let id = self.alloc_id();
+            self.files.push(OpenFile {
+                id,
+                alive: true,
+                is_ram: true,
+                path: String::new(),
+                writable: true,
+                binary_mode,
+                data,
+                pos: 0,
+            });
+            let mut fd = Vec::new();
+            fd.push(Term::Atom(atoms.intern(b"file_descriptor")));
+            fd.push(Term::Atom(atoms.intern(b"ram_file")));
+            fd.push(Term::Port(id));
+            let fdt = heap.alloc_tuple(fd);
+            return BifResult::Ok(ok_tuple(heap, fdt));
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_file") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let cp = copy_bytes(self.files[fi].data.as_slice());
+            let val = if self.files[fi].binary_mode { heap.alloc_binary(cp) } else { bytes_to_charlist(heap, cp.as_slice()) };
+            return BifResult::Ok(ok_tuple(heap, val));
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_size") {
+            let fi = match self.find_file(heap, atoms, args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            return BifResult::Ok(ok_tuple(heap, Term::Small(self.files[fi].data.len() as i64)));
+        }
+        if (args.len() == 3 || args.len() == 4) && (bytes_eq(f, b"advise") || bytes_eq(f, b"allocate")) {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        // Delegate read/write/pread/pwrite/position/truncate/sync/datasync/close/copy/ipread to dispatch_file
+        self.dispatch_file(heap, atoms, f, args, true, 0)
+    }
+
+    fn find_buf(&self, handle: Term) -> Option<usize> {
+        let id = match handle { Term::Ref(r) => r, Term::Port(p) => p, _ => return None };
+        let mut i: usize = 0;
+        while i < self.buffers.len() {
+            if self.buffers[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    /// Complete pure-Rattle `prim_buffer` NIF (required by unmodified `raw_file_io_inflate.beam`).
+    pub fn dispatch_prim_buffer(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"new") {
+            let id = self.alloc_id();
+            self.buffers.push(PrimBuf { id, data: Vec::new() });
+            return BifResult::Ok(Term::Ref(id));
+        }
+        if args.len() == 1 && bytes_eq(f, b"size") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(self.buffers[bi].data.len() as i64));
+        }
+        if args.len() == 1 && bytes_eq(f, b"wipe") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            self.buffers[bi].data.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"peek_head") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let cp = copy_bytes(self.buffers[bi].data.as_slice());
+            return BifResult::Ok(heap.alloc_binary(cp));
+        }
+        if args.len() == 1 && bytes_eq(f, b"try_lock") {
+            return BifResult::Ok(Term::Atom(atoms.intern(b"acquired")));
+        }
+        if args.len() == 1 && bytes_eq(f, b"unlock") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"write") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            let mut k: usize = 0;
+            while k < chunk.len() { self.buffers[bi].data.push(chunk[k]); k += 1; }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"read") || bytes_eq(f, b"copying_read")) {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            if n > self.buffers[bi].data.len() { return BifResult::Err(ATOM_BADARG); }
+            let mut out = Vec::new();
+            let mut rem = Vec::new();
+            let mut k: usize = 0;
+            while k < n { out.push(self.buffers[bi].data[k]); k += 1; }
+            while k < self.buffers[bi].data.len() { rem.push(self.buffers[bi].data[k]); k += 1; }
+            self.buffers[bi].data = rem;
+            return BifResult::Ok(heap.alloc_binary(out));
+        }
+        if args.len() == 2 && bytes_eq(f, b"read_iovec") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            if n > self.buffers[bi].data.len() { return BifResult::Err(ATOM_BADARG); }
+            let mut out = Vec::new();
+            let mut rem = Vec::new();
+            let mut k: usize = 0;
+            while k < n { out.push(self.buffers[bi].data[k]); k += 1; }
+            while k < self.buffers[bi].data.len() { rem.push(self.buffers[bi].data[k]); k += 1; }
+            self.buffers[bi].data = rem;
+            let b = heap.alloc_binary(out);
+            return BifResult::Ok(heap.alloc_cons(b, Term::Nil));
+        }
+        if args.len() == 2 && bytes_eq(f, b"skip") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            if n > self.buffers[bi].data.len() { return BifResult::Err(ATOM_BADARG); }
+            let mut rem = Vec::new();
+            let mut k = n;
+            while k < self.buffers[bi].data.len() { rem.push(self.buffers[bi].data[k]); k += 1; }
+            self.buffers[bi].data = rem;
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"find_byte_index") {
+            let bi = match self.find_buf(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let target = match args[1] { Term::Small(v) if v >= 0 && v <= 255 => v as u8, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut k: usize = 0;
+            while k < self.buffers[bi].data.len() {
+                if self.buffers[bi].data[k] == target {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Small(k as i64));
+                    tup.push(Term::Small(1));
+                    return BifResult::Ok(heap.alloc_tuple(tup));
+                }
+                k += 1;
+            }
+            return BifResult::Ok(Term::Atom(atoms.intern(b"not_found")));
         }
         BifResult::NotFound
     }

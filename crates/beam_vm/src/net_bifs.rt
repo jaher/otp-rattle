@@ -1,0 +1,964 @@
+//! Phase G: Host-Backed `prim_net` (/etc/hostname + /sys/class/net via stage0 syscalls),
+//! In-VM Loopback `prim_socket` & `prim_inet`, and In-VM Loopback Multi-Node Distribution.
+//!
+//! Maps to:
+//! - `erts/emulator/nifs/common/prim_net_nif.c`
+//! - `erts/emulator/nifs/common/prim_socket_nif.c`
+//! - `erts/emulator/drivers/common/inet_drv.c` & `lib/kernel/src/prim_inet.erl`
+//! - `erts/emulator/beam/dist.c`
+//!
+//! Honest scope note:
+//! - `prim_net:gethostname/0`, `if_names/0`, `if_name2index/1`, `if_index2name/1` read
+//!   real host Linux `/etc/hostname` and `/sys/class/net/*` via `stage0`-wired `openat`/
+//!   `getdents64`/`read`/`close` syscalls.
+//! - `prim_socket` and `prim_inet` provide an in-VM loopback (`127.0.0.1` / `::1` / local)
+//!   socket transport; external host networking remains blocked by Rattle `stage0`
+//!   (`Encoding/Lang.antt:104-106` lacks Linux BSD socket syscalls).
+
+use std::fs;
+use std::os::linux;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    AtomId, AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, Term};
+use crate::host_io::{HostIo, LoopTcpListener, LoopTcpStream, LoopUdpPacket, LoopUdpSock};
+use crate::term::map_put_sorted;
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn ok_tuple(heap: &mut Heap, v: Term) -> Term {
+    let mut t = Vec::new();
+    t.push(Term::Atom(ATOM_OK));
+    t.push(v);
+    heap.alloc_tuple(t)
+}
+
+fn err_tuple(heap: &mut Heap, atoms: &mut AtomTable, reason: &[u8]) -> Term {
+    let mut t = Vec::new();
+    t.push(Term::Atom(ATOM_ERROR));
+    t.push(Term::Atom(atoms.intern(reason)));
+    heap.alloc_tuple(t)
+}
+
+fn parse_u32_ascii(bs: &[u8]) -> Option<u32> {
+    let mut val: u32 = 0;
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        if c >= b'0' && c <= b'9' {
+            val = val * 10 + ((c - b'0') as u32);
+            any = true;
+        } else if c == b'\n' || c == b'\r' || c == b' ' {
+            if any { break; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if any { Some(val) } else { None }
+}
+
+/// Reads real Linux network interfaces `(ifindex, name)` from `/sys/class/net`
+/// using only `stage0`-wired `openat` + `getdents64` + `read` + `close`.
+fn read_host_if_names() -> Vec<(u32, Vec<u8>)> {
+    let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
+    let dir_c = b"/sys/class/net\0";
+    let fd = linux::openat(0xFFFF_FF9Cu32, dir_c, 0x10000u32, 0u32);
+    if fd >= 0 {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < 4096 { buf.push(0u8); bi += 1; }
+        loop {
+            let n = linux::getdents64(fd as u32, buf.as_mut_slice(), 4096u32);
+            if n <= 0 { break; }
+            let total = n as usize;
+            let mut off: usize = 0;
+            while off + 19 <= total {
+                let reclen = (buf[off + 16] as usize) | ((buf[off + 17] as usize) << 8);
+                if reclen == 0 || off + reclen > total { break; }
+                let mut end = off + 19;
+                while end < off + reclen && buf[end] != 0 { end += 1; }
+                let name = &buf[off + 19..end];
+                if !bytes_eq(name, b".") && !bytes_eq(name, b"..") {
+                    let mut p = copy_bytes(b"/sys/class/net/");
+                    let mut k: usize = 0;
+                    while k < name.len() { p.push(name[k]); k += 1; }
+                    let suf = b"/ifindex";
+                    k = 0;
+                    while k < suf.len() { p.push(suf[k]); k += 1; }
+                    if let Ok(ps) = String::from_utf8(p) {
+                        if let Ok(content) = fs::read(ps) {
+                            if let Some(idx) = parse_u32_ascii(content.as_slice()) {
+                                out.push((idx, copy_bytes(name)));
+                            }
+                        }
+                    }
+                }
+                off += reclen;
+            }
+        }
+        let _ = linux::close(fd as u32);
+    }
+    if out.is_empty() {
+        out.push((1, copy_bytes(b"lo")));
+    }
+    // Insertion sort by ifindex ascending
+    let mut i: usize = 1;
+    while i < out.len() {
+        let mut j = i;
+        while j > 0 && out[j].0 < out[j - 1].0 {
+            let tmp_id = out[j].0;
+            let tmp_n = copy_bytes(out[j].1.as_slice());
+            out[j].0 = out[j - 1].0;
+            out[j].1 = copy_bytes(out[j - 1].1.as_slice());
+            out[j - 1].0 = tmp_id;
+            out[j - 1].1 = tmp_n;
+            j -= 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn read_host_hostname() -> Vec<u8> {
+    if let Ok(bs) = fs::read(String::from_utf8(copy_bytes(b"/etc/hostname")).unwrap()) {
+        let mut end = bs.len();
+        while end > 0 && (bs[end - 1] == b'\n' || bs[end - 1] == b'\r' || bs[end - 1] == b' ') {
+            end -= 1;
+        }
+        if end > 0 {
+            return copy_bytes(&bs[0..end]);
+        }
+    }
+    copy_bytes(b"localhost")
+}
+
+// ── 1. `prim_net` BIFs ──────────────────────────────────────────────────────
+
+pub fn dispatch_prim_net(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"gethostname") {
+        let h = read_host_hostname();
+        let cl = bytes_to_charlist(heap, h.as_slice());
+        return BifResult::Ok(ok_tuple(heap, cl));
+    }
+    if args.is_empty() && bytes_eq(f, b"if_names") {
+        let ifs = read_host_if_names();
+        let mut items: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < ifs.len() {
+            let mut tup = Vec::new();
+            tup.push(Term::Small(ifs[i].0 as i64));
+            tup.push(bytes_to_charlist(heap, ifs[i].1.as_slice()));
+            items.push(heap.alloc_tuple(tup));
+            i += 1;
+        }
+        let list = heap.alloc_list_from_slice(items.as_slice());
+        return BifResult::Ok(ok_tuple(heap, list));
+    }
+    if args.len() == 1 && bytes_eq(f, b"if_name2index") {
+        let mut raw = Vec::new();
+        if !collect_iolist(heap, args[0], &mut raw) { return BifResult::Err(ATOM_BADARG); }
+        let ifs = read_host_if_names();
+        let mut i: usize = 0;
+        while i < ifs.len() {
+            if bytes_eq(ifs[i].1.as_slice(), raw.as_slice()) {
+                return BifResult::Ok(ok_tuple(heap, Term::Small(ifs[i].0 as i64)));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(err_tuple(heap, atoms, b"enxio"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"if_index2name") {
+        let idx = match args[0] { Term::Small(n) if n > 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        let ifs = read_host_if_names();
+        let mut i: usize = 0;
+        while i < ifs.len() {
+            if ifs[i].0 == idx {
+                let cl = bytes_to_charlist(heap, ifs[i].1.as_slice());
+                return BifResult::Ok(ok_tuple(heap, cl));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(err_tuple(heap, atoms, b"enxio"));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"getaddrinfo") {
+        let mut host = Vec::new();
+        let is_undef = match args[0] { Term::Atom(a) => a == ATOM_UNDEFINED, _ => false };
+        if !is_undef && !collect_iolist(heap, args[0], &mut host) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let is_v6 = bytes_eq(host.as_slice(), b"::1");
+        let is_v4 = is_undef || host.is_empty() || bytes_eq(host.as_slice(), b"127.0.0.1") || bytes_eq(host.as_slice(), b"localhost");
+        if !is_v4 && !is_v6 {
+            return BifResult::Ok(err_tuple(heap, atoms, b"eainoname"));
+        }
+        let fam = Term::Atom(atoms.intern(if is_v6 { b"inet6" } else { b"inet" }));
+        let ip_tup = if is_v6 {
+            let mut v = Vec::new();
+            let mut k: usize = 0;
+            while k < 7 { v.push(Term::Small(0)); k += 1; }
+            v.push(Term::Small(1));
+            heap.alloc_tuple(v)
+        } else {
+            let mut v = Vec::new();
+            v.push(Term::Small(127)); v.push(Term::Small(0)); v.push(Term::Small(0)); v.push(Term::Small(1));
+            heap.alloc_tuple(v)
+        };
+        let mut addr_pairs: Vec<(Term, Term)> = Vec::new();
+        let ka = Term::Atom(atoms.intern(b"addr"));
+        map_put_sorted(heap, atoms, &mut addr_pairs, ka, ip_tup);
+        let kf = Term::Atom(atoms.intern(b"family"));
+        map_put_sorted(heap, atoms, &mut addr_pairs, kf, fam);
+        let kp = Term::Atom(atoms.intern(b"port"));
+        map_put_sorted(heap, atoms, &mut addr_pairs, kp, Term::Small(0));
+        let addr_map = heap.alloc_map(addr_pairs);
+
+        let protos: [(&[u8], &[u8]); 3] = [
+            (b"tcp", b"stream"),
+            (b"udp", b"dgram"),
+            (b"ip", b"raw"),
+        ];
+        let mut entries: Vec<Term> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < 3 {
+            let mut ep: Vec<(Term, Term)> = Vec::new();
+            let k1 = Term::Atom(atoms.intern(b"addr"));
+            map_put_sorted(heap, atoms, &mut ep, k1, addr_map);
+            let k2 = Term::Atom(atoms.intern(b"family"));
+            map_put_sorted(heap, atoms, &mut ep, k2, fam);
+            let k3 = Term::Atom(atoms.intern(b"protocol"));
+            let v3 = Term::Atom(atoms.intern(protos[pi].0));
+            map_put_sorted(heap, atoms, &mut ep, k3, v3);
+            let k4 = Term::Atom(atoms.intern(b"socktype"));
+            let v4 = Term::Atom(atoms.intern(protos[pi].1));
+            map_put_sorted(heap, atoms, &mut ep, k4, v4);
+            entries.push(heap.alloc_map(ep));
+            pi += 1;
+        }
+        let list = heap.alloc_list_from_slice(entries.as_slice());
+        return BifResult::Ok(ok_tuple(heap, list));
+    }
+    if args.len() == 2 && bytes_eq(f, b"getservbyname") {
+        let mut name = Vec::new();
+        if let Term::Atom(a) = args[0] {
+            name = copy_bytes(atoms.get_bytes(a));
+        } else if !collect_iolist(heap, args[0], &mut name) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let port: i64 = if bytes_eq(name.as_slice(), b"http") { 80 }
+            else if bytes_eq(name.as_slice(), b"https") { 443 }
+            else if bytes_eq(name.as_slice(), b"epmd") { 4369 }
+            else if bytes_eq(name.as_slice(), b"ssh") { 22 }
+            else { return BifResult::Ok(err_tuple(heap, atoms, b"einval")); };
+        return BifResult::Ok(ok_tuple(heap, Term::Small(port)));
+    }
+    if args.len() == 2 && bytes_eq(f, b"getservbyport") {
+        let port = match args[0] { Term::Small(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+        let name: &[u8] = if port == 80 { b"http" }
+            else if port == 443 { b"https" }
+            else if port == 4369 { b"epmd" }
+            else if port == 22 { b"ssh" }
+            else { return BifResult::Ok(err_tuple(heap, atoms, b"einval")); };
+        return BifResult::Ok(ok_tuple(heap, bytes_to_charlist(heap, name)));
+    }
+    if args.is_empty() && bytes_eq(f, b"info") {
+        return BifResult::Ok(heap.alloc_map(Vec::new()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"p_get") {
+        return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+    }
+    BifResult::NotFound
+}
+
+// ── 2. In-VM Loopback `prim_socket` Table ───────────────────────────────────
+
+#[derive(Drop)]
+pub struct PrimSock {
+    pub id: u64,
+    pub alive: bool,
+    pub family: u8, // 0 = inet, 1 = inet6, 2 = local
+    pub is_dgram: bool,
+    pub local_port: u16,
+    pub local_path: Vec<u8>,
+    pub listening: bool,
+    pub peer_id: u64,
+    pub pending_accepts: Vec<u64>,
+    pub rx_buf: Vec<u8>,
+    pub dgram_rx: Vec<LoopUdpPacket>,
+}
+
+#[derive(Drop)]
+pub struct NetIo {
+    pub socks: Vec<PrimSock>,
+    pub next_sock_id: u64,
+    pub next_port: u16,
+    /// In-VM loopback virtual node registry: `(node_name, cookie, reg_table: Vec<(name, pid)>)`
+    pub vnodes: Vec<VirtualNode>,
+}
+
+#[derive(Drop)]
+pub struct VirtualNode {
+    pub name: AtomId,
+    pub cookie: AtomId,
+    pub alive: bool,
+    pub reg: Vec<(AtomId, u64)>,
+}
+
+impl NetIo {
+    pub fn new() -> NetIo {
+        NetIo {
+            socks: Vec::new(),
+            next_sock_id: 500_000,
+            next_port: 45000,
+            vnodes: Vec::new(),
+        }
+    }
+
+    fn alloc_sock_id(&mut self) -> u64 {
+        let id = self.next_sock_id;
+        self.next_sock_id += 1;
+        id
+    }
+
+    fn alloc_port(&mut self, req: u16) -> u16 {
+        if req != 0 { return req; }
+        let p = self.next_port;
+        self.next_port = if p >= 64000 { 45000 } else { p + 1 };
+        p
+    }
+
+    fn find_sock(&self, handle: Term) -> Option<usize> {
+        let id = match handle { Term::Ref(r) => r, Term::Port(p) => p, _ => return None };
+        let mut i: usize = 0;
+        while i < self.socks.len() {
+            if self.socks[i].alive && self.socks[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    fn extract_sockaddr(heap: &Heap, atoms: &AtomTable, sa: Term) -> (u8, u16, Vec<u8>) {
+        let mut fam: u8 = 0;
+        let mut port: u16 = 0;
+        let mut path = Vec::new();
+        if let Term::Boxed(mi) = sa {
+            if let Some(HeapObj::Map(pairs)) = heap.get(mi) {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if let Term::Atom(ka) = pairs[i].0 {
+                        let kb = atoms.get_bytes(ka);
+                        if bytes_eq(kb, b"family") {
+                            if let Term::Atom(fa) = pairs[i].1 {
+                                let fb = atoms.get_bytes(fa);
+                                if bytes_eq(fb, b"inet6") { fam = 1; }
+                                else if bytes_eq(fb, b"local") { fam = 2; }
+                            }
+                        } else if bytes_eq(kb, b"port") {
+                            if let Term::Small(p) = pairs[i].1 { port = p as u16; }
+                        } else if bytes_eq(kb, b"path") {
+                            let _ = collect_iolist(heap, pairs[i].1, &mut path);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        (fam, port, path)
+    }
+
+    fn make_sockaddr_map(heap: &mut Heap, atoms: &mut AtomTable, fam: u8, port: u16, path: &[u8]) -> Term {
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        if fam == 2 {
+            let kf = Term::Atom(atoms.intern(b"family"));
+            let vf = Term::Atom(atoms.intern(b"local"));
+            map_put_sorted(heap, atoms, &mut pairs, kf, vf);
+            let kp = Term::Atom(atoms.intern(b"path"));
+            let vp = heap.alloc_binary(copy_bytes(path));
+            map_put_sorted(heap, atoms, &mut pairs, kp, vp);
+        } else {
+            let ip = if fam == 1 {
+                let mut v = Vec::new();
+                let mut k: usize = 0;
+                while k < 7 { v.push(Term::Small(0)); k += 1; }
+                v.push(Term::Small(1));
+                heap.alloc_tuple(v)
+            } else {
+                let mut v = Vec::new();
+                v.push(Term::Small(127)); v.push(Term::Small(0)); v.push(Term::Small(0)); v.push(Term::Small(1));
+                heap.alloc_tuple(v)
+            };
+            let ka = Term::Atom(atoms.intern(b"addr"));
+            map_put_sorted(heap, atoms, &mut pairs, ka, ip);
+            let kf = Term::Atom(atoms.intern(b"family"));
+            let vf = Term::Atom(atoms.intern(if fam == 1 { b"inet6" } else { b"inet" }));
+            map_put_sorted(heap, atoms, &mut pairs, kf, vf);
+            let kp = Term::Atom(atoms.intern(b"port"));
+            map_put_sorted(heap, atoms, &mut pairs, kp, Term::Small(port as i64));
+        }
+        heap.alloc_map(pairs)
+    }
+
+    /// Dispatches in-VM loopback `prim_socket:*` NIF calls (backing unmodified `socket.beam`).
+    pub fn dispatch_prim_socket(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"is_supported") {
+            let ok = match args[0] {
+                Term::Atom(a) => {
+                    let s = atoms.get_bytes(a);
+                    bytes_eq(s, b"ipv6") || bytes_eq(s, b"local") || bytes_eq(s, b"protocols")
+                }
+                _ => false,
+            };
+            return BifResult::Ok(Term::Atom(if ok { ATOM_TRUE } else { ATOM_FALSE }));
+        }
+        if args.len() <= 2 && bytes_eq(f, b"supports") {
+            return BifResult::Ok(Term::Nil);
+        }
+        if args.len() == 1 && bytes_eq(f, b"enc_sockaddr") {
+            return BifResult::Ok(args[0]);
+        }
+        if (args.len() == 2 || args.len() == 4) && bytes_eq(f, b"open") {
+            let fam: u8 = match args[0] {
+                Term::Atom(a) => {
+                    let s = atoms.get_bytes(a);
+                    if bytes_eq(s, b"inet6") { 1 } else if bytes_eq(s, b"local") { 2 } else { 0 }
+                }
+                _ => 0,
+            };
+            let is_dgram = match args[1] {
+                Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"dgram"),
+                _ => false,
+            };
+            let id = self.alloc_sock_id();
+            self.socks.push(PrimSock {
+                id,
+                alive: true,
+                family: fam,
+                is_dgram,
+                local_port: 0,
+                local_path: Vec::new(),
+                listening: false,
+                peer_id: 0,
+                pending_accepts: Vec::new(),
+                rx_buf: Vec::new(),
+                dgram_rx: Vec::new(),
+            });
+            return BifResult::Ok(ok_tuple(heap, Term::Ref(id)));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"bind") {
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let (fam, req_port, path) = Self::extract_sockaddr(heap, atoms, args[1]);
+            if fam == 2 {
+                self.socks[si].family = 2;
+                self.socks[si].local_path = path;
+            } else {
+                let p = self.alloc_port(req_port);
+                self.socks[si].local_port = p;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"listen") {
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            if self.socks[si].family != 2 && self.socks[si].local_port == 0 {
+                let p = self.alloc_port(0);
+                self.socks[si].local_port = p;
+            }
+            self.socks[si].listening = true;
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"sockname") {
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let fam = self.socks[si].family;
+            let port = self.socks[si].local_port;
+            let path = copy_bytes(self.socks[si].local_path.as_slice());
+            let m = Self::make_sockaddr_map(heap, atoms, fam, port, path.as_slice());
+            return BifResult::Ok(ok_tuple(heap, m));
+        }
+        if args.len() == 1 && bytes_eq(f, b"peername") {
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let pid = self.socks[si].peer_id;
+            let mut pi: Option<usize> = None;
+            let mut k: usize = 0;
+            while k < self.socks.len() {
+                if self.socks[k].alive && self.socks[k].id == pid { pi = Some(k); break; }
+                k += 1;
+            }
+            let (fam, port, path) = match pi {
+                Some(idx) => (self.socks[idx].family, self.socks[idx].local_port, copy_bytes(self.socks[idx].local_path.as_slice())),
+                None => return BifResult::Ok(err_tuple(heap, atoms, b"enotconn")),
+            };
+            let m = Self::make_sockaddr_map(heap, atoms, fam, port, path.as_slice());
+            return BifResult::Ok(ok_tuple(heap, m));
+        }
+        if (args.len() == 1 || args.len() == 3) && bytes_eq(f, b"connect") {
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            if args.len() == 1 { return BifResult::Ok(Term::Atom(ATOM_OK)); }
+            let (fam, target_port, target_path) = Self::extract_sockaddr(heap, atoms, args[2]);
+            let mut li: Option<usize> = None;
+            let mut k: usize = 0;
+            while k < self.socks.len() {
+                if self.socks[k].alive && self.socks[k].listening {
+                    if fam == 2 {
+                        if bytes_eq(self.socks[k].local_path.as_slice(), target_path.as_slice()) { li = Some(k); break; }
+                    } else if self.socks[k].local_port == target_port {
+                        li = Some(k); break;
+                    }
+                }
+                k += 1;
+            }
+            let lidx = match li { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"econnrefused")) };
+            let cid = self.socks[si].id;
+            if self.socks[si].local_port == 0 && fam != 2 {
+                let cp = self.alloc_port(0);
+                self.socks[si].local_port = cp;
+            }
+            let sid = self.alloc_sock_id();
+            let lfam = self.socks[lidx].family;
+            let lport = self.socks[lidx].local_port;
+            let lpath = copy_bytes(self.socks[lidx].local_path.as_slice());
+            self.socks[si].peer_id = sid;
+            self.socks.push(PrimSock {
+                id: sid,
+                alive: true,
+                family: lfam,
+                is_dgram: false,
+                local_port: lport,
+                local_path: lpath,
+                listening: false,
+                peer_id: cid,
+                pending_accepts: Vec::new(),
+                rx_buf: Vec::new(),
+                dgram_rx: Vec::new(),
+            });
+            self.socks[lidx].pending_accepts.push(sid);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"accept") {
+            let li = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            if self.socks[li].pending_accepts.is_empty() {
+                return BifResult::Ok(err_tuple(heap, atoms, b"eagain"));
+            }
+            let sid = self.socks[li].pending_accepts.remove(0);
+            return BifResult::Ok(ok_tuple(heap, Term::Ref(sid)));
+        }
+        if args.len() == 4 && bytes_eq(f, b"send") {
+            // prim_socket:send(SockRef, Bin, Flags, Handle)
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[1], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            let pid = self.socks[si].peer_id;
+            let mut k: usize = 0;
+            while k < self.socks.len() {
+                if self.socks[k].alive && self.socks[k].id == pid {
+                    let mut j: usize = 0;
+                    while j < data.len() { self.socks[k].rx_buf.push(data[j]); j += 1; }
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                k += 1;
+            }
+            return BifResult::Ok(err_tuple(heap, atoms, b"enotconn"));
+        }
+        if (args.len() == 4 || args.len() == 5) && bytes_eq(f, b"sendto") {
+            // prim_socket:sendto(SockRef, Data, To, Flags [, Handle])
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[1], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            let (_fam, port, _path) = Self::extract_sockaddr(heap, atoms, args[2]);
+            let src_port = self.socks[si].local_port;
+            let mut k: usize = 0;
+            while k < self.socks.len() {
+                if self.socks[k].alive && self.socks[k].is_dgram && self.socks[k].local_port == port {
+                    self.socks[k].dgram_rx.push(LoopUdpPacket { src_port, data });
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                k += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 4 && bytes_eq(f, b"recv") {
+            // prim_socket:recv(SockRef, Length, Flags, Handle)
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let req = match args[1] { Term::Small(n) if n > 0 => n as usize, _ => 0 };
+            if self.socks[si].rx_buf.is_empty() {
+                return BifResult::Ok(err_tuple(heap, atoms, b"closed"));
+            }
+            let take = if req == 0 || req >= self.socks[si].rx_buf.len() { self.socks[si].rx_buf.len() } else { req };
+            let mut out = Vec::new();
+            let mut rem = Vec::new();
+            let mut k: usize = 0;
+            while k < take { out.push(self.socks[si].rx_buf[k]); k += 1; }
+            while k < self.socks[si].rx_buf.len() { rem.push(self.socks[si].rx_buf[k]); k += 1; }
+            self.socks[si].rx_buf = rem;
+            let bin = heap.alloc_binary(out);
+            return BifResult::Ok(ok_tuple(heap, bin));
+        }
+        if args.len() == 4 && bytes_eq(f, b"recvfrom") {
+            let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            if self.socks[si].dgram_rx.is_empty() {
+                return BifResult::Ok(err_tuple(heap, atoms, b"eagain"));
+            }
+            let pkt = self.socks[si].dgram_rx.remove(0);
+            let fam = self.socks[si].family;
+            let src_map = Self::make_sockaddr_map(heap, atoms, fam, pkt.src_port, b"");
+            let bin = heap.alloc_binary(pkt.data);
+            let mut pair = Vec::new();
+            pair.push(src_map);
+            pair.push(bin);
+            let pt = heap.alloc_tuple(pair);
+            return BifResult::Ok(ok_tuple(heap, pt));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"close") || bytes_eq(f, b"finalize_close")) {
+            if let Some(si) = self.find_sock(args[0]) {
+                self.socks[si].alive = false;
+                self.socks[si].rx_buf.clear();
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"shutdown") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 3 && (bytes_eq(f, b"setopt") || bytes_eq(f, b"setopt_native")) {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 2 || args.len() == 3) && (bytes_eq(f, b"getopt") || bytes_eq(f, b"getopt_native")) {
+            return BifResult::Ok(ok_tuple(heap, Term::Atom(ATOM_FALSE)));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"info") {
+            let mut inner: Vec<(Term, Term)> = Vec::new();
+            let kn = Term::Atom(atoms.intern(b"name"));
+            let vn = Term::Atom(atoms.intern(b"poll"));
+            map_put_sorted(heap, atoms, &mut inner, kn, vn);
+            let bm = heap.alloc_map(inner);
+            let mut outer: Vec<(Term, Term)> = Vec::new();
+            let kb = Term::Atom(atoms.intern(b"io_backend"));
+            map_put_sorted(heap, atoms, &mut outer, kb, bm);
+            return BifResult::Ok(heap.alloc_map(outer));
+        }
+        if args.len() == 1 && bytes_eq(f, b"p_get") {
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        BifResult::NotFound
+    }
+
+    /// Dispatches in-VM loopback `prim_inet:*` (backing unmodified `inet_tcp`, `inet_udp`,
+    /// `inet6_tcp`, `inet6_udp`, `local_tcp`, `local_udp`, `erl_reply`).
+    pub fn dispatch_prim_inet(
+        &mut self,
+        host_io: &mut HostIo,
+        heap: &mut Heap,
+        atoms: &mut AtomTable,
+        f: &[u8],
+        args: &[Term],
+    ) -> BifResult {
+        if args.len() == 2 && bytes_eq(f, b"is_sockopt_val") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 1 && bytes_eq(f, b"is_open") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"open") {
+            // prim_inet:open(Protocol, Family, Type [, Opts])
+            let is_udp = match args[0] {
+                Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"udp"),
+                _ => false,
+            };
+            let id = host_io.next_id;
+            host_io.next_id += 1;
+            if is_udp {
+                host_io.udp_socks.push(LoopUdpSock {
+                    id,
+                    alive: true,
+                    port: 0,
+                    binary_mode: true,
+                    rx_queue: Vec::new(),
+                });
+            } else {
+                host_io.tcp_streams.push(LoopTcpStream {
+                    id,
+                    peer_id: 0,
+                    alive: true,
+                    local_port: 0,
+                    binary_mode: true,
+                    rx_buf: Vec::new(),
+                });
+            }
+            return BifResult::Ok(ok_tuple(heap, Term::Port(id)));
+        }
+        if args.len() == 3 && bytes_eq(f, b"bind") {
+            // prim_inet:bind(S, IP, Port)
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let req = match args[2] { Term::Small(p) if p >= 0 => p as u16, _ => 0 };
+            let port = if req != 0 { req } else {
+                let p = host_io.next_ephemeral_port;
+                host_io.next_ephemeral_port = if p >= 60000 { 40000 } else { p + 1 };
+                p
+            };
+            let mut i: usize = 0;
+            while i < host_io.udp_socks.len() {
+                if host_io.udp_socks[i].alive && host_io.udp_socks[i].id == id {
+                    host_io.udp_socks[i].port = port;
+                    return BifResult::Ok(ok_tuple(heap, Term::Small(port as i64)));
+                }
+                i += 1;
+            }
+            i = 0;
+            while i < host_io.tcp_streams.len() {
+                if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
+                    host_io.tcp_streams[i].local_port = port;
+                    return BifResult::Ok(ok_tuple(heap, Term::Small(port as i64)));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(err_tuple(heap, atoms, b"closed"));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"listen") {
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let mut port: u16 = 0;
+            let mut bin_mode = true;
+            let mut i: usize = 0;
+            while i < host_io.tcp_streams.len() {
+                if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
+                    port = host_io.tcp_streams[i].local_port;
+                    bin_mode = host_io.tcp_streams[i].binary_mode;
+                    host_io.tcp_streams[i].alive = false;
+                    break;
+                }
+                i += 1;
+            }
+            if port == 0 {
+                port = host_io.next_ephemeral_port;
+                host_io.next_ephemeral_port = if port >= 60000 { 40000 } else { port + 1 };
+            }
+            host_io.tcp_listeners.push(LoopTcpListener {
+                id,
+                alive: true,
+                port,
+                binary_mode: bin_mode,
+                pending_accepts: Vec::new(),
+            });
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"connect") {
+            // prim_inet:connect(S, IP, Port [, Timeout])
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let target_port = match args[2] { Term::Small(p) if p >= 0 => p as u16, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let mut li: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < host_io.tcp_listeners.len() {
+                if host_io.tcp_listeners[i].alive && host_io.tcp_listeners[i].port == target_port {
+                    li = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let lidx = match li { Some(idx) => idx, None => return BifResult::Ok(err_tuple(heap, atoms, b"econnrefused")) };
+            let sid = host_io.next_id;
+            host_io.next_id += 1;
+            let lbin = host_io.tcp_listeners[lidx].binary_mode;
+            let mut ci: Option<usize> = None;
+            i = 0;
+            while i < host_io.tcp_streams.len() {
+                if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
+                    ci = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(cidx) = ci {
+                host_io.tcp_streams[cidx].peer_id = sid;
+            }
+            host_io.tcp_streams.push(LoopTcpStream {
+                id: sid,
+                peer_id: id,
+                alive: true,
+                local_port: target_port,
+                binary_mode: lbin,
+                rx_buf: Vec::new(),
+            });
+            host_io.tcp_listeners[lidx].pending_accepts.push(sid);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"accept") {
+            let sub = [args[0]];
+            return host_io.dispatch_gen_tcp(heap, atoms, b"accept", &sub);
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"send") {
+            let sub = [args[0], args[1]];
+            return host_io.dispatch_gen_tcp(heap, atoms, b"send", &sub);
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"recv") {
+            let sub = [args[0], args[1]];
+            return host_io.dispatch_gen_tcp(heap, atoms, b"recv", &sub);
+        }
+        if args.len() == 4 && bytes_eq(f, b"sendto") {
+            // OTP prim_inet:sendto(S, {IP, Port}, AncData, Data) OR (S, IP, Port, Data)
+            let unpacked = match args[1] {
+                Term::Boxed(ti) => match heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((ip, port)) = unpacked {
+                let fwd = [args[0], ip, port, args[3]];
+                return host_io.dispatch_gen_udp(heap, atoms, b"send", &fwd);
+            }
+            return host_io.dispatch_gen_udp(heap, atoms, b"send", args);
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"recvfrom") {
+            let sub = [args[0], args[1]];
+            return host_io.dispatch_gen_udp(heap, atoms, b"recv", &sub);
+        }
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            return host_io.dispatch_gen_tcp(heap, atoms, b"close", args);
+        }
+        if args.len() == 2 && bytes_eq(f, b"shutdown") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"setopts") {
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+            if let Some(opts) = list_to_vec(heap, args[1]) {
+                let mut i: usize = 0;
+                while i < opts.len() {
+                    if let Term::Atom(a) = opts[i] {
+                        let s = atoms.get_bytes(a);
+                        let set_bin = if bytes_eq(s, b"binary") { Some(true) } else if bytes_eq(s, b"list") { Some(false) } else { None };
+                        if let Some(bm) = set_bin {
+                            let mut k: usize = 0;
+                            while k < host_io.tcp_streams.len() {
+                                if host_io.tcp_streams[k].alive && host_io.tcp_streams[k].id == id { host_io.tcp_streams[k].binary_mode = bm; }
+                                k += 1;
+                            }
+                            k = 0;
+                            while k < host_io.tcp_listeners.len() {
+                                if host_io.tcp_listeners[k].alive && host_io.tcp_listeners[k].id == id { host_io.tcp_listeners[k].binary_mode = bm; }
+                                k += 1;
+                            }
+                            k = 0;
+                            while k < host_io.udp_socks.len() {
+                                if host_io.udp_socks[k].alive && host_io.udp_socks[k].id == id { host_io.udp_socks[k].binary_mode = bm; }
+                                k += 1;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"getopts") {
+            return BifResult::Ok(ok_tuple(heap, Term::Nil));
+        }
+        if args.len() == 1 && bytes_eq(f, b"sockname") {
+            return host_io.dispatch_inet_port(heap, atoms, b"sockname", args);
+        }
+        if args.len() == 1 && bytes_eq(f, b"peername") {
+            return host_io.dispatch_inet_port(heap, atoms, b"sockname", args);
+        }
+        if args.len() == 1 && bytes_eq(f, b"gethostname") {
+            let h = read_host_hostname();
+            return BifResult::Ok(ok_tuple(heap, bytes_to_charlist(heap, h.as_slice())));
+        }
+        if args.len() == 1 && bytes_eq(f, b"getiflist") {
+            let ifs = read_host_if_names();
+            let mut items: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < ifs.len() {
+                items.push(bytes_to_charlist(heap, ifs[i].1.as_slice()));
+                i += 1;
+            }
+            return BifResult::Ok(ok_tuple(heap, heap.alloc_list_from_slice(items.as_slice())));
+        }
+        if args.len() == 2 && bytes_eq(f, b"unrecv") {
+            let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[1], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            let mut i: usize = 0;
+            while i < host_io.tcp_streams.len() {
+                if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
+                    let mut k: usize = 0;
+                    while k < host_io.tcp_streams[i].rx_buf.len() {
+                        data.push(host_io.tcp_streams[i].rx_buf[k]);
+                        k += 1;
+                    }
+                    host_io.tcp_streams[i].rx_buf = data;
+                    break;
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    // ── 3. In-VM Loopback Virtual Node Table ────────────────────────────────
+
+    pub fn ensure_vnode(&mut self, name: AtomId, cookie: AtomId) -> usize {
+        let mut i: usize = 0;
+        while i < self.vnodes.len() {
+            if self.vnodes[i].name == name {
+                self.vnodes[i].alive = true;
+                return i;
+            }
+            i += 1;
+        }
+        let idx = self.vnodes.len();
+        self.vnodes.push(VirtualNode { name, cookie, alive: true, reg: Vec::new() });
+        idx
+    }
+
+    pub fn vnode_register(&mut self, node: AtomId, cookie: AtomId, reg_name: AtomId, pid: u64) {
+        let idx = self.ensure_vnode(node, cookie);
+        let mut i: usize = 0;
+        while i < self.vnodes[idx].reg.len() {
+            if self.vnodes[idx].reg[i].0 == reg_name {
+                self.vnodes[idx].reg[i].1 = pid;
+                return;
+            }
+            i += 1;
+        }
+        self.vnodes[idx].reg.push((reg_name, pid));
+    }
+
+    pub fn vnode_whereis(&self, node: AtomId, reg_name: AtomId) -> Option<u64> {
+        let mut i: usize = 0;
+        while i < self.vnodes.len() {
+            if self.vnodes[i].alive && self.vnodes[i].name == node {
+                let mut k: usize = 0;
+                while k < self.vnodes[i].reg.len() {
+                    if self.vnodes[i].reg[k].0 == reg_name {
+                        return Some(self.vnodes[i].reg[k].1);
+                    }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn connected_nodes(&self, self_node: AtomId) -> Vec<AtomId> {
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < self.vnodes.len() {
+            if self.vnodes[i].alive && self.vnodes[i].name != self_node {
+                out.push(self.vnodes[i].name);
+            }
+            i += 1;
+        }
+        out
+    }
+}

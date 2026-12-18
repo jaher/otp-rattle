@@ -242,6 +242,41 @@ fn decode_ext_tag(
             env: Vec::new(),
         }));
     }
+    if tag == 88 || tag == 103 {
+        // NEW_PID_EXT (88) / PID_EXT (103): node atom + id(4) + serial(4) + creation(4 or 1)
+        let _node = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let id = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
+        let serial = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
+        if tag == 88 {
+            let _cre = match read_u32_be(buf, pos) { Some(v) => v, None => return None };
+        } else {
+            if *pos >= buf.len() { return None; }
+            *pos += 1;
+        }
+        return Some(Term::Pid((serial << 32) | id));
+    }
+    if tag == 120 {
+        // V4_PORT_EXT (120): node atom + id(8) + creation(4)
+        let _node = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let id = match read_u64_be(buf, pos) { Some(v) => v, None => return None };
+        let _cre = match read_u32_be(buf, pos) { Some(v) => v, None => return None };
+        return Some(Term::Port(id));
+    }
+    if tag == 90 {
+        // NEWER_REFERENCE_EXT (90): len(2) + node + creation(4) + len*u32
+        let len = (match read_u16_be(buf, pos) { Some(v) => v, None => return None }) as usize;
+        let _node = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let _cre = match read_u32_be(buf, pos) { Some(v) => v, None => return None };
+        let mut r0: u64 = 0;
+        let mut r1: u64 = 0;
+        let mut i: usize = 0;
+        while i < len {
+            let w = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
+            if i == 0 { r0 = w; } else if i == 1 { r1 = w; }
+            i += 1;
+        }
+        return Some(Term::Ref((r1 << 32) | r0));
+    }
     None
 }
 

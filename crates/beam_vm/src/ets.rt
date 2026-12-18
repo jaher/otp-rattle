@@ -527,6 +527,33 @@ enum MsExprKind {
 }
 
 fn ms_eval_expr(heap: &mut Heap, atoms: &AtomTable, expr: Term, row: Term, binds: &[(usize, Term)]) -> Term {
+    if let Term::Atom(a) = expr {
+        if bytes_eq(atoms.get_bytes(a), b"$$") {
+            let mut sorted: Vec<(usize, Term)> = Vec::new();
+            let mut i: usize = 0;
+            while i < binds.len() {
+                if binds[i].0 > 0 && binds[i].0 < 999 {
+                    sorted.push(binds[i]);
+                }
+                i += 1;
+            }
+            let mut k: usize = 1;
+            while k < sorted.len() {
+                let mut j = k;
+                while j > 0 && sorted[j].0 < sorted[j - 1].0 {
+                    let tmp = sorted[j];
+                    sorted[j] = sorted[j - 1];
+                    sorted[j - 1] = tmp;
+                    j -= 1;
+                }
+                k += 1;
+            }
+            let mut vals: Vec<Term> = Vec::new();
+            let mut m: usize = 0;
+            while m < sorted.len() { vals.push(sorted[m].1); m += 1; }
+            return heap.alloc_list_from_slice(vals.as_slice());
+        }
+    }
     if let Some(vid) = parse_ms_var(atoms, expr) {
         if vid == 999 { return row; }
         if let Some(v) = lookup_bind(binds, vid) { return v; }
@@ -677,8 +704,15 @@ impl EtsManager {
         kind: EtsType,
         keypos: usize,
     ) -> Option<u64> {
-        if named && self.find_by_name(name).is_some() {
-            return None;
+        if named {
+            if let Some(ei) = self.find_by_name(name) {
+                if self.tables[ei].owner == 0 && self.tables[ei].rows.is_empty() {
+                    // Reclaim empty kernel boot placeholder table (e.g. `ac_tab`)
+                    self.tables[ei].alive = false;
+                } else {
+                    return None;
+                }
+            }
         }
         let tid = self.next_tid;
         self.next_tid += 1;

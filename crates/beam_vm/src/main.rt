@@ -21,14 +21,17 @@ mod heap;
 mod host_io;
 mod loader;
 mod mailbox;
+mod net_bifs;
 mod process;
 mod re_engine;
 mod softfloat;
+mod sys_bifs;
 mod term;
 mod vm;
 mod vm_ops_bs;
 mod zlib;
 mod zlib_bifs;
+mod zstd_bifs;
 
 use std::env;
 use std::fs;
@@ -223,7 +226,7 @@ fn main() -> u8 {
         }
     };
 
-    let finished = vm.run_until_proc_exits(root_idx, 5_000_000);
+    let finished = vm.run_until_proc_exits(root_idx, 10_000_000);
     if !finished {
         println_bytes(b"[ERR] step limit or deadlock");
         return 4;

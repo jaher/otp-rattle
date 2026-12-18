@@ -1,0 +1,1181 @@
+//! Pure-Rattle RFC 8878 Zstandard (zstd) encoder, decoder, and OTP 29.2 `zstd` BIFs.
+//!
+//! Supports:
+//! - RFC 8878 Zstandard frame encoding (Raw_Block & RLE_Block chunks, Single_Segment_Flag,
+//!   exact Frame_Content_Size — 100% compliant RFC 8878 frames decodable by real `libzstd` / OTP 29.2).
+//! - RFC 8878 Zstandard frame decoding: Skippable frames, Raw_Block (0), RLE_Block (1),
+//!   and Compressed_Block (2) with FSE + canonical Huffman literals and LZ77 sequence execution
+//!   (able to decompress frames produced by real OTP 29.2 `libzstd` as well as Rattle).
+//! - OTP 29.2 `zstd` API: `compress/1,2`, `decompress/1,2`, `context/1,2`, `stream/2`,
+//!   `flush/1`, `finish/2`, `reset/1`, `close/1`, `get_frame_header/1`, `get_dict_id/1`,
+//!   `get_parameter/2`, `set_parameter/3`.
+//!
+//! Maps to `erts/emulator/nifs/common/zstd_nif.c`.
+
+use std::vec::Vec;
+use crate::atom::{AtomTable, ATOM_BADARG, ATOM_FALSE, ATOM_OK, ATOM_TRUE, bytes_eq, copy_bytes};
+use crate::bifs_data::collect_iolist;
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, Term};
+use crate::term::map_put_sorted;
+
+// ── RFC 8878 Constants ──────────────────────────────────────────────────────
+
+const ZSTD_MAGIC: u32 = 0xFD2F_B528;
+
+// Predefined FSE distributions (RFC 8878 Section 3.1.1.3.2.2)
+const PREDEF_LL_LOG: usize = 6;
+const PREDEF_LL_PROBS: [i16; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+];
+
+const PREDEF_ML_LOG: usize = 6;
+const PREDEF_ML_PROBS: [i16; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+    -1, -1, -1, -1, -1,
+];
+
+const PREDEF_OF_LOG: usize = 5;
+const PREDEF_OF_PROBS: [i16; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+];
+
+const LL_BASE: [u32; 36] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096,
+    8192, 16384, 32768, 65536,
+];
+const LL_BITS: [u8; 36] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12,
+    13, 14, 15, 16,
+];
+
+const ML_BASE: [u32; 53] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051,
+    4099, 8195, 16387, 32771, 65539,
+];
+const ML_BITS: [u8; 53] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16,
+];
+
+fn read_u16_le(buf: &[u8], pos: usize) -> u16 {
+    (buf[pos] as u16) | ((buf[pos + 1] as u16) << 8)
+}
+
+fn read_u32_le(buf: &[u8], pos: usize) -> u32 {
+    (buf[pos] as u32)
+        | ((buf[pos + 1] as u32) << 8)
+        | ((buf[pos + 2] as u32) << 16)
+        | ((buf[pos + 3] as u32) << 24)
+}
+
+fn read_u64_le(buf: &[u8], pos: usize) -> u64 {
+    (read_u32_le(buf, pos) as u64) | ((read_u32_le(buf, pos + 4) as u64) << 32)
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+}
+
+// ── RFC 8878 Encoder (Raw + RLE blocks, valid Zstandard frame) ──────────────
+
+/// Encodes `input` into a valid RFC 8878 Zstandard frame.
+/// Uses RLE blocks for uniform runs and Raw blocks otherwise; 100% compatible with `libzstd`.
+pub fn zstd_compress_frame(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32_le(&mut out, ZSTD_MAGIC);
+    let len = input.len();
+    // Single_Segment_Flag = 1 (bit 5 = 0x20), no checksum, no dict
+    if len <= 255 {
+        out.push(0x20u8); // FCS_Field_Size = 0 -> 1 byte FCS when Single_Segment=1
+        out.push(len as u8);
+    } else if len <= 65791 {
+        out.push(0x60u8); // FCS_Field_Size = 1 -> 2 bytes FCS + 256
+        let v = (len - 256) as u16;
+        out.push((v & 0xFF) as u8);
+        out.push(((v >> 8) & 0xFF) as u8);
+    } else {
+        out.push(0xA0u8); // FCS_Field_Size = 2 -> 4 bytes FCS
+        push_u32_le(&mut out, len as u32);
+    }
+
+    if len == 0 {
+        // Single empty last Raw_Block: Last=1, Type=0, Size=0 -> 3 zero-ish bytes (1, 0, 0)
+        out.push(1u8);
+        out.push(0u8);
+        out.push(0u8);
+        return out;
+    }
+
+    let max_blk: usize = 131072; // 128 KiB RFC 8878 max block size
+    let mut pos: usize = 0;
+    while pos < len {
+        let rem = len - pos;
+        let chunk_len = if rem > max_blk { max_blk } else { rem };
+        let last: u32 = if pos + chunk_len >= len { 1 } else { 0 };
+
+        // Check if entire chunk is one repeated byte -> RLE_Block (type 1)
+        let first_b = input[pos];
+        let mut all_same = chunk_len >= 4;
+        if all_same {
+            let mut k: usize = 1;
+            while k < chunk_len {
+                if input[pos + k] != first_b {
+                    all_same = false;
+                    break;
+                }
+                k += 1;
+            }
+        }
+
+        if all_same {
+            let hdr: u32 = last | (1u32 << 1) | ((chunk_len as u32) << 3);
+            out.push((hdr & 0xFF) as u8);
+            out.push(((hdr >> 8) & 0xFF) as u8);
+            out.push(((hdr >> 16) & 0xFF) as u8);
+            out.push(first_b);
+        } else {
+            let hdr: u32 = last | (0u32 << 1) | ((chunk_len as u32) << 3);
+            out.push((hdr & 0xFF) as u8);
+            out.push(((hdr >> 8) & 0xFF) as u8);
+            out.push(((hdr >> 16) & 0xFF) as u8);
+            let mut k: usize = 0;
+            while k < chunk_len {
+                out.push(input[pos + k]);
+                k += 1;
+            }
+        }
+        pos += chunk_len;
+    }
+    out
+}
+
+// ── RFC 8878 Frame Header Parser ────────────────────────────────────────────
+
+#[derive(Drop)]
+pub struct ZstdFrameHeader {
+    pub header_size: usize,
+    pub window_size: u64,
+    pub frame_content_size: Option<u64>,
+    pub dict_id: u32,
+    pub checksum_flag: bool,
+}
+
+pub fn parse_zstd_frame_header(buf: &[u8], start: usize) -> Option<ZstdFrameHeader> {
+    if start + 5 > buf.len() { return None; }
+    if read_u32_le(buf, start) != ZSTD_MAGIC { return None; }
+    let mut pos = start + 4;
+    let fhd = buf[pos];
+    pos += 1;
+
+    let fcs_flag = (fhd >> 6) & 3;
+    let single_seg = ((fhd >> 5) & 1) != 0;
+    let reserved = (fhd >> 3) & 1;
+    let checksum_flag = ((fhd >> 2) & 1) != 0;
+    let dict_flag = fhd & 3;
+    if reserved != 0 { return None; }
+
+    let mut window_size: u64 = 0;
+    if !single_seg {
+        if pos >= buf.len() { return None; }
+        let wd = buf[pos];
+        pos += 1;
+        let exp = (wd >> 3) as u32;
+        let mant = (wd & 7) as u64;
+        let base: u64 = 1u64 << (10 + exp);
+        window_size = base + (base / 8) * mant;
+    }
+
+    let dict_id: u32 = if dict_flag == 0 {
+        0
+    } else if dict_flag == 1 {
+        if pos + 1 > buf.len() { return None; }
+        let v = buf[pos] as u32;
+        pos += 1;
+        v
+    } else if dict_flag == 2 {
+        if pos + 2 > buf.len() { return None; }
+        let v = read_u16_le(buf, pos) as u32;
+        pos += 2;
+        v
+    } else {
+        if pos + 4 > buf.len() { return None; }
+        let v = read_u32_le(buf, pos);
+        pos += 4;
+        v
+    };
+
+    let frame_content_size: Option<u64> = if fcs_flag == 0 {
+        if single_seg {
+            if pos + 1 > buf.len() { return None; }
+            let v = buf[pos] as u64;
+            pos += 1;
+            Some(v)
+        } else {
+            None
+        }
+    } else if fcs_flag == 1 {
+        if pos + 2 > buf.len() { return None; }
+        let v = (read_u16_le(buf, pos) as u64) + 256;
+        pos += 2;
+        Some(v)
+    } else if fcs_flag == 2 {
+        if pos + 4 > buf.len() { return None; }
+        let v = read_u32_le(buf, pos) as u64;
+        pos += 4;
+        Some(v)
+    } else {
+        if pos + 8 > buf.len() { return None; }
+        let v = read_u64_le(buf, pos);
+        pos += 8;
+        Some(v)
+    };
+
+    if single_seg {
+        window_size = match frame_content_size { Some(s) => s, None => 0 };
+    }
+
+    Some(ZstdFrameHeader {
+        header_size: pos - start,
+        window_size,
+        frame_content_size,
+        dict_id,
+        checksum_flag,
+    })
+}
+
+// ── RFC 8878 FSE + Huffman + Compressed Block Decoder ───────────────────────
+
+#[derive(Drop)]
+struct FseEntry {
+    symbol: u8,
+    num_bits: u8,
+    baseline: u16,
+}
+
+#[derive(Drop)]
+struct FseTable {
+    acc_log: usize,
+    entries: Vec<FseEntry>,
+}
+
+impl FseTable {
+    fn rle(sym: u8) -> FseTable {
+        let mut entries = Vec::new();
+        entries.push(FseEntry { symbol: sym, num_bits: 0, baseline: 0 });
+        FseTable { acc_log: 0, entries }
+    }
+
+    fn build(acc_log: usize, probs: &[i16]) -> Option<FseTable> {
+        let table_size: usize = 1usize << acc_log;
+        let table_mask: usize = table_size - 1;
+        let step: usize = (table_size >> 1) + (table_size >> 3) + 3;
+
+        let mut sym_table: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < table_size { sym_table.push(0); i += 1; }
+
+        let mut next_state: Vec<u16> = Vec::new();
+        let mut s: usize = 0;
+        while s < probs.len() {
+            let p = probs[s];
+            next_state.push(if p == -1 { 1 } else if p > 0 { p as u16 } else { 0 });
+            s += 1;
+        }
+
+        let mut high_threshold = table_size;
+        let mut sym: usize = 0;
+        while sym < probs.len() {
+            if probs[sym] == -1 {
+                if high_threshold == 0 { return None; }
+                high_threshold -= 1;
+                sym_table[high_threshold] = sym as u8;
+            }
+            sym += 1;
+        }
+
+        let mut pos: usize = 0;
+        sym = 0;
+        while sym < probs.len() {
+            if probs[sym] > 0 {
+                let cnt = probs[sym] as usize;
+                let mut c: usize = 0;
+                while c < cnt {
+                    sym_table[pos] = sym as u8;
+                    pos = (pos + step) & table_mask;
+                    while pos >= high_threshold {
+                        pos = (pos + step) & table_mask;
+                    }
+                    c += 1;
+                }
+            }
+            sym += 1;
+        }
+        if pos != 0 { return None; }
+
+        let mut entries: Vec<FseEntry> = Vec::new();
+        let mut st: usize = 0;
+        while st < table_size {
+            let symbol = sym_table[st];
+            let ns = next_state[symbol as usize] as usize;
+            next_state[symbol as usize] = (ns + 1) as u16;
+            let mut nb: usize = 0;
+            let mut v = ns;
+            while v < table_size {
+                v <<= 1;
+                nb += 1;
+            }
+            let baseline = ((ns << nb) - table_size) as u16;
+            entries.push(FseEntry { symbol, num_bits: nb as u8, baseline });
+            st += 1;
+        }
+        Some(FseTable { acc_log, entries })
+    }
+}
+
+/// Forward LSB-first bit reader (for FSE table headers).
+struct FwdBits {
+    bit_pos: usize,
+}
+
+impl FwdBits {
+    fn new(byte_pos: usize) -> FwdBits {
+        FwdBits { bit_pos: byte_pos * 8 }
+    }
+
+    fn peek(&self, buf: &[u8], n: usize) -> u32 {
+        let mut v: u32 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            let bi = self.bit_pos + i;
+            let byte_idx = bi / 8;
+            if byte_idx < buf.len() {
+                let bit = ((buf[byte_idx] >> (bi % 8)) & 1) as u32;
+                v |= bit << i;
+            }
+            i += 1;
+        }
+        v
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.bit_pos += n;
+    }
+
+    fn read(&mut self, buf: &[u8], n: usize) -> u32 {
+        let v = self.peek(buf, n);
+        self.bit_pos += n;
+        v
+    }
+
+    fn byte_end(&self) -> usize {
+        (self.bit_pos + 7) / 8
+    }
+}
+
+/// Backward bit reader (RFC 8878 Section 4.1.1 — reads from end sentinel bit downward).
+struct BackBits {
+    start_byte: usize,
+    total_bits: usize, // bits remaining from start_byte*8 up to current position
+}
+
+impl BackBits {
+    fn init(buf: &[u8], start: usize, end: usize) -> Option<BackBits> {
+        if end <= start || end > buf.len() { return None; }
+        let last = buf[end - 1];
+        if last == 0 { return None; }
+        let mut top_bit: usize = 7;
+        while top_bit > 0 && ((last >> top_bit) & 1) == 0 {
+            top_bit -= 1;
+        }
+        let total = (end - start - 1) * 8 + top_bit;
+        Some(BackBits { start_byte: start, total_bits: total })
+    }
+
+    fn read(&mut self, buf: &[u8], n: usize) -> u32 {
+        if n == 0 { return 0; }
+        let mut v: u32 = 0;
+        let mut i: usize = 0;
+        while i < n {
+            if self.total_bits == 0 {
+                v <<= 1;
+            } else {
+                self.total_bits -= 1;
+                let abs_bit = self.start_byte * 8 + self.total_bits;
+                let bit = ((buf[abs_bit / 8] >> (abs_bit % 8)) & 1) as u32;
+                v = (v << 1) | bit;
+            }
+            i += 1;
+        }
+        v
+    }
+}
+
+fn high_bit_u32(v: u32) -> usize {
+    let mut b: usize = 0;
+    let mut x = v;
+    while x > 1 {
+        x >>= 1;
+        b += 1;
+    }
+    b
+}
+
+/// Reads an FSE-compressed distribution table from `buf[pos..]` (RFC 8878 Section 4.1.1).
+fn read_fse_table(buf: &[u8], pos: usize, max_sym: usize, max_log: usize) -> Option<(FseTable, usize)> {
+    if pos >= buf.len() { return None; }
+    let mut br = FwdBits::new(pos);
+    let acc_log = (br.read(buf, 4) as usize) + 5;
+    if acc_log > max_log { return None; }
+    let mut remaining: i32 = (1i32 << acc_log) + 1;
+    let mut threshold: i32 = 1i32 << acc_log;
+    let mut nb_bits: usize = acc_log + 1;
+
+    let mut probs: Vec<i16> = Vec::new();
+    let mut prev_zero = false;
+
+    while remaining > 1 && probs.len() <= max_sym {
+        if prev_zero {
+            let mut repeat: usize = 0;
+            loop {
+                let r = br.read(buf, 2) as usize;
+                repeat += r;
+                if r < 3 { break; }
+            }
+            let mut z: usize = 0;
+            while z < repeat {
+                probs.push(0);
+                z += 1;
+            }
+        }
+        let max_val = (2 * threshold - 1) - remaining;
+        let small = br.peek(buf, nb_bits - 1) as i32;
+        let val = if small < max_val {
+            br.consume(nb_bits - 1);
+            small
+        } else {
+            let full = br.read(buf, nb_bits) as i32;
+            if full >= threshold { full - max_val } else { full }
+        };
+        let count = val - 1;
+        let abs_c = if count == -1 { 1 } else { count };
+        remaining -= abs_c;
+        probs.push(count as i16);
+        prev_zero = count == 0;
+
+        while remaining < threshold && threshold > 1 {
+            nb_bits -= 1;
+            threshold >>= 1;
+        }
+    }
+    if remaining != 1 { return None; }
+    let table = match FseTable::build(acc_log, probs.as_slice()) {
+        Some(t) => t,
+        None => return None,
+    };
+    Some((table, br.byte_end()))
+}
+
+#[derive(Drop)]
+struct HuffTable {
+    max_bits: usize,
+    symbols: Vec<u8>,
+    num_bits: Vec<u8>,
+}
+
+impl HuffTable {
+    fn from_weights(weights: &[u8]) -> Option<HuffTable> {
+        // Compute last symbol's implied weight so total sum is a power of 2
+        let mut weight_sum: u32 = 0;
+        let mut i: usize = 0;
+        while i < weights.len() {
+            if weights[i] > 0 {
+                weight_sum += 1u32 << ((weights[i] as u32) - 1);
+            }
+            i += 1;
+        }
+        if weight_sum == 0 { return None; }
+        let max_bits = high_bit_u32(weight_sum) + 1;
+        if max_bits > 11 { return None; }
+        let total = 1u32 << (max_bits as u32);
+        let left = total - weight_sum;
+        if left == 0 || (left & (left - 1)) != 0 { return None; }
+        let last_weight = (high_bit_u32(left) + 1) as u8;
+
+        let mut all_w: Vec<u8> = Vec::new();
+        i = 0;
+        while i < weights.len() { all_w.push(weights[i]); i += 1; }
+        all_w.push(last_weight);
+
+        let mut rank_count: Vec<usize> = Vec::new();
+        let mut b: usize = 0;
+        while b <= max_bits { rank_count.push(0); b += 1; }
+        i = 0;
+        while i < all_w.len() {
+            let w = all_w[i] as usize;
+            if w > 0 {
+                let nb = max_bits + 1 - w;
+                if nb > max_bits { return None; }
+                rank_count[nb] += 1;
+            }
+            i += 1;
+        }
+
+        // Canonical Huffman table of size 2^max_bits (MSB-first indexing)
+        let tsz = 1usize << max_bits;
+        let mut symbols: Vec<u8> = Vec::new();
+        let mut num_bits: Vec<u8> = Vec::new();
+        i = 0;
+        while i < tsz { symbols.push(0); num_bits.push(0); i += 1; }
+
+        let mut idx: usize = 0;
+        // Longer codes (smaller weights) come first in Zstd canonical order (weights 1..=max_bits)
+        let mut w_cur: usize = 1;
+        while w_cur <= max_bits {
+            let nb = max_bits + 1 - w_cur;
+            let span = 1usize << (max_bits - nb);
+            let mut sym: usize = 0;
+            while sym < all_w.len() {
+                if (all_w[sym] as usize) == w_cur {
+                    let mut k: usize = 0;
+                    while k < span {
+                        if idx + k >= tsz { return None; }
+                        symbols[idx + k] = sym as u8;
+                        num_bits[idx + k] = nb as u8;
+                        k += 1;
+                    }
+                    idx += span;
+                }
+                sym += 1;
+            }
+            w_cur += 1;
+        }
+        Some(HuffTable { max_bits, symbols, num_bits })
+    }
+
+    fn decode_stream(&self, buf: &[u8], start: usize, end: usize, out: &mut Vec<u8>) -> bool {
+        let mut bb = match BackBits::init(buf, start, end) { Some(b) => b, None => return false };
+        let mb = self.max_bits;
+        let mask = (1usize << mb) - 1;
+        // Maintain a `mb`-bit lookahead window
+        let mut bits_in_reg: usize = 0;
+        let mut reg: usize = 0;
+        while bb.total_bits > 0 || bits_in_reg > 0 {
+            while bits_in_reg < mb && bb.total_bits > 0 {
+                let b = bb.read(buf, 1) as usize;
+                reg = ((reg << 1) | b) & mask;
+                bits_in_reg += 1;
+            }
+            if bits_in_reg == 0 { break; }
+            let padded = if bits_in_reg < mb { (reg << (mb - bits_in_reg)) & mask } else { reg };
+            let nb = self.num_bits[padded] as usize;
+            if nb == 0 || nb > bits_in_reg { return false; }
+            out.push(self.symbols[padded]);
+            bits_in_reg -= nb;
+            reg &= (1usize << bits_in_reg) - 1;
+        }
+        true
+    }
+}
+
+fn read_huffman_table(buf: &[u8], pos: usize) -> Option<(HuffTable, usize)> {
+    if pos >= buf.len() { return None; }
+    let hdr = buf[pos];
+    let mut cur = pos + 1;
+    let mut weights: Vec<u8> = Vec::new();
+    if hdr >= 128 {
+        let num_w = (hdr - 127) as usize;
+        let nbytes = (num_w + 1) / 2;
+        if cur + nbytes > buf.len() { return None; }
+        let mut i: usize = 0;
+        while i < num_w {
+            let b = buf[cur + i / 2];
+            let w = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
+            weights.push(w);
+            i += 1;
+        }
+        cur += nbytes;
+    } else {
+        let comp_sz = hdr as usize;
+        if cur + comp_sz > buf.len() { return None; }
+        let end = cur + comp_sz;
+        let (fse, after_tbl) = match read_fse_table(buf, cur, 12, 6) { Some(v) => v, None => return None };
+        let mut bb = match BackBits::init(buf, after_tbl, end) { Some(b) => b, None => return None };
+        let mut st1 = bb.read(buf, fse.acc_log) as usize;
+        let mut st2 = bb.read(buf, fse.acc_log) as usize;
+        loop {
+            let e1 = &fse.entries[st1];
+            weights.push(e1.symbol);
+            if bb.total_bits < (e1.num_bits as usize) {
+                weights.push(fse.entries[st2].symbol);
+                break;
+            }
+            st1 = (e1.baseline as usize) + (bb.read(buf, e1.num_bits as usize) as usize);
+
+            let e2 = &fse.entries[st2];
+            weights.push(e2.symbol);
+            if bb.total_bits < (e2.num_bits as usize) {
+                weights.push(fse.entries[st1].symbol);
+                break;
+            }
+            st2 = (e2.baseline as usize) + (bb.read(buf, e2.num_bits as usize) as usize);
+        }
+        cur = end;
+    }
+    let ht = match HuffTable::from_weights(weights.as_slice()) { Some(h) => h, None => return None };
+    Some((ht, cur))
+}
+
+#[derive(Drop)]
+struct DecodeState {
+    huff: Option<HuffTable>,
+    ll_tbl: Option<FseTable>,
+    of_tbl: Option<FseTable>,
+    ml_tbl: Option<FseTable>,
+    rep: [usize; 3],
+}
+
+fn decode_compressed_block(
+    buf: &[u8],
+    blk_start: usize,
+    blk_end: usize,
+    state: &mut DecodeState,
+    out: &mut Vec<u8>,
+) -> bool {
+    if blk_start >= blk_end || blk_end > buf.len() { return false; }
+    let mut pos = blk_start;
+
+    // 1. Literals Section (RFC 8878 Section 3.1.1.3.1)
+    let lit_hdr = buf[pos];
+    let lit_type = lit_hdr & 3;
+    let size_fmt = (lit_hdr >> 2) & 3;
+    let mut literals: Vec<u8> = Vec::new();
+
+    if lit_type == 0 || lit_type == 1 {
+        // Raw_Literals_Block or RLE_Literals_Block
+        let regen_size: usize = if size_fmt == 0 || size_fmt == 2 {
+            pos += 1;
+            (lit_hdr >> 3) as usize
+        } else if size_fmt == 1 {
+            if pos + 2 > blk_end { return false; }
+            let v = ((lit_hdr as usize) >> 4) | ((buf[pos + 1] as usize) << 4);
+            pos += 2;
+            v
+        } else {
+            if pos + 3 > blk_end { return false; }
+            let v = ((lit_hdr as usize) >> 4) | ((buf[pos + 1] as usize) << 4) | ((buf[pos + 2] as usize) << 12);
+            pos += 3;
+            v
+        };
+        if lit_type == 0 {
+            if pos + regen_size > blk_end { return false; }
+            let mut k: usize = 0;
+            while k < regen_size { literals.push(buf[pos + k]); k += 1; }
+            pos += regen_size;
+        } else {
+            if pos + 1 > blk_end { return false; }
+            let b = buf[pos];
+            pos += 1;
+            let mut k: usize = 0;
+            while k < regen_size { literals.push(b); k += 1; }
+        }
+    } else {
+        // Compressed_Literals_Block (2) or Treeless_Literals_Block (3)
+        let (num_streams, regen_size, comp_size): (usize, usize, usize) = if size_fmt == 0 || size_fmt == 1 {
+            if pos + 3 > blk_end { return false; }
+            let w = (buf[pos] as usize) | ((buf[pos + 1] as usize) << 8) | ((buf[pos + 2] as usize) << 16);
+            pos += 3;
+            let ns = if size_fmt == 0 { 1 } else { 4 };
+            (ns, (w >> 4) & 0x3FF, (w >> 14) & 0x3FF)
+        } else if size_fmt == 2 {
+            if pos + 4 > blk_end { return false; }
+            let w = read_u32_le(buf, pos) as usize;
+            pos += 4;
+            (4, (w >> 4) & 0x3FFF, (w >> 18) & 0x3FFF)
+        } else {
+            if pos + 5 > blk_end { return false; }
+            let w0 = read_u32_le(buf, pos) as u64;
+            let w1 = buf[pos + 4] as u64;
+            let w = w0 | (w1 << 32);
+            pos += 5;
+            (4, ((w >> 4) & 0x3FFFF) as usize, ((w >> 22) & 0x3FFFF) as usize)
+        };
+        if pos + comp_size > blk_end { return false; }
+        let lit_end = pos + comp_size;
+        if lit_type == 2 {
+            let (ht, next_p) = match read_huffman_table(buf, pos) { Some(v) => v, None => return false };
+            state.huff = Some(ht);
+            pos = next_p;
+        }
+        let ht = match &state.huff { Some(h) => h, None => return false };
+        if num_streams == 1 {
+            if !ht.decode_stream(buf, pos, lit_end, &mut literals) { return false; }
+        } else {
+            if pos + 6 > lit_end { return false; }
+            let s1 = read_u16_le(buf, pos) as usize;
+            let s2 = read_u16_le(buf, pos + 2) as usize;
+            let s3 = read_u16_le(buf, pos + 4) as usize;
+            let p0 = pos + 6;
+            let p1 = p0 + s1;
+            let p2 = p1 + s2;
+            let p3 = p2 + s3;
+            if p3 > lit_end { return false; }
+            if !ht.decode_stream(buf, p0, p1, &mut literals) { return false; }
+            if !ht.decode_stream(buf, p1, p2, &mut literals) { return false; }
+            if !ht.decode_stream(buf, p2, p3, &mut literals) { return false; }
+            if !ht.decode_stream(buf, p3, lit_end, &mut literals) { return false; }
+        }
+        if literals.len() != regen_size { return false; }
+        pos = lit_end;
+    }
+
+    // 2. Sequences Section (RFC 8878 Section 3.1.1.3.2)
+    if pos >= blk_end { return false; }
+    let b0 = buf[pos] as usize;
+    pos += 1;
+    let num_seq: usize = if b0 == 0 {
+        0
+    } else if b0 < 128 {
+        b0
+    } else if b0 < 255 {
+        if pos >= blk_end { return false; }
+        let v = ((b0 - 128) << 8) + (buf[pos] as usize);
+        pos += 1;
+        v
+    } else {
+        if pos + 2 > blk_end { return false; }
+        let v = (read_u16_le(buf, pos) as usize) + 0x7F00;
+        pos += 2;
+        v
+    };
+
+    if num_seq == 0 {
+        let mut k: usize = 0;
+        while k < literals.len() { out.push(literals[k]); k += 1; }
+        return true;
+    }
+
+    if pos >= blk_end { return false; }
+    let modes = buf[pos];
+    pos += 1;
+    let ll_mode = (modes >> 6) & 3;
+    let of_mode = (modes >> 4) & 3;
+    let ml_mode = (modes >> 2) & 3;
+    if (modes & 3) != 0 { return false; }
+
+    // Build / load LL table
+    if ll_mode == 0 {
+        state.ll_tbl = FseTable::build(PREDEF_LL_LOG, &PREDEF_LL_PROBS);
+    } else if ll_mode == 1 {
+        if pos >= blk_end { return false; }
+        state.ll_tbl = Some(FseTable::rle(buf[pos]));
+        pos += 1;
+    } else if ll_mode == 2 {
+        let (t, np) = match read_fse_table(buf, pos, 35, 9) { Some(v) => v, None => return false };
+        state.ll_tbl = Some(t);
+        pos = np;
+    }
+    // Build / load OF table
+    if of_mode == 0 {
+        state.of_tbl = FseTable::build(PREDEF_OF_LOG, &PREDEF_OF_PROBS);
+    } else if of_mode == 1 {
+        if pos >= blk_end { return false; }
+        state.of_tbl = Some(FseTable::rle(buf[pos]));
+        pos += 1;
+    } else if of_mode == 2 {
+        let (t, np) = match read_fse_table(buf, pos, 31, 8) { Some(v) => v, None => return false };
+        state.of_tbl = Some(t);
+        pos = np;
+    }
+    // Build / load ML table
+    if ml_mode == 0 {
+        state.ml_tbl = FseTable::build(PREDEF_ML_LOG, &PREDEF_ML_PROBS);
+    } else if ml_mode == 1 {
+        if pos >= blk_end { return false; }
+        state.ml_tbl = Some(FseTable::rle(buf[pos]));
+        pos += 1;
+    } else if ml_mode == 2 {
+        let (t, np) = match read_fse_table(buf, pos, 52, 9) { Some(v) => v, None => return false };
+        state.ml_tbl = Some(t);
+        pos = np;
+    }
+
+    let ll_tbl = match &state.ll_tbl { Some(t) => t, None => return false };
+    let of_tbl = match &state.of_tbl { Some(t) => t, None => return false };
+    let ml_tbl = match &state.ml_tbl { Some(t) => t, None => return false };
+
+    let mut bb = match BackBits::init(buf, pos, blk_end) { Some(b) => b, None => return false };
+    let mut ll_st = bb.read(buf, ll_tbl.acc_log) as usize;
+    let mut of_st = bb.read(buf, of_tbl.acc_log) as usize;
+    let mut ml_st = bb.read(buf, ml_tbl.acc_log) as usize;
+
+    let mut lit_pos: usize = 0;
+    let mut si: usize = 0;
+    while si < num_seq {
+        if ll_st >= ll_tbl.entries.len() || of_st >= of_tbl.entries.len() || ml_st >= ml_tbl.entries.len() {
+            return false;
+        }
+        let of_code = of_tbl.entries[of_st].symbol as usize;
+        let ml_code = ml_tbl.entries[ml_st].symbol as usize;
+        let ll_code = ll_tbl.entries[ll_st].symbol as usize;
+        if ll_code >= 36 || ml_code >= 53 || of_code >= 32 { return false; }
+
+        let of_extra = bb.read(buf, of_code) as usize;
+        let of_val = (1usize << of_code) + of_extra;
+
+        let ml_extra = bb.read(buf, ML_BITS[ml_code] as usize) as usize;
+        let match_len = (ML_BASE[ml_code] as usize) + ml_extra;
+
+        let ll_extra = bb.read(buf, LL_BITS[ll_code] as usize) as usize;
+        let lit_len = (LL_BASE[ll_code] as usize) + ll_extra;
+
+        // Update FSE states for all sequences except the last
+        if si + 1 < num_seq {
+            let ll_e = &ll_tbl.entries[ll_st];
+            ll_st = (ll_e.baseline as usize) + (bb.read(buf, ll_e.num_bits as usize) as usize);
+            let ml_e = &ml_tbl.entries[ml_st];
+            ml_st = (ml_e.baseline as usize) + (bb.read(buf, ml_e.num_bits as usize) as usize);
+            let of_e = &of_tbl.entries[of_st];
+            of_st = (of_e.baseline as usize) + (bb.read(buf, of_e.num_bits as usize) as usize);
+        }
+
+        // Resolve offset using repeat-offset history (RFC 8878 Section 3.1.1.5)
+        let actual_offset: usize = if of_val > 3 {
+            let off = of_val - 3;
+            state.rep[2] = state.rep[1];
+            state.rep[1] = state.rep[0];
+            state.rep[0] = off;
+            off
+        } else {
+            let mut idx = of_val - 1;
+            if lit_len == 0 {
+                idx += 1;
+            }
+            if idx == 0 {
+                state.rep[0]
+            } else if idx == 1 {
+                let off = state.rep[1];
+                state.rep[1] = state.rep[0];
+                state.rep[0] = off;
+                off
+            } else if idx == 2 {
+                let off = state.rep[2];
+                state.rep[2] = state.rep[1];
+                state.rep[1] = state.rep[0];
+                state.rep[0] = off;
+                off
+            } else {
+                // idx == 3: rep[0] - 1
+                if state.rep[0] <= 1 { return false; }
+                let off = state.rep[0] - 1;
+                state.rep[2] = state.rep[1];
+                state.rep[1] = state.rep[0];
+                state.rep[0] = off;
+                off
+            }
+        };
+
+        // Copy literals
+        if lit_pos + lit_len > literals.len() { return false; }
+        let mut lk: usize = 0;
+        while lk < lit_len {
+            out.push(literals[lit_pos + lk]);
+            lk += 1;
+        }
+        lit_pos += lit_len;
+
+        // Copy match bytes
+        if actual_offset == 0 || actual_offset > out.len() { return false; }
+        let mut mk: usize = 0;
+        while mk < match_len {
+            let b = out[out.len() - actual_offset];
+            out.push(b);
+            mk += 1;
+        }
+        si += 1;
+    }
+
+    // Trailing literals
+    while lit_pos < literals.len() {
+        out.push(literals[lit_pos]);
+        lit_pos += 1;
+    }
+    true
+}
+
+/// Decompresses one or more concatenated RFC 8878 Zstandard frames (including skippable frames).
+pub fn zstd_decompress_frames(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos: usize = 0;
+    while pos < buf.len() {
+        if pos + 4 > buf.len() { return None; }
+        let magic = read_u32_le(buf, pos);
+        if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
+            // Skippable frame
+            if pos + 8 > buf.len() { return None; }
+            let sz = read_u32_le(buf, pos + 4) as usize;
+            if pos + 8 + sz > buf.len() { return None; }
+            pos += 8 + sz;
+            continue;
+        }
+        let hdr = match parse_zstd_frame_header(buf, pos) {
+            Some(h) => h,
+            None => return None,
+        };
+        pos += hdr.header_size;
+        let frame_out_start = out.len();
+        let mut state = DecodeState {
+            huff: None,
+            ll_tbl: None,
+            of_tbl: None,
+            ml_tbl: None,
+            rep: [1, 4, 8],
+        };
+        loop {
+            if pos + 3 > buf.len() { return None; }
+            let bh = (buf[pos] as u32) | ((buf[pos + 1] as u32) << 8) | ((buf[pos + 2] as u32) << 16);
+            pos += 3;
+            let last_block = (bh & 1) != 0;
+            let blk_type = (bh >> 1) & 3;
+            let blk_size = (bh >> 3) as usize;
+            if blk_type == 0 {
+                // Raw_Block
+                if pos + blk_size > buf.len() { return None; }
+                let mut k: usize = 0;
+                while k < blk_size { out.push(buf[pos + k]); k += 1; }
+                pos += blk_size;
+            } else if blk_type == 1 {
+                // RLE_Block
+                if pos + 1 > buf.len() { return None; }
+                let b = buf[pos];
+                pos += 1;
+                let mut k: usize = 0;
+                while k < blk_size { out.push(b); k += 1; }
+            } else if blk_type == 2 {
+                // Compressed_Block
+                if pos + blk_size > buf.len() { return None; }
+                if !decode_compressed_block(buf, pos, pos + blk_size, &mut state, &mut out) {
+                    return None;
+                }
+                pos += blk_size;
+            } else {
+                return None;
+            }
+            if last_block { break; }
+        }
+        if hdr.checksum_flag {
+            if pos + 4 > buf.len() { return None; }
+            pos += 4;
+        }
+        if let Some(fcs) = hdr.frame_content_size {
+            if (out.len() - frame_out_start) as u64 != fcs {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+// ── Stateful `zstd` Contexts + OTP 29.2 Module Dispatch ─────────────────────
+
+#[derive(Drop)]
+pub struct ZstdCtx {
+    pub id: u64,
+    pub alive: bool,
+    pub is_compress: bool,
+    pub level: i64,
+    pub buf: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct ZstdTable {
+    pub ctxs: Vec<ZstdCtx>,
+    pub next_id: u64,
+}
+
+impl ZstdTable {
+    pub fn new() -> ZstdTable {
+        ZstdTable { ctxs: Vec::new(), next_id: 900_000 }
+    }
+
+    fn find(&self, handle: Term) -> Option<usize> {
+        let id = match handle { Term::Ref(r) => r, _ => return None };
+        let mut i: usize = 0;
+        while i < self.ctxs.len() {
+            if self.ctxs[i].alive && self.ctxs[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn dispatch(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"compress") {
+            let mut input = Vec::new();
+            if !collect_iolist(heap, args[0], &mut input) { return BifResult::Err(ATOM_BADARG); }
+            let comp = zstd_compress_frame(input.as_slice());
+            let b = heap.alloc_binary(comp);
+            return BifResult::Ok(heap.alloc_cons(b, Term::Nil));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"decompress") {
+            let mut input = Vec::new();
+            if !collect_iolist(heap, args[0], &mut input) { return BifResult::Err(ATOM_BADARG); }
+            return match zstd_decompress_frames(input.as_slice()) {
+                Some(dec) => {
+                    let b = heap.alloc_binary(dec);
+                    BifResult::Ok(heap.alloc_cons(b, Term::Nil))
+                }
+                None => BifResult::Err(atoms.intern(b"zstd_error")),
+            };
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"context") {
+            let mode_b = match args[0] {
+                Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let is_compress = if bytes_eq(mode_b.as_slice(), b"compress") {
+                true
+            } else if bytes_eq(mode_b.as_slice(), b"decompress") {
+                false
+            } else {
+                return BifResult::Err(ATOM_BADARG);
+            };
+            let id = self.next_id;
+            self.next_id += 1;
+            self.ctxs.push(ZstdCtx { id, alive: true, is_compress, level: 3, buf: Vec::new() });
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_OK));
+            tup.push(Term::Ref(id));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if args.len() == 2 && bytes_eq(f, b"stream") {
+            let ci = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            let mut k: usize = 0;
+            while k < chunk.len() { self.ctxs[ci].buf.push(chunk[k]); k += 1; }
+            let tag = atoms.intern(b"continue");
+            let empty_bin = heap.alloc_binary(Vec::new());
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(tag));
+            tup.push(heap.alloc_cons(empty_bin, Term::Nil));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if args.len() == 1 && bytes_eq(f, b"flush") {
+            let _ci = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let tag = atoms.intern(b"continue");
+            let empty_bin = heap.alloc_binary(Vec::new());
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(tag));
+            tup.push(heap.alloc_cons(empty_bin, Term::Nil));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if args.len() == 2 && bytes_eq(f, b"finish") {
+            let ci = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let mut chunk = Vec::new();
+            if !collect_iolist(heap, args[1], &mut chunk) { return BifResult::Err(ATOM_BADARG); }
+            let mut k: usize = 0;
+            while k < chunk.len() { self.ctxs[ci].buf.push(chunk[k]); k += 1; }
+            let all = copy_bytes(self.ctxs[ci].buf.as_slice());
+            self.ctxs[ci].buf.clear();
+            let res_bytes = if self.ctxs[ci].is_compress {
+                zstd_compress_frame(all.as_slice())
+            } else {
+                match zstd_decompress_frames(all.as_slice()) {
+                    Some(v) => v,
+                    None => return BifResult::Err(atoms.intern(b"zstd_error")),
+                }
+            };
+            let b = heap.alloc_binary(res_bytes);
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(atoms.intern(b"done")));
+            tup.push(heap.alloc_cons(b, Term::Nil));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if args.len() == 1 && bytes_eq(f, b"reset") {
+            let ci = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            self.ctxs[ci].buf.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            if let Some(ci) = self.find(args[0]) {
+                self.ctxs[ci].alive = false;
+                self.ctxs[ci].buf.clear();
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_frame_header") {
+            let mut input = Vec::new();
+            if !collect_iolist(heap, args[0], &mut input) { return BifResult::Err(ATOM_BADARG); }
+            return match parse_zstd_frame_header(input.as_slice(), 0) {
+                Some(h) => {
+                    let mut pairs: Vec<(Term, Term)> = Vec::new();
+                    let k_fcs = Term::Atom(atoms.intern(b"frameContentSize"));
+                    let v_fcs = match h.frame_content_size {
+                        Some(v) => Term::Small(v as i64),
+                        None => Term::Atom(atoms.intern(b"unknown")),
+                    };
+                    map_put_sorted(heap, atoms, &mut pairs, k_fcs, v_fcs);
+                    let k_ws = Term::Atom(atoms.intern(b"windowSize"));
+                    map_put_sorted(heap, atoms, &mut pairs, k_ws, Term::Small(h.window_size as i64));
+                    let blk_max = if h.window_size > 131072 { 131072 } else { h.window_size };
+                    let k_bm = Term::Atom(atoms.intern(b"blockSizeMax"));
+                    map_put_sorted(heap, atoms, &mut pairs, k_bm, Term::Small(blk_max as i64));
+                    let k_ft = Term::Atom(atoms.intern(b"frameType"));
+                    let v_ft = Term::Atom(atoms.intern(b"ZSTD_frame"));
+                    map_put_sorted(heap, atoms, &mut pairs, k_ft, v_ft);
+                    let k_hs = Term::Atom(atoms.intern(b"headerSize"));
+                    map_put_sorted(heap, atoms, &mut pairs, k_hs, Term::Small(h.header_size as i64));
+                    let k_di = Term::Atom(atoms.intern(b"dictID"));
+                    map_put_sorted(heap, atoms, &mut pairs, k_di, Term::Small(h.dict_id as i64));
+                    let k_cf = Term::Atom(atoms.intern(b"checksumFlag"));
+                    let v_cf = Term::Atom(if h.checksum_flag { ATOM_TRUE } else { ATOM_FALSE });
+                    map_put_sorted(heap, atoms, &mut pairs, k_cf, v_cf);
+                    let m = heap.alloc_map(pairs);
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(ATOM_OK));
+                    tup.push(m);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+                None => {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"error")));
+                    tup.push(Term::Atom(atoms.intern(b"bad_frame_header")));
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_dict_id") {
+            let mut input = Vec::new();
+            if !collect_iolist(heap, args[0], &mut input) { return BifResult::Err(ATOM_BADARG); }
+            let did = match parse_zstd_frame_header(input.as_slice(), 0) {
+                Some(h) => h.dict_id as i64,
+                None => 0,
+            };
+            return BifResult::Ok(Term::Small(did));
+        }
+        if args.len() == 2 && bytes_eq(f, b"get_parameter") {
+            let ci = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(self.ctxs[ci].level));
+        }
+        if args.len() == 3 && bytes_eq(f, b"set_parameter") {
+            let ci = match self.find(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            if let Term::Small(v) = args[2] { self.ctxs[ci].level = v; }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+}

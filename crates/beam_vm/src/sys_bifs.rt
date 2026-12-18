@@ -1,0 +1,591 @@
+//! Phase G: Pure-Rattle ERTS System BIFs:
+//! - OTP 29 native `records` (`create/4`, `get/2`, `update/4`, `get_module/1`,
+//!   `get_name/1`, `is_exported/1`, `get_field_names/1`, `get_definition/2`)
+//! - `prim_tty` terminal/Unicode width & ANSI info subset (backing unmodified `io_ansi` & `prim_tty`)
+//! - `seq_trace` per-process sequential trace tokens (`seq_trace/2`, `seq_trace_info/1`, `seq_trace_print/1,2`)
+//! - `trace` session management (`trace_session_create/3`, `trace_session_destroy/1`, `trace/4`, `trace_info/3`, `trace_pattern/4`, `system_monitor/3`)
+//! - `crypto:strong_rand_range/1` & `erts_internal:mc_iterator/mc_refill`
+//!
+//! Maps to `erts/emulator/beam/erl_record.c`, `erl_bif_trace.c`, `erts/emulator/nifs/unix/unix_prim_tty.c`.
+
+use std::vec::Vec;
+use crate::atom::{
+    AtomId, AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, NativeRecordObj, Term};
+use crate::process::Process;
+use crate::term::map_put_sorted;
+
+// ── 1. OTP 29 Native `records` BIFs ─────────────────────────────────────────
+
+pub fn dispatch_records(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 4 && bytes_eq(f, b"create") {
+        let mod_a = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let name_a = match args[1] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut fields: Vec<(AtomId, Term)> = Vec::new();
+        if let Some(items) = list_to_vec(heap, args[2]) {
+            let mut i: usize = 0;
+            while i < items.len() {
+                match items[i] {
+                    Term::Boxed(ti) => match heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                            Term::Atom(fa) => fields.push((fa, es[1])),
+                            _ => return BifResult::Err(ATOM_BADARG),
+                        },
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+                i += 1;
+            }
+        } else {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let mut is_exported = false;
+        if let Term::Boxed(mi) = args[3] {
+            if let Some(HeapObj::Map(pairs)) = heap.get(mi) {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if let Term::Atom(ka) = pairs[i].0 {
+                        if bytes_eq(atoms.get_bytes(ka), b"is_exported") {
+                            if let Term::Atom(va) = pairs[i].1 {
+                                is_exported = va == ATOM_TRUE;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let nr = heap.alloc(HeapObj::NativeRecord(NativeRecordObj {
+            module: mod_a,
+            name: name_a,
+            is_exported,
+            fields,
+        }));
+        return BifResult::Ok(nr);
+    }
+    if args.len() == 2 && bytes_eq(f, b"get") {
+        let field_a = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let idx = match args[1] { Term::Boxed(i) => i, _ => return BifResult::Err(ATOM_BADARG) };
+        if let Some(HeapObj::NativeRecord(nr)) = heap.get(idx) {
+            let mut i: usize = 0;
+            while i < nr.fields.len() {
+                if nr.fields[i].0 == field_a {
+                    return BifResult::Ok(nr.fields[i].1);
+                }
+                i += 1;
+            }
+            return BifResult::Err(atoms.intern(b"badfield"));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 4 && bytes_eq(f, b"update") {
+        let rec_idx = match args[0] { Term::Boxed(i) => i, _ => return BifResult::Err(ATOM_BADARG) };
+        let mod_a = match args[1] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let name_a = match args[2] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let (old_mod, old_name, old_exp, mut new_fields) = match heap.get(rec_idx) {
+            Some(HeapObj::NativeRecord(nr)) => {
+                let mut cp = Vec::new();
+                let mut i: usize = 0;
+                while i < nr.fields.len() { cp.push(nr.fields[i]); i += 1; }
+                (nr.module, nr.name, nr.is_exported, cp)
+            }
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if old_mod != mod_a || old_name != name_a {
+            return BifResult::Err(atoms.intern(b"badrecord"));
+        }
+        let upd_pairs: Vec<(Term, Term)> = match args[3] {
+            Term::Boxed(mi) => match heap.get(mi) {
+                Some(HeapObj::Map(ps)) => {
+                    let mut cp = Vec::new();
+                    let mut i: usize = 0;
+                    while i < ps.len() { cp.push(ps[i]); i += 1; }
+                    cp
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut u: usize = 0;
+        while u < upd_pairs.len() {
+            let fa = match upd_pairs[u].0 { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut found = false;
+            let mut j: usize = 0;
+            while j < new_fields.len() {
+                if new_fields[j].0 == fa {
+                    new_fields[j].1 = upd_pairs[u].1;
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !found { return BifResult::Err(atoms.intern(b"badfield")); }
+            u += 1;
+        }
+        let nr = heap.alloc(HeapObj::NativeRecord(NativeRecordObj {
+            module: old_mod,
+            name: old_name,
+            is_exported: old_exp,
+            fields: new_fields,
+        }));
+        return BifResult::Ok(nr);
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_module") {
+        let idx = match args[0] { Term::Boxed(i) => i, _ => return BifResult::Err(ATOM_BADARG) };
+        return match heap.get(idx) {
+            Some(HeapObj::NativeRecord(nr)) => BifResult::Ok(Term::Atom(nr.module)),
+            _ => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_name") {
+        let idx = match args[0] { Term::Boxed(i) => i, _ => return BifResult::Err(ATOM_BADARG) };
+        return match heap.get(idx) {
+            Some(HeapObj::NativeRecord(nr)) => BifResult::Ok(Term::Atom(nr.name)),
+            _ => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_exported") {
+        let idx = match args[0] { Term::Boxed(i) => i, _ => return BifResult::Err(ATOM_BADARG) };
+        return match heap.get(idx) {
+            Some(HeapObj::NativeRecord(nr)) => BifResult::Ok(Term::Atom(if nr.is_exported { ATOM_TRUE } else { ATOM_FALSE })),
+            _ => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_field_names") {
+        let idx = match args[0] { Term::Boxed(i) => i, _ => return BifResult::Err(ATOM_BADARG) };
+        let names: Vec<Term> = match heap.get(idx) {
+            Some(HeapObj::NativeRecord(nr)) => {
+                let mut v = Vec::new();
+                let mut i: usize = 0;
+                while i < nr.fields.len() { v.push(Term::Atom(nr.fields[i].0)); i += 1; }
+                v
+            }
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        return BifResult::Ok(heap.alloc_list_from_slice(names.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"get_definition") {
+        let mut t = Vec::new();
+        t.push(Term::Atom(ATOM_ERROR));
+        t.push(Term::Atom(atoms.intern(b"not_found")));
+        return BifResult::Ok(heap.alloc_tuple(t));
+    }
+    BifResult::NotFound
+}
+
+// ── 2. `prim_tty` In-VM Subset (Unlocks `io_ansi` & `prim_tty` helpers) ─────
+
+fn unicode_char_width(cp: i64) -> i64 {
+    if cp < 0 { return -1; }
+    if cp == 0 { return 0; }
+    if cp < 32 || (cp >= 0x7F && cp < 0xA0) { return -1; }
+    // Combining diacritical marks
+    if (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x200B && cp <= 0x200F) {
+        return 0;
+    }
+    // Wide CJK & fullwidth ranges
+    if (cp >= 0x1100 && cp <= 0x115F)
+        || (cp >= 0x2E80 && cp <= 0x9FFF)
+        || (cp >= 0xAC00 && cp <= 0xD7A3)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFE10 && cp <= 0xFE6F)
+        || (cp >= 0xFF00 && cp <= 0xFF60)
+        || (cp >= 0x1F300 && cp <= 0x1F9FF)
+    {
+        return 2;
+    }
+    1
+}
+
+pub fn dispatch_prim_tty(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"isatty") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.is_empty() && bytes_eq(f, b"sizeof_wchar") {
+        return BifResult::Ok(Term::Small(4));
+    }
+    if args.is_empty() && bytes_eq(f, b"tinfo") {
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let kb = Term::Atom(atoms.intern(b"bool"));
+        map_put_sorted(heap, atoms, &mut pairs, kb, Term::Nil);
+        let kn = Term::Atom(atoms.intern(b"num"));
+        map_put_sorted(heap, atoms, &mut pairs, kn, Term::Nil);
+        let ks = Term::Atom(atoms.intern(b"str"));
+        map_put_sorted(heap, atoms, &mut pairs, ks, Term::Nil);
+        return BifResult::Ok(heap.alloc_map(pairs));
+    }
+    if args.len() == 1 && bytes_eq(f, b"tigetflag") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 1 && bytes_eq(f, b"tigetnum") {
+        return BifResult::Ok(Term::Small(0));
+    }
+    if args.len() == 1 && bytes_eq(f, b"tigetstr") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 2 && bytes_eq(f, b"tputs") {
+        return BifResult::Ok(args[0]);
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"npwcwidth") {
+        let cp = match args[0] { Term::Small(c) => c, _ => return BifResult::Err(ATOM_BADARG) };
+        let w = unicode_char_width(cp);
+        return BifResult::Ok(Term::Small(if w < 0 { 0 } else { w }));
+    }
+    if args.len() == 1 && bytes_eq(f, b"wcswidth") {
+        if let Some(items) = list_to_vec(heap, args[0]) {
+            let mut total: i64 = 0;
+            let mut i: usize = 0;
+            while i < items.len() {
+                let cp = match items[i] { Term::Small(c) => c, _ => return BifResult::Err(ATOM_BADARG) };
+                let w = unicode_char_width(cp);
+                if w < 0 {
+                    let mut t = Vec::new();
+                    t.push(Term::Atom(ATOM_ERROR));
+                    t.push(Term::Atom(atoms.intern(b"not_printable")));
+                    return BifResult::Ok(heap.alloc_tuple(t));
+                }
+                total += w;
+                i += 1;
+            }
+            return BifResult::Ok(Term::Small(total));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 2 && bytes_eq(f, b"tty_is_open") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 1 && bytes_eq(f, b"output_mode") {
+        return BifResult::Ok(Term::Atom(atoms.intern(b"raw")));
+    }
+    if args.len() == 2 && bytes_eq(f, b"unicode") {
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    BifResult::NotFound
+}
+
+// ── 3. `seq_trace` BIFs (Per-Process Token) ─────────────────────────────────
+
+/// Token representation in OTP: `{Flags::i64, Label::Term, Serial::i64, From::Pid, LastCnt::i64}` or `[]`.
+fn ensure_seq_token(proc: &mut Process) -> (i64, Term, i64, Term, i64) {
+    if let Term::Boxed(idx) = proc.seq_trace_token {
+        if let Some(HeapObj::Tuple(es)) = proc.heap.get(idx) {
+            if es.len() == 5 {
+                let fl = match es[0] { Term::Small(v) => v, _ => 0 };
+                let lbl = es[1];
+                let ser = match es[2] { Term::Small(v) => v, _ => 0 };
+                let from = es[3];
+                let last = match es[4] { Term::Small(v) => v, _ => 0 };
+                return (fl, lbl, ser, from, last);
+            }
+        }
+    }
+    (0, Term::Small(0), 0, Term::Pid(proc.pid), 0)
+}
+
+fn store_seq_token(proc: &mut Process, fl: i64, lbl: Term, ser: i64, from: Term, last: i64) {
+    let mut tup = Vec::new();
+    tup.push(Term::Small(fl));
+    tup.push(lbl);
+    tup.push(Term::Small(ser));
+    tup.push(from);
+    tup.push(Term::Small(last));
+    proc.seq_trace_token = proc.heap.alloc_tuple(tup);
+}
+
+pub fn dispatch_seq_trace(
+    proc: &mut Process,
+    atoms: &mut AtomTable,
+    system_tracer: &mut Term,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 2 && bytes_eq(f, b"seq_trace") {
+        let comp = match args[0] {
+            Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let val = args[1];
+        if bytes_eq(comp.as_slice(), b"sequential_trace_token") {
+            let old = proc.seq_trace_token;
+            proc.seq_trace_token = val;
+            return BifResult::Ok(old);
+        }
+        if bytes_eq(comp.as_slice(), b"label") {
+            let (fl, old_lbl, ser, from, last) = ensure_seq_token(proc);
+            store_seq_token(proc, fl, val, ser, from, last);
+            return BifResult::Ok(old_lbl);
+        }
+        if bytes_eq(comp.as_slice(), b"serial") {
+            let (fl, lbl, old_ser, from, old_last) = ensure_seq_token(proc);
+            let (n_last, n_ser) = match val {
+                Term::Boxed(ti) => match proc.heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                        (Term::Small(a), Term::Small(b)) => (a, b),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            store_seq_token(proc, fl, lbl, n_ser, from, n_last);
+            let mut old_t = Vec::new();
+            old_t.push(Term::Small(old_last));
+            old_t.push(Term::Small(old_ser));
+            return BifResult::Ok(proc.heap.alloc_tuple(old_t));
+        }
+        let bit: i64 = if bytes_eq(comp.as_slice(), b"send") {
+            1
+        } else if bytes_eq(comp.as_slice(), b"receive") {
+            2
+        } else if bytes_eq(comp.as_slice(), b"print") {
+            4
+        } else if bytes_eq(comp.as_slice(), b"timestamp") {
+            8
+        } else if bytes_eq(comp.as_slice(), b"monotonic_timestamp") {
+            16
+        } else if bytes_eq(comp.as_slice(), b"strict_monotonic_timestamp") {
+            32
+        } else {
+            return BifResult::Err(ATOM_BADARG);
+        };
+        let on = match val {
+            Term::Atom(a) if a == ATOM_TRUE => true,
+            Term::Atom(a) if a == ATOM_FALSE => false,
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let (fl, lbl, ser, from, last) = ensure_seq_token(proc);
+        let old_on = (fl & bit) != 0;
+        let new_fl = if on { fl | bit } else { fl & !bit };
+        store_seq_token(proc, new_fl, lbl, ser, from, last);
+        return BifResult::Ok(Term::Atom(if old_on { ATOM_TRUE } else { ATOM_FALSE }));
+    }
+    if args.len() == 1 && bytes_eq(f, b"seq_trace_info") {
+        let comp = match args[0] {
+            Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if bytes_eq(comp.as_slice(), b"system_tracer") {
+            let mut t = Vec::new();
+            t.push(Term::Atom(atoms.intern(b"system_tracer")));
+            t.push(*system_tracer);
+            return BifResult::Ok(proc.heap.alloc_tuple(t));
+        }
+        if let Term::Nil = proc.seq_trace_token {
+            return BifResult::Ok(Term::Nil);
+        }
+        let (fl, lbl, ser, _from, last) = ensure_seq_token(proc);
+        if bytes_eq(comp.as_slice(), b"label") {
+            let mut t = Vec::new();
+            t.push(Term::Atom(atoms.intern(b"label")));
+            t.push(lbl);
+            return BifResult::Ok(proc.heap.alloc_tuple(t));
+        }
+        if bytes_eq(comp.as_slice(), b"serial") {
+            let mut pair = Vec::new();
+            pair.push(Term::Small(last));
+            pair.push(Term::Small(ser));
+            let pt = proc.heap.alloc_tuple(pair);
+            let mut t = Vec::new();
+            t.push(Term::Atom(atoms.intern(b"serial")));
+            t.push(pt);
+            return BifResult::Ok(proc.heap.alloc_tuple(t));
+        }
+        let bit: i64 = if bytes_eq(comp.as_slice(), b"send") {
+            1
+        } else if bytes_eq(comp.as_slice(), b"receive") {
+            2
+        } else if bytes_eq(comp.as_slice(), b"print") {
+            4
+        } else if bytes_eq(comp.as_slice(), b"timestamp") {
+            8
+        } else if bytes_eq(comp.as_slice(), b"monotonic_timestamp") {
+            16
+        } else if bytes_eq(comp.as_slice(), b"strict_monotonic_timestamp") {
+            32
+        } else {
+            return BifResult::Ok(Term::Nil);
+        };
+        let mut t = Vec::new();
+        t.push(args[0]);
+        t.push(Term::Atom(if (fl & bit) != 0 { ATOM_TRUE } else { ATOM_FALSE }));
+        return BifResult::Ok(proc.heap.alloc_tuple(t));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"seq_trace_print") {
+        let has = match proc.seq_trace_token { Term::Nil => false, _ => true };
+        return BifResult::Ok(Term::Atom(if has { ATOM_TRUE } else { ATOM_FALSE }));
+    }
+    BifResult::NotFound
+}
+
+// ── 4. `trace` Session Store ────────────────────────────────────────────────
+
+#[derive(Drop)]
+pub struct TraceSession {
+    pub id: u64,
+    pub name: AtomId,
+    pub tracer: Term,
+    pub alive: bool,
+    pub proc_flags: Vec<(u64, Vec<AtomId>)>,
+}
+
+#[derive(Drop)]
+pub struct TraceStore {
+    pub sessions: Vec<TraceSession>,
+    pub next_id: u64,
+}
+
+impl TraceStore {
+    pub fn new() -> TraceStore {
+        TraceStore { sessions: Vec::new(), next_id: 700_000 }
+    }
+
+    fn extract_session_id(&self, heap: &Heap, s: Term) -> Option<u64> {
+        match s {
+            Term::Ref(r) => Some(r),
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                    Term::Ref(r) => Some(r),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn find(&self, heap: &Heap, s: Term) -> Option<usize> {
+        let id = match self.extract_session_id(heap, s) { Some(v) => v, None => return None };
+        let mut i: usize = 0;
+        while i < self.sessions.len() {
+            if self.sessions[i].alive && self.sessions[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn dispatch_erts_trace(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 3 && bytes_eq(f, b"trace_session_create") {
+            let name = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+            let id = self.next_id;
+            self.next_id += 1;
+            self.sessions.push(TraceSession {
+                id,
+                name,
+                tracer: args[1],
+                alive: true,
+                proc_flags: Vec::new(),
+            });
+            let mut inner = Vec::new();
+            inner.push(Term::Atom(name));
+            inner.push(Term::Small(0));
+            let it = heap.alloc_tuple(inner);
+            let mut outer = Vec::new();
+            outer.push(Term::Ref(id));
+            outer.push(it);
+            return BifResult::Ok(heap.alloc_tuple(outer));
+        }
+        if args.len() == 1 && bytes_eq(f, b"trace_session_destroy") {
+            if let Some(si) = self.find(heap, args[0]) {
+                self.sessions[si].alive = false;
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        }
+        if args.len() == 4 && bytes_eq(f, b"trace") {
+            let si = match self.find(heap, args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let pid_id = match args[1] { Term::Pid(p) => p, _ => 0 };
+            let how = match args[2] { Term::Atom(a) => a == ATOM_TRUE, _ => return BifResult::Err(ATOM_BADARG) };
+            let flag_terms = match list_to_vec(heap, args[3]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut pos: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < self.sessions[si].proc_flags.len() {
+                if self.sessions[si].proc_flags[i].0 == pid_id { pos = Some(i); break; }
+                i += 1;
+            }
+            let pidx = match pos {
+                Some(p) => p,
+                None => {
+                    let p = self.sessions[si].proc_flags.len();
+                    self.sessions[si].proc_flags.push((pid_id, Vec::new()));
+                    p
+                }
+            };
+            let mut fi: usize = 0;
+            while fi < flag_terms.len() {
+                if let Term::Atom(fa) = flag_terms[fi] {
+                    if how {
+                        let mut exists = false;
+                        let mut k: usize = 0;
+                        while k < self.sessions[si].proc_flags[pidx].1.len() {
+                            if self.sessions[si].proc_flags[pidx].1[k] == fa { exists = true; break; }
+                            k += 1;
+                        }
+                        if !exists { self.sessions[si].proc_flags[pidx].1.push(fa); }
+                    } else {
+                        let mut k: usize = 0;
+                        while k < self.sessions[si].proc_flags[pidx].1.len() {
+                            if self.sessions[si].proc_flags[pidx].1[k] == fa {
+                                let _ = self.sessions[si].proc_flags[pidx].1.remove(k);
+                                break;
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+                fi += 1;
+            }
+            return BifResult::Ok(Term::Small(1));
+        }
+        if args.len() == 3 && bytes_eq(f, b"trace_info") {
+            let si = match self.find(heap, args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            let pid_id = match args[1] { Term::Pid(p) => p, _ => 0 };
+            let item_b = match args[2] {
+                Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            if bytes_eq(item_b.as_slice(), b"flags") {
+                let mut fl_terms: Vec<Term> = Vec::new();
+                let mut i: usize = 0;
+                while i < self.sessions[si].proc_flags.len() {
+                    if self.sessions[si].proc_flags[i].0 == pid_id {
+                        let mut k: usize = 0;
+                        while k < self.sessions[si].proc_flags[i].1.len() {
+                            fl_terms.push(Term::Atom(self.sessions[si].proc_flags[i].1[k]));
+                            k += 1;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                let fl_list = heap.alloc_list_from_slice(fl_terms.as_slice());
+                let mut t = Vec::new();
+                t.push(Term::Atom(atoms.intern(b"flags")));
+                t.push(fl_list);
+                return BifResult::Ok(heap.alloc_tuple(t));
+            }
+            if bytes_eq(item_b.as_slice(), b"tracer") {
+                let mut t = Vec::new();
+                t.push(Term::Atom(atoms.intern(b"tracer")));
+                t.push(self.sessions[si].tracer);
+                return BifResult::Ok(heap.alloc_tuple(t));
+            }
+            let mut t = Vec::new();
+            t.push(args[2]);
+            t.push(Term::Atom(ATOM_UNDEFINED));
+            return BifResult::Ok(heap.alloc_tuple(t));
+        }
+        if args.len() == 4 && bytes_eq(f, b"trace_pattern") {
+            let _si = match self.find(heap, args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(1));
+        }
+        if args.len() == 3 && bytes_eq(f, b"system_monitor") {
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        BifResult::NotFound
+    }
+}
