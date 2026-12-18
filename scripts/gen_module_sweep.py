@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Phase E Automated Completeness Sweep for Erlang/OTP 29.2 stdlib-8.1.3 (98 modules)
-and kernel-11.0.5 (104 modules) -> generates /workspace/OTP_29_2_MODULE_LEDGER.md.
+and kernel-11.0.5 (104 modules) -> generates <repo>/OTP_29_2_MODULE_LEDGER.md.
 
 Classifies every module strictly and honestly:
   - RUNS UNMODIFIED (DIFF-CHECKED) : Executed real unmodified OTP 29.2 .beam on
@@ -17,13 +17,24 @@ Classifies every module strictly and honestly:
 import glob
 import json
 import os
+import shutil
 import subprocess
 import sys
 
-STDLIB_EBIN = os.path.expanduser("~/mamba/envs/dev/lib/erlang/lib/stdlib-8.1.3/ebin")
-KERNEL_EBIN = os.path.expanduser("~/mamba/envs/dev/lib/erlang/lib/kernel-11.0.5/ebin")
-BEAM_BIN = "/workspace/build/beam_vm.x86_64"
-TEST_EBIN = "/workspace/beam_tests/ebin"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ERL = os.environ.get("ERL") or shutil.which("erl") or os.path.expanduser("~/mamba/envs/dev/bin/erl")
+
+def _erl_lib_ebin(app):
+    return subprocess.check_output(
+        [ERL, "-noshell", "-eval", f'io:format("~s", [code:lib_dir({app}, ebin)]), halt().'],
+        text=True,
+    ).strip()
+
+STDLIB_EBIN = os.environ.get("OTP_STDLIB_EBIN") or _erl_lib_ebin("stdlib")
+KERNEL_EBIN = os.environ.get("OTP_KERNEL_EBIN") or _erl_lib_ebin("kernel")
+BEAM_BIN = os.environ.get("BEAM_VM_BIN") or os.path.join(REPO_ROOT, "build", "beam_vm.x86_64")
+TEST_EBIN = os.environ.get("TEST_EBIN") or os.path.join(REPO_ROOT, "beam_tests", "ebin")
+DIFF_BEAM = os.path.join(REPO_ROOT, "scripts", "diff_beam.sh")
 
 # Map OTP module name -> phase_e_sweep probe function (if runtime-probed)
 PROBES = {
@@ -107,7 +118,7 @@ def inspect_beams_via_otp(ebin_dir):
     '''
     env = os.environ.copy()
     env["SWEEP_DIR"] = ebin_dir
-    out = subprocess.check_output(["erl", "-noshell", "-eval", erl_code], env=env, text=True)
+    out = subprocess.check_output([ERL, "-noshell", "-eval", erl_code], env=env, text=True)
     res = []
     for line in out.strip().splitlines():
         mod, exps, nif, port, dist = line.split("\t")
@@ -122,7 +133,7 @@ def inspect_beams_via_otp(ebin_dir):
 
 def run_probe(probe_fn):
     p = subprocess.run(
-        ["/workspace/scripts/diff_beam.sh", "phase_e_sweep", probe_fn],
+        [DIFF_BEAM, "phase_e_sweep", probe_fn],
         capture_output=True, text=True
     )
     out = (p.stdout + "\n" + p.stderr).strip()
@@ -224,7 +235,7 @@ def main():
     ]
 
     full = "\n".join(lines + summary + sections)
-    with open("/workspace/OTP_29_2_MODULE_LEDGER.md", "w") as f:
+    with open(os.path.join(REPO_ROOT, "OTP_29_2_MODULE_LEDGER.md"), "w") as f:
         f.write(full)
     print("\n".join(summary))
 

@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
 # Compiles `crates/beam_vm` (using full Rattle `std`) to an x86-64 Linux ELF binary
-# via native aarch64 `antt` + `reference/stage0/stage0.sh --unproved` (reusing cached `std-base`).
+# via native `antt` + `reference/stage0/stage0.sh --unproved` (reusing cached `std-base`).
 #
-# Usage:
-#   scripts/build_beam.sh
-#   qemu-x86_64 build/beam_vm.x86_64 [args...]
+# Optional environment overrides:
+#   RATTLE_DIR   - path to rattle/rattle checkout (default: <repo>/rattle/rattle)
+#   ANTT         - path to antt binary (default: antt in PATH or <repo>/rattle/antt/target/release/antt)
+#   BEAM_VM_BIN  - output ELF path (default: <repo>/build/beam_vm.x86_64)
+#   WORK_BASE    - cached stage0 std-base dir (default: <repo>/.stage0-work/std-base)
+#   JOBS         - parallelism (default: 12)
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RATTLE_DIR="$ROOT/rattle/rattle"
-export ANTT="${ANTT:-$(command -v antt || echo "$ROOT/rattle/antt/target/release/antt")}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RATTLE_DIR="${RATTLE_DIR:-$ROOT/rattle/rattle}"
+if [[ -z "${ANTT:-}" ]]; then
+    ANTT="$(command -v antt || true)"
+    if [[ -z "$ANTT" && -x "$ROOT/rattle/antt/target/release/antt" ]]; then
+        ANTT="$ROOT/rattle/antt/target/release/antt"
+    elif [[ -z "$ANTT" && -x "$HOME/.local/bin/antt" ]]; then
+        ANTT="$HOME/.local/bin/antt"
+    fi
+fi
+export ANTT
 JOBS="${JOBS:-12}"
 
-OUT_DIR="$ROOT/build"
-WORK_BASE="$ROOT/.stage0-work/std-base"
-WORK_DIR="$ROOT/.stage0-work/run-beam_vm"
-mkdir -p "$OUT_DIR" "$ROOT/.stage0-work"
+OUT_DIR="${OUT_DIR:-$ROOT/build}"
+WORK_BASE="${WORK_BASE:-$ROOT/.stage0-work/std-base}"
+WORK_DIR="${WORK_DIR:-$ROOT/.stage0-work/run-beam_vm}"
+mkdir -p "$OUT_DIR" "$(dirname "$WORK_DIR")"
 rm -rf "$WORK_DIR"
 
 if [ -d "$WORK_BASE" ]; then
@@ -39,7 +50,7 @@ std $RATTLE_DIR/library/std/src/lib.rt core os access heap global alloc
 beam_vm $ROOT/crates/beam_vm/src/main.rt os std
 EOF
 
-ELF_OUT="$OUT_DIR/beam_vm.x86_64"
+ELF_OUT="${BEAM_VM_BIN:-$OUT_DIR/beam_vm.x86_64}"
 echo "=== Compiling beam_vm via stage0.sh --unproved (native antt) ==="
 (cd "$RATTLE_DIR" && JOBS="$JOBS" WORK="$WORK_DIR" reference/stage0/stage0.sh --unproved "$CRATES_FILE" "$ELF_OUT")
 

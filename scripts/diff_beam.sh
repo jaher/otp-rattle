@@ -1,17 +1,46 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Differential test runner: executes Mod:Fun() on both real Erlang/OTP 29.2
-# and the Rattle BEAM VM (under qemu-x86_64), parses Rattle's printed Erlang
-# term using real OTP erl_scan+erl_parse+erl_eval, and verifies exact `=:=`
-# structural term equality against real Erlang/OTP 29.2!
+# Path-portable differential test runner: executes Mod:Fun() on both real
+# Erlang/OTP and the Rattle BEAM VM, parses Rattle's printed Erlang term using
+# OTP erl_scan+erl_parse+erl_eval, and verifies exact `=:=` structural equality.
+#
+# Optional environment overrides:
+#   BEAM_VM_BIN      - path to compiled beam_vm binary (default: <repo>/build/beam_vm.x86_64)
+#   TEST_EBIN        - path to test .beam directory (default: <repo>/beam_tests/ebin)
+#   OTP_STDLIB_EBIN  - path to OTP stdlib ebin (default: queried from erl)
+#   OTP_KERNEL_EBIN  - path to OTP kernel ebin (default: queried from erl)
+#   ERL              - path to erl executable (default: erl in PATH)
+#   QEMU             - emulator prefix (default: empty on x86_64, qemu-x86_64 otherwise)
 
-export PATH="$HOME/.local/bin:$HOME/mamba/envs/dev/bin:$PATH"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-BEAM_BIN="/workspace/build/beam_vm.x86_64"
-STDLIB_EBIN="$HOME/mamba/envs/dev/lib/erlang/lib/stdlib-8.1.3/ebin"
-KERNEL_EBIN="$HOME/mamba/envs/dev/lib/erlang/lib/kernel-11.0.5/ebin"
-TEST_EBIN="/workspace/beam_tests/ebin"
+if [[ -z "${ERL:-}" ]]; then
+    ERL="$(command -v erl || true)"
+    if [[ -z "$ERL" && -x "$HOME/mamba/envs/dev/bin/erl" ]]; then
+        ERL="$HOME/mamba/envs/dev/bin/erl"
+    fi
+fi
+if [[ -z "${ERL:-}" || ! -x "$ERL" ]]; then
+    echo "ERROR: could not find 'erl' in PATH (set ERL=/path/to/erl)" >&2
+    exit 127
+fi
+
+if [[ "${QEMU+set}" != "set" ]]; then
+    if [[ "$(uname -m)" == "x86_64" ]]; then
+        QEMU=""
+    else
+        QEMU="$(command -v qemu-x86_64 || true)"
+        if [[ -z "$QEMU" && -x "$HOME/.local/bin/qemu-x86_64" ]]; then
+            QEMU="$HOME/.local/bin/qemu-x86_64"
+        fi
+    fi
+fi
+
+BEAM_BIN="${BEAM_VM_BIN:-$ROOT/build/beam_vm.x86_64}"
+TEST_EBIN="${TEST_EBIN:-$ROOT/beam_tests/ebin}"
+STDLIB_EBIN="${OTP_STDLIB_EBIN:-$("$ERL" -noshell -eval 'io:format("~s", [code:lib_dir(stdlib, ebin)]), halt().')}"
+KERNEL_EBIN="${OTP_KERNEL_EBIN:-$("$ERL" -noshell -eval 'io:format("~s", [code:lib_dir(kernel, ebin)]), halt().')}"
 
 if [[ $# -lt 2 ]]; then
     echo "Usage: $0 <module> <fun1> [fun2 ...]" >&2
@@ -25,8 +54,12 @@ PASS=0
 FAIL=0
 
 for FUN in "$@"; do
-    RATTLE_OUT=$(qemu-x86_64 "$BEAM_BIN" -pa "$TEST_EBIN" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
-    CMP=$(RATTLE_TERM="$RATTLE_OUT" erl -noshell -pa "$TEST_EBIN" -eval "
+    if [[ -n "${QEMU:-}" ]]; then
+        RATTLE_OUT=$("$QEMU" "$BEAM_BIN" -pa "$TEST_EBIN" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
+    else
+        RATTLE_OUT=$("$BEAM_BIN" -pa "$TEST_EBIN" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
+    fi
+    CMP=$(RATTLE_TERM="$RATTLE_OUT" "$ERL" -noshell -pa "$TEST_EBIN" -eval "
         Expected = '${MOD}':'${FUN}'(),
         Raw = os:getenv(\"RATTLE_TERM\"),
         Clean = string:trim(Raw),
@@ -38,15 +71,15 @@ for FUN in "$@"; do
                             {value, Actual, _} when Actual =:= Expected ->
                                 io:format(\"MATCH~n\");
                             {value, Actual, _} ->
-                                io:format(\"MISMATCH~n  OTP 29.2 : ~0p~n  RATTLE   : ~0p~n\", [Expected, Actual]);
+                                io:format(\"MISMATCH~n  OTP : ~0p~n  RATTLE : ~0p~n\", [Expected, Actual]);
                             Err ->
-                                io:format(\"EVAL_ERR ~p~n  OTP 29.2 : ~0p~n  RATTLE   : ~s~n\", [Err, Expected, Clean])
+                                io:format(\"EVAL_ERR ~p~n  OTP : ~0p~n  RATTLE : ~s~n\", [Err, Expected, Clean])
                         end;
                     _ ->
-                        io:format(\"PARSE_ERR~n  OTP 29.2 : ~0p~n  RATTLE   : ~s~n\", [Expected, Clean])
+                        io:format(\"PARSE_ERR~n  OTP : ~0p~n  RATTLE : ~s~n\", [Expected, Clean])
                 end;
             _ ->
-                io:format(\"SCAN_ERR~n  OTP 29.2 : ~0p~n  RATTLE   : ~s~n\", [Expected, Clean])
+                io:format(\"SCAN_ERR~n  OTP : ~0p~n  RATTLE : ~s~n\", [Expected, Clean])
         end,
         halt().
     " 2>&1) || true
