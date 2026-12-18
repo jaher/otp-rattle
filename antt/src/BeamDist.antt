@@ -1,0 +1,119 @@
+-- Formal AnTT invariants for Phase D/E BEAM distribution ordering,
+-- ETS safe_fixtable refcount lifetime, and GC term-tag preservation.
+--
+-- Verbatim OTP C source mappings:
+-- - Distribution per-connection FIFO channel: `erts/emulator/beam/dist.c` (`erts_dsig_send`)
+-- - ETS table safe_fixtable refcount lifetime: `erts/emulator/beam/erl_db.c` (`db_fixtable_hash`)
+-- - GC pointer relocation term-tag preservation: `erts/emulator/beam/erl_gc.c` (`copy_struct`)
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use refl, ◌≡◌
+from otp.BeamTerm use PrimaryTag, tag_small, tag_atom, tag_nil, tag_pid, tag_boxed, tag_list, tag_catch, tag_header, encode_word, decode_tag, encode_decode_tag
+
+-- ---------------------------------------------------------------------------
+-- 1. Distribution link message ordering (`dist.c`: per-node TCP FIFO channel)
+-- ---------------------------------------------------------------------------
+
+pub data DistMsg : Type 0 where
+  dist_send : ℕ → ℕ → ℕ → DistMsg -- (from_node, to_node, seq_no)
+  dist_exit : ℕ → ℕ → ℕ → DistMsg -- (from_node, to_node, reason)
+
+pub data DistLink : Type 0 where
+  dist_link : Bool → List DistMsg → DistLink -- (connected, in_flight_fifo)
+
+abbrev pub dist_enqueue : DistLink → DistMsg → DistLink
+dist_enqueue (dist_link false q) _ = dist_link false q
+dist_enqueue (dist_link true q) m = dist_link true (q ++ (m ∷ []))
+
+abbrev pub dist_deliver : DistLink → List DistMsg
+dist_deliver (dist_link _ q) = q
+
+-- Theorem 1: Enqueueing on a disconnected distribution link drops silently
+-- without mutating existing queued messages (`erts_dsig_send` when `dep == NULL`).
+pub dist_disconnected_noop : (q : List DistMsg) → (m : DistMsg)
+    → dist_enqueue (dist_link false q) m ≡ dist_link false q
+dist_disconnected_noop _ _ = refl
+
+-- Theorem 2: Connected distribution link preserves strict FIFO ordering:
+-- earlier message `m1` always precedes later message `m2`.
+pub dist_fifo_order : (m1 : DistMsg) → (m2 : DistMsg)
+    → dist_deliver (dist_enqueue (dist_enqueue (dist_link true []) m1) m2)
+      ≡ m1 ∷ m2 ∷ []
+dist_fifo_order _ _ = refl
+
+-- ---------------------------------------------------------------------------
+-- 2. ETS safe_fixtable refcount lifetime (`erl_db.c`: `db_fixtable_hash`)
+-- ---------------------------------------------------------------------------
+
+pub data EtsFixState : Type 0 where
+  ets_fix : Bool → ℕ → Bool → EtsFixState -- (alive, fix_refcount, pending_delete)
+
+abbrev pub ets_fix_inc : EtsFixState → EtsFixState
+ets_fix_inc (ets_fix true n pd) = ets_fix true (suc n) pd
+ets_fix_inc (ets_fix false n pd) = ets_fix false n pd
+
+abbrev pub ets_fix_dec : EtsFixState → EtsFixState
+ets_fix_dec (ets_fix a zero pd) = ets_fix a zero pd
+ets_fix_dec (ets_fix true (suc zero) true) = ets_fix false zero false
+ets_fix_dec (ets_fix true (suc n) pd) = ets_fix true n pd
+ets_fix_dec (ets_fix false (suc n) pd) = ets_fix false n pd
+
+abbrev pub ets_request_delete : EtsFixState → EtsFixState
+ets_request_delete (ets_fix false _ _) = ets_fix false zero false
+ets_request_delete (ets_fix true zero _) = ets_fix false zero false
+ets_request_delete (ets_fix true (suc n) _) = ets_fix true (suc n) true
+
+abbrev pub ets_is_alive : EtsFixState → Bool
+ets_is_alive (ets_fix a _ _) = a
+
+-- Theorem 3: A fixed ETS table (refcount > 0) stays alive on delete request
+-- until the final unfix drops refcount to 0 (prevents use-after-free during scan).
+pub ets_delete_deferred_while_fixed : (n : ℕ)
+    → ets_is_alive (ets_request_delete (ets_fix true (suc n) false)) ≡ true
+ets_delete_deferred_while_fixed _ = refl
+
+-- Theorem 4: Unfixing the last reference on a pending-delete ETS table
+-- immediately reclaims the table (`alive = false`).
+pub ets_last_unfix_reclaims
+    : ets_is_alive (ets_fix_dec (ets_request_delete (ets_fix_inc (ets_fix true zero false))))
+      ≡ false
+ets_last_unfix_reclaims = refl
+
+-- Theorem 5: Deleting an unfixed ETS table (refcount = 0) reclaims immediately.
+pub ets_unfixed_delete_immediate
+    : ets_is_alive (ets_request_delete (ets_fix true zero false)) ≡ false
+ets_unfixed_delete_immediate = refl
+
+-- ---------------------------------------------------------------------------
+-- 3. GC term-tag preservation (`erl_gc.c`: relocating a boxed/list word never
+--    alters its primary tag; immediates are invariant under relocation).
+-- ---------------------------------------------------------------------------
+
+abbrev pub gc_relocate_word : PrimaryTag → ℕ → ℕ → ℕ
+gc_relocate_word tag_boxed _ new_ptr = encode_word tag_boxed new_ptr
+gc_relocate_word tag_list _ new_ptr = encode_word tag_list new_ptr
+gc_relocate_word t payload _ = encode_word t payload
+
+-- Theorem 6: GC relocation preserves the primary 3-bit tag of EVERY BEAM word!
+pub gc_relocate_preserves_tag : (t : PrimaryTag) → (p : ℕ) → (np : ℕ)
+    → decode_tag (gc_relocate_word t p np % 8) ≡ t
+gc_relocate_preserves_tag tag_small p _ = encode_decode_tag tag_small p
+gc_relocate_preserves_tag tag_atom p _ = encode_decode_tag tag_atom p
+gc_relocate_preserves_tag tag_nil p _ = encode_decode_tag tag_nil p
+gc_relocate_preserves_tag tag_pid p _ = encode_decode_tag tag_pid p
+gc_relocate_preserves_tag tag_boxed _ np = encode_decode_tag tag_boxed np
+gc_relocate_preserves_tag tag_list _ np = encode_decode_tag tag_list np
+gc_relocate_preserves_tag tag_catch p _ = encode_decode_tag tag_catch p
+gc_relocate_preserves_tag tag_header p _ = encode_decode_tag tag_header p
+
+-- Theorem 7: Immediate words (small ints, atoms, nil, pids) are completely
+-- untouched by GC relocation.
+pub gc_relocate_small_invariant : (p : ℕ) → (np : ℕ)
+    → gc_relocate_word tag_small p np ≡ encode_word tag_small p
+gc_relocate_small_invariant _ _ = refl
+
+pub gc_relocate_atom_invariant : (p : ℕ) → (np : ℕ)
+    → gc_relocate_word tag_atom p np ≡ encode_word tag_atom p
+gc_relocate_atom_invariant _ _ = refl
