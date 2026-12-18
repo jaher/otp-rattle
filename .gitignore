@@ -1,0 +1,14 @@
+# Upstream Rattle checkout (cloned shallowly from github.com/anthropics/rattle)
+rattle/
+
+# Build and cache directories
+.cache/
+.stage0-work/
+build/
+target/
+bazel-*
+*.o
+*.elf
+*.log
+__pycache__/
+*.beam

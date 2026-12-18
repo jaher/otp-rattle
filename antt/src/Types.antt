@@ -1,0 +1,94 @@
+-- Core Erlang/OTP primitive types in AnTT.
+-- Models Pid, Ref, Name, Tick, ExitReason, MsgPayload, and Envelope.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+pub eqb_refl : (n : ℕ) → eqb n n ≡ true
+eqb_refl n = (eqb-eq-true_iff n n).1 refl
+
+abbrev pub Pid : Type 0
+Pid = ℕ
+
+abbrev pub Ref : Type 0
+Ref = ℕ
+
+abbrev pub Name : Type 0
+Name = ℕ
+
+abbrev pub Tick : Type 0
+Tick = ℕ
+
+-- Erlang exit reasons.
+-- Note the critical OTP distinction between `kill` (untrappable signal sent via
+-- exit(Pid, kill)) and `killed` (the reason propagated to links/monitors after
+-- an untrappable kill, which CAN be trapped by linked processes).
+pub data ExitReason : Type 0 where
+  normal : ExitReason
+  shutdown : ExitReason
+  kill : ExitReason
+  killed : ExitReason
+  noproc : ExitReason
+  custom : ℕ → ExitReason
+
+abbrev pub exit_reason_eqb : ExitReason → ExitReason → Bool
+exit_reason_eqb normal normal = true
+exit_reason_eqb shutdown shutdown = true
+exit_reason_eqb kill kill = true
+exit_reason_eqb killed killed = true
+exit_reason_eqb noproc noproc = true
+exit_reason_eqb (custom a) (custom b) = eqb a b
+exit_reason_eqb _ _ = false
+
+pub exit_reason_eqb_refl : (r : ExitReason) → exit_reason_eqb r r ≡ true
+exit_reason_eqb_refl normal = refl
+exit_reason_eqb_refl shutdown = refl
+exit_reason_eqb_refl kill = refl
+exit_reason_eqb_refl killed = refl
+exit_reason_eqb_refl noproc = refl
+exit_reason_eqb_refl (custom n) = eqb_refl n
+
+abbrev pub is_normal : ExitReason → Bool
+is_normal normal = true
+is_normal _ = false
+
+abbrev pub is_kill : ExitReason → Bool
+is_kill kill = true
+is_kill _ = false
+
+abbrev pub is_abnormal : ExitReason → Bool
+is_abnormal normal = false
+is_abnormal shutdown = false
+is_abnormal _ = true
+
+-- Structured OTP message payloads carried in process mailboxes.
+pub data MsgPayload : Type 0 where
+  raw : ℕ → ℕ → MsgPayload
+  exit_sig : Pid → ExitReason → MsgPayload
+  down_msg : Ref → Pid → ExitReason → MsgPayload
+  timeout_msg : Ref → ℕ → MsgPayload
+  gen_call : Pid → Ref → ℕ → MsgPayload
+  gen_cast : ℕ → MsgPayload
+  gen_reply : Ref → ℕ → MsgPayload
+
+pub record Envelope : Type 0 where
+  pub sender : Pid
+  pub seq : ℕ
+  pub payload : MsgPayload
+
+abbrev pub mk_env : Pid → ℕ → MsgPayload → Envelope
+mk_env s n p = record { sender = s; seq = n; payload = p }
+
+abbrev pub is_down_for : Ref → Pid → Envelope → Bool
+is_down_for r p e = elim e.payload [
+  down_msg r' p' _ ↦ eqb r r' && eqb p p'
+  | _ ↦ false
+]
+
+abbrev pub is_exit_from : Pid → Envelope → Bool
+is_exit_from p e = elim e.payload [
+  exit_sig p' _ ↦ eqb p p'
+  | _ ↦ false
+]
