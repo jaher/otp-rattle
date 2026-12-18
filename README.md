@@ -1,33 +1,25 @@
-# otp-rattle — Erlang/OTP Core & Behaviours in Rattle + AnTT
+# otp-rattle — BEAM Virtual Machine & Erlang/OTP Stdlib in Rattle + AnTT
 
-A phased implementation of a core subset of Erlang/OTP's actor runtime and behaviours written in [Rattle](https://github.com/anthropics/rattle) (`.rt`) and formally specified & proved in **AnTT** (`.antt`, Cartesian cubical type theory proof assistant).
+A BEAM Virtual Machine written in [Rattle](https://github.com/anthropics/rattle) (`.rt`) with formal invariants proved in **AnTT** (`.antt`, Cartesian cubical type theory proof assistant), loading and executing real `erlc`-compiled Erlang/OTP 29.2 `.beam` bytecode and unmodified `stdlib-8.1.3` / `kernel-11.0.5` modules.
 
-**Scope:** this is the OTP core (runtime + gen_server/supervisor/gen_statem/gen_event/application), not full OTP: no distributed Erlang, hot code loading, ets/dets/mnesia, sys tracing, or proc_lib handshake. The AnTT models are **PROVED**; the Rattle `.rt` code is **COMPILED+RAN** via stage0 `--unproved` under qemu-x86_64, and full Bazel MIR contract discharge is **UNVERIFIED** (needs a bootstrapped x86-64 rattle). The runtime is a single-threaded deterministic scheduler with fixed-capacity arenas (16 processes/mailbox entries/children) and `u64` message payloads/state. See STATUS.md "Known Limitations".
-
-See [STATUS.md](STATUS.md) for the complete verification ledger labeling every component **PROVED**, **COMPILED+RAN (x86_64 emulated via qemu-x86_64)**, or **UNVERIFIED**.
+> **Honest Scope & Verification**:
+> - **Formal AnTT specifications & proofs**: **PROVED** — **14 modules, 312 / 312 declarations admitted (0 holes, 0 axioms)**, rechecked by the Aeneas-verified slow kernel (`antt-core`, 6,346 kernel items).
+> - **Rattle BEAM VM (`crates/beam_vm`)**: **COMPILED+RAN (x86_64 emulated via qemu-x86_64)** via `stage0.sh --unproved` (**0 skipped `beam_vm::` items, 0 uncompiled stubs**, 3.9 MiB x86-64 ELF) and **DIFF-CHECKED (real Erlang/OTP 29.2)** with exact `=:=` structural term equality.
+> - **OTP 29.2 Module Coverage**: **202 / 202 (100%)** `stdlib-8.1.3` (98) + `kernel-11.0.5` (104) `.beam` files decode cleanly; **50** unmodified OTP 29.2 modules are runtime **DIFF-CHECKED** passing (including unmodified OTP `gen_server`, `supervisor` with one-for-one let-it-crash restart, `gen_statem`, `gen_event`, `proc_lib`, `lists`, `maps`, `sets`, `dict`, `digraph`, `string`, `unicode`, `uri_string`, `json`, `rand`, `base64`, `io_lib`, `erl_scan`, `erl_parse`, `erl_eval`, `erl_lint`, `erl_pp`, `calendar`, `filename`, `ets`, `inet`, `os`). C NIFs, OS/file/socket/TTY/zlib port drivers, live Erlang distribution, and the Erlang compiler (explicitly deferred to the final phase) are **not** yet implemented — see [`STATUS.md`](STATUS.md) and [`OTP_29_2_MODULE_LEDGER.md`](OTP_29_2_MODULE_LEDGER.md) for exact per-module status.
+> - **Full Bazel MIR proof discharge**: **UNVERIFIED** on this aarch64 host (requires a bootstrapped x86-64 `rattle` compiler).
 
 ## Architecture
 
-| Layer | Formal AnTT Model & Proofs (**PROVED**) | Executable Rattle `.rt` Implementation (**COMPILED+RAN**) |
-|---|---|---|
-| Runtime Core | `antt/src/{Types,Mailbox,Runtime}.antt` | `crates/otp_runtime/src/{types,mailbox,registry,timer,runtime}.rt` |
-| `gen_server` | `antt/src/GenServer.antt` | `crates/otp_behaviours/src/gen_server.rt` |
-| `supervisor` | `antt/src/Supervisor.antt` | `crates/otp_behaviours/src/supervisor.rt` |
-| `gen_statem` | `antt/src/GenStatem.antt` | `crates/otp_behaviours/src/gen_statem.rt` |
-| `gen_event` | `antt/src/GenEvent.antt` | `crates/otp_behaviours/src/gen_event.rt` |
-| `application` | `antt/src/Application.antt` | `crates/otp_behaviours/src/application.rt` |
-| Conformance Suite | `antt/src/Conformance.antt` | `crates/otp_tests/src/*.rt` + `diff_tests/otp_diff_verify.escript` |
-| Let-It-Crash Example | — | `crates/otp_example/src/main.rt` |
-
-## What Is Implemented
-
-- **Runtime Core (`otp_runtime`)**: isolated actor processes (`Pid`, `Ref`, `Name`, `Tick`), arrival-order mailboxes with selective receive and per-sender FIFO preservation, `spawn`, `spawn_link`, `send`, `recv_selective`, `process_flag(trap_exit, Bool)`, bidirectional `link`/`unlink`, `monitor`/`demonitor` with immediate `noproc` DOWN on dead targets and at-most-once DOWN delivery, exit-signal propagation (including untrappable `kill` -> `killed` conversion), unique process registry with auto-unregister on exit, and logical-clock timers (`start_timer`, `cancel_timer`, `advance_clock`).
-- **Behaviours (`otp_behaviours`)**:
-  - `gen_server`: `init` (`Ok`/`Ignore`/`Stop`), `handle_call` (`Reply`/`NoReply`/`StopReply`/`Stop`), `handle_cast`, `handle_info`, timeouts, hibernation & wakeup, explicit deferred `gen_server:reply/2`.
-  - `supervisor`: `OneForOne`, `OneForAll`, `RestForOne`, `SimpleOneForOne`; `Permanent` / `Transient` / `Temporary` restart policies; `BrutalKill` / `Timeout` / `Infinity` shutdown signals; sliding-window restart intensity/period enforcement; reverse-order child shutdown.
-  - `gen_statem`: `StateFunctions` & `HandleEventFunction` modes, `NextState` / `KeepState` / `KeepStateAndData` / `RepeatState` / `Stop`, `Postpone` with FIFO replay on state change, `StateTimeout` auto-cancellation on state change, `EventTimeout` auto-cancellation on external events, `NextEvent` priority insertion, `Reply`, `Hibernate`.
-  - `gen_event`: dynamic handler manager (`add_handler`, `delete_handler`, `swap_handler`, `notify` broadcast with auto-remove, targeted `call_handler`).
-  - `application` & `application_controller`: `load_app`, `start_app` dependency verification, `stop_app`, and `Permanent` / `Transient` / `Temporary` node-halt semantics.
+| Layer | Formal AnTT Proofs (**PROVED**) | Executable Rattle `.rt` (`crates/beam_vm/src/`) | OTP C Source Mapping |
+|---|---|---|---|
+| Term Universe, BigInt, SoftFloat | `antt/src/BeamTerm.antt` | `atom.rt`, `softfloat.rt`, `bigint.rt`, `term.rt` | `atom.c`, `big.c`, `erl_arith.c`, `utils.c` |
+| Per-Process Heap & Copying GC | `antt/src/BeamHeap.antt`, `BeamDist.antt` | `heap.rt` | `erl_gc.c` |
+| PCB & Selective-Receive Mailbox | `antt/src/{Types,Mailbox,Runtime}.antt` | `mailbox.rt`, `process.rt` | `erl_message.c`, `erl_process.h` |
+| `.beam` IFF Loader & Code Server | `antt/src/BeamSched.antt` | `zlib.rt`, `etf.rt`, `loader.rt`, `code_server.rt` | `beam_load.c`, `external.c`, `code_ix.c` |
+| Interpreter, Bit-Syntax & BIFs | — | `bs.rt`, `vm_ops_bs.rt`, `bifs_{math,data,extra}.rt`, `vm.rt` | `beam_emu.c`, `erl_bits.c`, `erl_map.c`, `erl_uni_util.c`, `erl_bif_*.c` |
+| ETS Engine & Match-Specs | `antt/src/{BeamSched,BeamDist}.antt` | `ets.rt` | `erl_db.c`, `erl_db_hash.c`, `erl_db_tree.c` |
+| OTP Behaviours (Formal + Core Ref) | `antt/src/{GenServer,Supervisor,GenStatem,GenEvent,Application,Conformance}.antt` | Runs real unmodified OTP 29.2 `.beam` files + baseline `crates/otp_{runtime,behaviours}` | `lib/stdlib/src/*.erl`, `lib/kernel/src/*.erl` |
+| Local Counterexample Audit Log | `bugs/README.md`, `bugs/MODEL_FIDELITY_LOG.md` | Local-only differential audit vs OTP 29.2 (no upstream reporting) | — |
 
 ## Reproducing Verification
 
@@ -37,34 +29,38 @@ git clone --depth 1 https://github.com/anthropics/rattle.git rattle
 # Verified against commit 3237c1496bb7566637d2bacf51c67d8c984d4e56
 ```
 
-### 2. Verify All AnTT Formal Models & Theorems (works natively on aarch64 or x86-64)
+### 2. Verify All Formal AnTT Specifications & Proofs (native aarch64 or x86-64)
 ```sh
 (cd rattle/antt && cargo build --release -p antt -p antt-core \
   --config profile.release.lto=false --config profile.release.codegen-units=16)
 ./scripts/check_antt.sh
 ```
-This runs `antt check` on a fresh cold cache (zero holes, zero axioms) and independently rechecks all 6,067 elaborated kernel items with the Aeneas-verified slow kernel (`antt-core --allow-native-ext nat`).
+Admits all **14 modules (312 declarations)** on a cold cache (0 holes, 0 axioms) and independently rechecks all **6,346 kernel items** with the Aeneas-verified slow kernel (`antt-core --allow-native-ext nat`).
 
-### 3. Compile & Run Rattle `.rt` Binaries via Stage-0 Compiler (aarch64 + `qemu-x86_64`, or native x86-64)
+### 3. Build the Rattle BEAM VM (`build/beam_vm.x86_64`)
 ```sh
-./scripts/compile_stage0.sh otp_tests    # compiles to x86-64 ELF and runs 21 conformance tests
-./scripts/compile_stage0.sh otp_example  # compiles and runs end-to-end let-it-crash app
-```
-(On native x86-64 Linux, set `QEMU=""` to execute the generated x86-64 ELF binaries natively.)
-
-### 4. Differential Verification Against Real Erlang/OTP
-```sh
-./scripts/diff_test_erlang.sh
+./scripts/build_beam.sh
 ```
 
-### 5. Full Rattle MIR Contract Verification (x86-64 Linux with AVX2, 32 GiB RAM)
-On an x86-64 Linux host, bootstrap the full Rattle compiler once (4–6 hours on 12 cores) and run Bazel:
+### 4. Run Self-Tests, 202-Module Loader Check, and OTP 29.2 Differential Suites
 ```sh
-(cd rattle/antt && rustup target add x86_64-unknown-linux-musl)
-(cd rattle/rattle && ./bootstrap.sh)
-bazel build //...
-bazel run //crates/otp_tests:otp_tests
-bazel run //crates/otp_example:otp_example
+# Phase A self-test (11-kind term order, Cheney GC, 500-msg selective receive)
+qemu-x86_64 build/beam_vm.x86_64 --self-test
+
+# Phase B loader check across all 202 OTP 29.2 stdlib + kernel .beam files
+qemu-x86_64 build/beam_vm.x86_64 --load-check \
+  $(erl -noshell -eval 'io:format("~s/*.beam ~s/*.beam", [code:lib_dir(stdlib, ebin), code:lib_dir(kernel, ebin)]), halt().')
+
+# Compile Erlang test modules with real erlc and run exact =:= differential suites
+mkdir -p beam_tests/ebin
+erlc -o beam_tests/ebin beam_tests/*.erl
+./scripts/diff_beam.sh phase_b_suite test_all
+./scripts/diff_beam.sh phase_c_stdlib test_lists test_maps test_sets test_string test_digraph test_json test_uri_string test_unicode
+./scripts/diff_beam.sh phase_d_suite test_all
+./scripts/diff_beam.sh phase_e_otp_app test_gen_server_unmodified test_supervisor_unmodified test_more_stdlib
+
+# Regenerate the full 202-module OTP 29.2 ledger
+python3 scripts/gen_module_sweep.py
 ```
 
 ## License
