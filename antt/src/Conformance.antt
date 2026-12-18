@@ -1,0 +1,328 @@
+-- Formal OTP Conformance Test Suite in AnTT (proved by computational `refl`).
+--
+-- Each test mirrors a representative test case from Erlang/OTP's test suites
+-- (`lib/stdlib/test/gen_server_SUITE.erl`, `supervisor_SUITE.erl`, `gen_statem_SUITE.erl`,
+-- `gen_event_SUITE.erl`, `lib/kernel/test/application_SUITE.erl`, and ERTS process semantics)
+-- and pins down the exact expected post-state by kernel reduction (`refl`).
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb
+from native.List use length
+from otp.Application use
+    AppController, StartOutcome, app_permanent, app_temporary, app_transient, empty_controller,
+    err_missing_dep, load_app, on_app_exit, start_app, started_ok
+from otp.GenEvent use
+    CallOutcome, EventManager, EventOutcome, add_handler, call_handler, call_ok, call_remove,
+    empty_manager, ev_ok, ev_remove, has_handler, notify, swap_handler
+from otp.GenServer use
+    CallResult, CastInfoResult, Server, after_ticks, call_noreply, call_reply, call_stop_reply,
+    explicit_reply, fire_server_timeout, handle_call_step, handle_cast_step, hibernate, init_ok,
+    no_timeout, noreply, start_server
+from otp.GenStatem use
+    EventType, Statem, Transition, act_postpone, act_state_timeout, ev_cast, init_statem,
+    keep_state, next_state, state_functions, step_statem
+from otp.Mailbox use empty_mailbox, enqueue, selective_recv
+from otp.Runtime use
+    World, advance_clock, count_monitors_for, empty_world, exit_proc, get_proc, is_alive,
+    monitor_proc, register_name, send_exit_signal, set_trap_exit, spawn_link, spawn_proc,
+    start_timer, whereis
+from otp.Supervisor use
+    ChildEntry, RestartType, SupState, find_child, handle_child_exit, max_intensity_reason,
+    one_for_all, one_for_one, permanent, rest_for_one, shutdown_timeout, simple_one_for_one,
+    temporary, transient
+from otp.Types use
+    Envelope, ExitReason, MsgPayload, Pid, custom, kill, killed, mk_env, normal, raw
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Helpers for reading process/child fields cleanly.
+abbrev proc_reason : Pid → World → Option ExitReason
+proc_reason p w = elim (get_proc p w) [ none ↦ none | some pr ↦ pr.exit_reason ]
+
+abbrev proc_mail_len : Pid → World → ℕ
+proc_mail_len p w = elim (get_proc p w) [ none ↦ 0 | some pr ↦ length pr.mailbox ]
+
+abbrev child_pid : ℕ → SupState → Option Pid
+child_pid id sup = elim (find_child id sup.children) [ none ↦ none | some c ↦ c.pid ]
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- 1. RUNTIME CORE CONFORMANCE (ERTS process / mailbox / link / monitor / timer)
+-- ═════════════════════════════════════════════════════════════════════════════
+
+-- OTP: Selective receive skips unmatched messages and preserves FIFO order of unmatched ones.
+pub test_selective_receive_order :
+  let e1 = mk_env 1 1 (raw 10 100) in
+  let e2 = mk_env 2 2 (raw 20 200) in
+  let e3 = mk_env 1 3 (raw 10 300) in
+  let mb = enqueue e3 (enqueue e2 (enqueue e1 empty_mailbox)) in
+  let is_tag20 : Envelope → Bool = λ e. elim e.payload [ raw t _ ↦ eqb t 20 | _ ↦ false ] in
+  selective_recv is_tag20 mb ≡ some (e2, e1 ∷ e3 ∷ [])
+test_selective_receive_order = refl
+
+-- OTP: Link propagation — normal exit does NOT kill non-trapping linked peer; crash DOES.
+pub test_link_normal_vs_crash :
+  let s1 = spawn_proc empty_world in
+  let p1 = s1.0 in
+  let s2 = spawn_link p1 s1.1 in
+  let p2 = s2.0 in
+  let w_norm = exit_proc 4 p2 normal s2.1 in
+  let w_crash = exit_proc 4 p2 (custom 7) s2.1 in
+  let actual : Bool × Bool × Bool × Bool =
+        (is_alive p1 w_norm, is_alive p2 w_norm, is_alive p1 w_crash, is_alive p2 w_crash) in
+  actual ≡ (true, false, false, false)
+test_link_normal_vs_crash = refl
+
+-- OTP: `exit(Pid, kill)` is untrappable even with `trap_exit = true`, and propagates `killed`
+-- which a third trapping linked process DOES trap as `{'EXIT', P2, killed}`!
+pub test_untrappable_kill_propagates_killed :
+  let s1 = spawn_proc empty_world in
+  let p1 = s1.0 in
+  let s2 = spawn_link p1 s1.1 in
+  let p2 = s2.0 in
+  let w1 = set_trap_exit p1 true (set_trap_exit p2 true s2.1) in
+  let w2 = send_exit_signal 4 99 p2 kill w1 in
+  let actual : Bool × Bool × Option ExitReason × ℕ =
+        (is_alive p1 w2, is_alive p2 w2, proc_reason p2 w2, proc_mail_len p1 w2) in
+  actual ≡ (true, false, some killed, 1)
+test_untrappable_kill_propagates_killed = refl
+
+-- OTP: Monitor delivers DOWN exactly once on exit; monitoring dead proc delivers `noproc` immediately.
+pub test_monitor_down_and_noproc :
+  let s1 = spawn_proc empty_world in
+  let watcher = s1.0 in
+  let s2 = spawn_proc s1.1 in
+  let worker = s2.0 in
+  let m1 = monitor_proc watcher worker s2.1 in
+  let w_dead = exit_proc 4 worker (custom 42) m1.1 in
+  let m2 = monitor_proc watcher worker w_dead in
+  let actual : ℕ × ℕ × ℕ =
+        (count_monitors_for worker w_dead.monitors,
+         count_monitors_for worker m2.1.monitors,
+         proc_mail_len watcher m2.1) in
+  actual ≡ (0, 0, 2)
+test_monitor_down_and_noproc = refl
+
+-- OTP: Registry enforces uniqueness and auto-unregisters when process exits.
+pub test_registry_lifecycle :
+  let s1 = spawn_proc empty_world in
+  let p1 = s1.0 in
+  let s2 = spawn_proc s1.1 in
+  let p2 = s2.0 in
+  let r1 = register_name 10 p1 s2.1 in
+  let r2 = register_name 10 p2 r1.1 in
+  let w_exit = exit_proc 4 p1 normal r2.1 in
+  let r3 = register_name 10 p2 w_exit in
+  let actual : Bool × Bool × Option Pid × Bool × Option Pid =
+        (r1.0, r2.0, whereis 10 w_exit, r3.0, whereis 10 r3.1) in
+  actual ≡ (true, false, none, true, some p2)
+test_registry_lifecycle = refl
+
+-- OTP: Timers fire when logical clock reaches `fire_at` and leave future timers pending.
+pub test_timer_firing :
+  let s1 = spawn_proc empty_world in
+  let p1 = s1.0 in
+  let t1 = start_timer p1 5 101 s1.1 in
+  let t2 = start_timer p1 12 202 t1.1 in
+  let w5 = advance_clock 5 t2.1 in
+  let w12 = advance_clock 7 w5 in
+  let actual : ℕ × ℕ × ℕ × ℕ =
+        (proc_mail_len p1 w5, length w5.timers, proc_mail_len p1 w12, length w12.timers) in
+  actual ≡ (1, 1, 2, 0)
+test_timer_firing = refl
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- 2. GEN_SERVER CONFORMANCE (`gen_server_SUITE`)
+-- ═════════════════════════════════════════════════════════════════════════════
+
+abbrev counter_call : ℕ → ℕ → CallResult ℕ
+counter_call req st =
+  cond (eqb req 1) (call_reply st st (after_ticks 10))
+    (cond (eqb req 2) (call_reply (st + 1) (st + 1) hibernate)
+      (cond (eqb req 3) (call_noreply (st + 10) no_timeout)
+        (call_stop_reply normal st st)))
+
+abbrev counter_cast : ℕ → ℕ → CastInfoResult ℕ
+counter_cast n st = noreply (st + n) no_timeout
+
+abbrev counter_info : MsgPayload → ℕ → CastInfoResult ℕ
+counter_info _ st = noreply (st + 100) no_timeout
+
+-- OTP `gen_server_SUITE`: call, cast, hibernate, wakeup, timeout, deferred reply, stop_reply.
+pub test_gen_server_full_lifecycle :
+  let s0 : Server ℕ = start_server 1 0 (init_ok 0 no_timeout) in
+  let s1 = handle_cast_step s0 5 counter_cast in
+  let s2 = handle_call_step s1 2 10 2 counter_call in
+  let s3 = handle_call_step s2 2 11 1 counter_call in
+  let s4 = fire_server_timeout s3 counter_info in
+  let s5 = handle_call_step s4 2 12 3 counter_call in
+  let s6 = explicit_reply s5 2 12 116 in
+  let s7 = handle_call_step s6 2 13 4 counter_call in
+  let actual : Bool × Bool × ℕ × ℕ × Bool × Option ExitReason × ℕ =
+        (s2.hibernating, s3.hibernating, s4.state, s7.state, s7.alive, s7.last_terminate, length s7.replies) in
+  actual ≡ (true, false, 106, 116, false, some normal, 4)
+test_gen_server_full_lifecycle = refl
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- 3. SUPERVISOR CONFORMANCE (`supervisor_SUITE`)
+-- ═════════════════════════════════════════════════════════════════════════════
+
+abbrev mk_child : ℕ → ℕ → RestartType → ChildEntry
+mk_child id pid rt = record {
+  spec = record { child_id = id; restart = rt; shutdown = shutdown_timeout 5000 };
+  pid = some pid;
+  restarts = 0;
+}
+
+-- OTP `supervisor_SUITE`: one_for_one restarts only crashed child; transient ignores normal.
+pub test_supervisor_one_for_one :
+  let sup : SupState = record {
+    flags = record { strategy = one_for_one; intensity = 3; period = 5 };
+    children = mk_child 1 10 permanent ∷ mk_child 2 20 transient ∷ mk_child 3 30 temporary ∷ [];
+    restart_times = [];
+    next_pid = 100;
+    alive = true;
+    shutdown_reason = none;
+  } in
+  let sup1 = handle_child_exit 1 1 (custom 1) sup in
+  let sup2 = handle_child_exit 2 2 normal sup1 in
+  let sup3 = handle_child_exit 3 3 (custom 2) sup2 in
+  let actual : Bool × Option Pid × Option Pid × Option Pid =
+        (sup3.alive, child_pid 1 sup3, child_pid 2 sup3, child_pid 3 sup3) in
+  actual ≡ (true, some 100, none, none)
+test_supervisor_one_for_one = refl
+
+-- OTP `supervisor_SUITE`: rest_for_one leaves prefix untouched, restarts failed child & tail.
+pub test_supervisor_rest_for_one :
+  let sup : SupState = record {
+    flags = record { strategy = rest_for_one; intensity = 3; period = 5 };
+    children = mk_child 1 10 permanent ∷ mk_child 2 20 permanent ∷ mk_child 3 30 permanent ∷ [];
+    restart_times = [];
+    next_pid = 100;
+    alive = true;
+    shutdown_reason = none;
+  } in
+  let sup1 = handle_child_exit 1 2 (custom 1) sup in
+  let actual : Option Pid × Option Pid × Option Pid =
+        (child_pid 1 sup1, child_pid 2 sup1, child_pid 3 sup1) in
+  actual ≡ (some 10, some 100, some 101)
+test_supervisor_rest_for_one = refl
+
+-- OTP `supervisor_SUITE`: one_for_all restarts ALL children when any child crashes.
+pub test_supervisor_one_for_all :
+  let sup : SupState = record {
+    flags = record { strategy = one_for_all; intensity = 3; period = 5 };
+    children = mk_child 1 10 permanent ∷ mk_child 2 20 permanent ∷ [];
+    restart_times = [];
+    next_pid = 200;
+    alive = true;
+    shutdown_reason = none;
+  } in
+  let sup1 = handle_child_exit 1 2 (custom 1) sup in
+  let actual : Option Pid × Option Pid = (child_pid 1 sup1, child_pid 2 sup1) in
+  actual ≡ (some 200, some 201)
+test_supervisor_one_for_all = refl
+
+-- OTP `supervisor_SUITE`: exceeding max restart intensity within period shuts down supervisor,
+-- whereas restarts outside the sliding window do NOT trigger shutdown!
+pub test_supervisor_intensity_window :
+  let sup : SupState = record {
+    flags = record { strategy = one_for_one; intensity = 2; period = 5 };
+    children = mk_child 1 10 permanent ∷ [];
+    restart_times = [];
+    next_pid = 100;
+    alive = true;
+    shutdown_reason = none;
+  } in
+  let sup_ok = handle_child_exit 10 1 (custom 1)
+                 (handle_child_exit 2 1 (custom 1)
+                   (handle_child_exit 1 1 (custom 1) sup)) in
+  let sup_dead = handle_child_exit 3 1 (custom 1)
+                   (handle_child_exit 2 1 (custom 1)
+                     (handle_child_exit 1 1 (custom 1) sup)) in
+  let actual : Bool × Bool × Option ExitReason =
+        (sup_ok.alive, sup_dead.alive, sup_dead.shutdown_reason) in
+  actual ≡ (true, false, some max_intensity_reason)
+test_supervisor_intensity_window = refl
+
+-- OTP `supervisor_SUITE`: simple_one_for_one removes exited temporary child from list.
+pub test_supervisor_simple_one_for_one_temp :
+  let sup : SupState = record {
+    flags = record { strategy = simple_one_for_one; intensity = 3; period = 5 };
+    children = mk_child 1 10 temporary ∷ mk_child 2 20 temporary ∷ [];
+    restart_times = [];
+    next_pid = 100;
+    alive = true;
+    shutdown_reason = none;
+  } in
+  let sup1 = handle_child_exit 1 1 normal sup in
+  let actual : ℕ × Option Pid = (length sup1.children, child_pid 1 sup1) in
+  actual ≡ (1, none)
+test_supervisor_simple_one_for_one_temp = refl
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- 4. GEN_STATEM CONFORMANCE (`gen_statem_SUITE`: lock / door state machine)
+-- ═════════════════════════════════════════════════════════════════════════════
+
+abbrev door_cb : ℕ → EventType → ℕ → ℕ → Transition ℕ
+door_cb st _ ev d =
+  cond (eqb st 0)
+    (cond (eqb ev 99) (next_state 1 d [ act_state_timeout 10 0 ]) (keep_state d [ act_postpone ]))
+    (cond (eqb ev 50) (next_state 0 d []) (keep_state (d + ev) []))
+
+abbrev has_state_timeout : Statem ℕ → Bool
+has_state_timeout sm = elim sm.state_timeout [ none ↦ false | some _ ↦ true ]
+
+-- OTP `gen_statem_SUITE`: postpone while locked, then unlock replays postponed in FIFO order
+-- AND sets state_timeout; re-locking cancels state_timeout!
+pub test_gen_statem_postpone_and_timeout :
+  let sm0 : Statem ℕ = init_statem state_functions false 0 0 in
+  let sm1 = step_statem sm0 (record { ev_type = ev_cast; content = 7 }) door_cb in
+  let sm2 = step_statem sm1 (record { ev_type = ev_cast; content = 8 }) door_cb in
+  let sm3 = step_statem sm2 (record { ev_type = ev_cast; content = 99 }) door_cb in
+  let sm4 = step_statem sm3 (record { ev_type = ev_cast; content = 50 }) door_cb in
+  let actual : ℕ × ℕ × ℕ × Bool × ℕ × Bool =
+        (sm3.cur_state, length sm3.postponed, length sm3.queue,
+         has_state_timeout sm3, sm4.cur_state, has_state_timeout sm4) in
+  actual ≡ (1, 0, 2, true, 0, false)
+test_gen_statem_postpone_and_timeout = refl
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- 5. GEN_EVENT CONFORMANCE (`gen_event_SUITE`)
+-- ═════════════════════════════════════════════════════════════════════════════
+
+abbrev ev_cb : ℕ → ℕ → ℕ → EventOutcome
+ev_cb id ev st = cond (eqb id 1) (cond (eqb ev 999) ev_remove (ev_ok (st + ev))) (ev_ok (st + ev))
+
+abbrev ev_call_cb : ℕ → ℕ → ℕ → CallOutcome
+ev_call_cb _ req st = cond (eqb req 0) (call_ok st st) (call_remove st)
+
+pub test_gen_event_lifecycle :
+  let m0 : EventManager = add_handler 2 10 (add_handler 1 0 empty_manager) in
+  let m1 = notify ev_cb 5 m0 in
+  let m2 = notify ev_cb 999 m1 in
+  let r1 = call_handler ev_call_cb 1 0 m2 in
+  let r2 = call_handler ev_call_cb 2 0 r1.1 in
+  let m3 = swap_handler 2 3 42 r2.1 in
+  let actual : Option ℕ × Option ℕ × Bool × Bool × Bool =
+        (r1.0, r2.0, has_handler 1 m3, has_handler 2 m3, has_handler 3 m3) in
+  actual ≡ (none, some 1014, false, false, true)
+test_gen_event_lifecycle = refl
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- 6. APPLICATION CONTROLLER CONFORMANCE (`application_SUITE`)
+-- ═════════════════════════════════════════════════════════════════════════════
+
+pub test_application_controller_lifecycle :
+  let c0 : AppController = load_app (record { app_id = 2; deps = 1 ∷ [] })
+                             (load_app (record { app_id = 1; deps = [] }) empty_controller) in
+  let r_fail = start_app 2 app_permanent c0 in
+  let r1 = start_app 1 app_temporary r_fail.1 in
+  let r2 = start_app 2 app_transient r1.1 in
+  let c_after_temp = on_app_exit 1 (custom 5) r2.1 in
+  let c_after_trans = on_app_exit 2 (custom 9) c_after_temp in
+  let actual : StartOutcome × StartOutcome × StartOutcome × Bool × Bool × Option ExitReason =
+        (r_fail.0, r1.0, r2.0, c_after_temp.node_alive, c_after_trans.node_alive, c_after_trans.halt_reason) in
+  actual ≡ (err_missing_dep, started_ok, started_ok, true, false, some (custom 9))
+test_application_controller_lifecycle = refl

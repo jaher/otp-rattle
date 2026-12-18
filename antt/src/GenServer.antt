@@ -1,0 +1,267 @@
+-- Formal Erlang/OTP `gen_server` behaviour model & proofs in AnTT.
+--
+-- Mirrors `lib/stdlib/src/gen_server.erl`:
+-- - init/1 -> {ok, State} | {ok, State, Timeout | hibernate} | ignore | {stop, Reason}
+-- - handle_call/3 -> {reply, Reply, NewState[, Timeout | hibernate]}
+--                  | {noreply, NewState[, Timeout | hibernate]}
+--                  | {stop, Reason, Reply, NewState}
+--                  | {stop, Reason, NewState}
+-- - handle_cast/2 -> {noreply, NewState[, Timeout | hibernate]} | {stop, Reason, NewState}
+-- - handle_info/2 -> {noreply, NewState[, Timeout | hibernate]} | {stop, Reason, NewState}
+-- - gen_server:reply/2 for deferred replies after {noreply, State}
+-- - Timeout delivery as `timeout` message to handle_info/2, and hibernation wakeup on any message.
+
+from Prim.Native.Nat use ℕ
+from otp.Types use ExitReason, MsgPayload, Pid, Ref, Tick, raw
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data TimeoutSpec : Type 0 where
+  no_timeout : TimeoutSpec
+  after_ticks : Tick → TimeoutSpec
+  hibernate : TimeoutSpec
+
+pub data InitResult (S : Type 0) : Type 0 where
+  init_ok : S → TimeoutSpec → InitResult S
+  init_ignore : InitResult S
+  init_stop : ExitReason → InitResult S
+
+pub data CallResult (S : Type 0) : Type 0 where
+  call_reply : ℕ → S → TimeoutSpec → CallResult S
+  call_noreply : S → TimeoutSpec → CallResult S
+  call_stop_reply : ExitReason → ℕ → S → CallResult S
+  call_stop : ExitReason → S → CallResult S
+
+pub data CastInfoResult (S : Type 0) : Type 0 where
+  noreply : S → TimeoutSpec → CastInfoResult S
+  stop_server : ExitReason → S → CastInfoResult S
+
+pub record ReplyRecord : Type 0 where
+  pub to_pid : Pid
+  pub tag : Ref
+  pub value : ℕ
+
+pub record Server (S : Type 0) : Type 0 where
+  pub pid : Pid
+  pub state : S
+  pub alive : Bool
+  pub hibernating : Bool
+  pub pending_timeout : Option Tick
+  pub last_terminate : Option ExitReason
+  pub replies : List ReplyRecord
+
+abbrev pub timeout_is_hibernate : TimeoutSpec → Bool
+timeout_is_hibernate hibernate = true
+timeout_is_hibernate _ = false
+
+abbrev pub timeout_ticks : TimeoutSpec → Option Tick
+timeout_ticks (after_ticks t) = some t
+timeout_ticks _ = none
+
+abbrev pub start_server : {S : Type 0} → Pid → S → InitResult S → Server S
+start_server p fallback (init_ok s ts) = record {
+  pid = p;
+  state = s;
+  alive = true;
+  hibernating = timeout_is_hibernate ts;
+  pending_timeout = timeout_ticks ts;
+  last_terminate = none;
+  replies = [];
+}
+start_server p fallback init_ignore = record {
+  pid = p;
+  state = fallback;
+  alive = false;
+  hibernating = false;
+  pending_timeout = none;
+  last_terminate = none;
+  replies = [];
+}
+start_server p fallback (init_stop reason) = record {
+  pid = p;
+  state = fallback;
+  alive = false;
+  hibernating = false;
+  pending_timeout = none;
+  last_terminate = some reason;
+  replies = [];
+}
+
+abbrev pub apply_call_result : {S : Type 0} → Server S → Pid → Ref → CallResult S → Server S
+apply_call_result srv from_pid tag (call_reply rep s' ts) = record srv {
+  state = s';
+  hibernating = timeout_is_hibernate ts;
+  pending_timeout = timeout_ticks ts;
+  replies = srv.replies ++ [ record { to_pid = from_pid; tag = tag; value = rep } ];
+}
+apply_call_result srv _ _ (call_noreply s' ts) = record srv {
+  state = s';
+  hibernating = timeout_is_hibernate ts;
+  pending_timeout = timeout_ticks ts;
+}
+apply_call_result srv from_pid tag (call_stop_reply reason rep s') = record srv {
+  state = s';
+  alive = false;
+  hibernating = false;
+  pending_timeout = none;
+  last_terminate = some reason;
+  replies = srv.replies ++ [ record { to_pid = from_pid; tag = tag; value = rep } ];
+}
+apply_call_result srv _ _ (call_stop reason s') = record srv {
+  state = s';
+  alive = false;
+  hibernating = false;
+  pending_timeout = none;
+  last_terminate = some reason;
+}
+
+abbrev pub apply_cast_info_result : {S : Type 0} → Server S → CastInfoResult S → Server S
+apply_cast_info_result srv (noreply s' ts) = record srv {
+  state = s';
+  hibernating = timeout_is_hibernate ts;
+  pending_timeout = timeout_ticks ts;
+}
+apply_cast_info_result srv (stop_server reason s') = record srv {
+  state = s';
+  alive = false;
+  hibernating = false;
+  pending_timeout = none;
+  last_terminate = some reason;
+}
+
+-- Any incoming message wakes a hibernating server and clears any active timeout before dispatch.
+abbrev pub wake_server : {S : Type 0} → Server S → Server S
+wake_server srv = record srv { hibernating = false; pending_timeout = none }
+
+abbrev pub handle_call_step : {S : Type 0} → Server S → Pid → Ref → ℕ → (ℕ → S → CallResult S) → Server S
+handle_call_step srv from_pid tag req cb =
+  cond srv.alive
+    (let w = wake_server srv in apply_call_result w from_pid tag (cb req w.state))
+    srv
+
+abbrev pub handle_cast_step : {S : Type 0} → Server S → ℕ → (ℕ → S → CastInfoResult S) → Server S
+handle_cast_step srv req cb =
+  cond srv.alive
+    (let w = wake_server srv in apply_cast_info_result w (cb req w.state))
+    srv
+
+abbrev pub handle_info_step : {S : Type 0} → Server S → MsgPayload → (MsgPayload → S → CastInfoResult S) → Server S
+handle_info_step srv msg cb =
+  cond srv.alive
+    (let w = wake_server srv in apply_cast_info_result w (cb msg w.state))
+    srv
+
+-- gen_server:reply/2: explicit deferred reply (can be sent while handling another event).
+abbrev pub explicit_reply : {S : Type 0} → Server S → Pid → Ref → ℕ → Server S
+explicit_reply srv to_pid tag rep =
+  record srv { replies = srv.replies ++ [ record { to_pid = to_pid; tag = tag; value = rep } ] }
+
+-- Triggering a gen_server timeout delivers `timeout` (encoded as `raw 0 0`) to handle_info/2.
+abbrev pub timeout_payload : MsgPayload
+timeout_payload = raw 0 0
+
+abbrev pub fire_server_timeout : {S : Type 0} → Server S → (MsgPayload → S → CastInfoResult S) → Server S
+fire_server_timeout srv cb =
+  elim srv.pending_timeout [
+    none ↦ srv
+    | some _ ↦ handle_info_step srv timeout_payload cb
+  ]
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- PROVED THEOREMS
+-- ═════════════════════════════════════════════════════════════════════════════
+
+-- Theorem 1: init_ignore creates a stopped server with no terminate callback invoked.
+pub init_ignore-not-alive : {S : Type 0} (p : Pid) (fb : S)
+  → ((start_server p fb init_ignore).alive ≡ false)
+    × ((start_server p fb init_ignore).last_terminate ≡ none)
+init_ignore-not-alive _ _ = (refl, refl)
+
+-- Theorem 2: init_stop records the exact stop reason and marks alive = false.
+pub init_stop-records-reason : {S : Type 0} (p : Pid) (fb : S) (r : ExitReason)
+  → ((start_server p fb (init_stop r)).alive ≡ false)
+    × ((start_server p fb (init_stop r)).last_terminate ≡ some r)
+init_stop-records-reason _ _ _ = (refl, refl)
+
+-- Theorem 3: call_reply with no_timeout wakes a hibernating server, updates state, and appends reply.
+pub call_reply-wakes-and-replies : {S : Type 0}
+  (srv : Server S) (from_pid : Pid) (tag req rep : ℕ) (s' : S) (cb : ℕ → S → CallResult S)
+  → srv.alive ≡ true
+  → cb req srv.state ≡ call_reply rep s' no_timeout
+  → ((handle_call_step srv from_pid tag req cb).state ≡ s')
+    × ((handle_call_step srv from_pid tag req cb).hibernating ≡ false)
+    × ((handle_call_step srv from_pid tag req cb).pending_timeout ≡ none)
+    × ((handle_call_step srv from_pid tag req cb).replies
+        ≡ srv.replies ++ [ record { to_pid = from_pid; tag = tag; value = rep } ])
+call_reply-wakes-and-replies srv from_pid tag req rep s' cb alive_eq cb_eq =
+  let step_eq : handle_call_step srv from_pid tag req cb
+        ≡ apply_call_result (wake_server srv) from_pid tag (call_reply rep s' no_timeout) =
+        ap (λ b. cond b (apply_call_result (wake_server srv) from_pid tag (cb req srv.state)) srv) alive_eq
+        ∙ ap (λ r. apply_call_result (wake_server srv) from_pid tag r) cb_eq in
+  ( ap (λ x. x.state) step_eq
+  , ap (λ x. x.hibernating) step_eq
+  , ap (λ x. x.pending_timeout) step_eq
+  , ap (λ x. x.replies) step_eq )
+
+-- Theorem 4: call_reply with `hibernate` enters hibernation and clears any pending timeout.
+pub call_reply-hibernate : {S : Type 0}
+  (srv : Server S) (from_pid : Pid) (tag req rep : ℕ) (s' : S) (cb : ℕ → S → CallResult S)
+  → srv.alive ≡ true
+  → cb req srv.state ≡ call_reply rep s' hibernate
+  → ((handle_call_step srv from_pid tag req cb).hibernating ≡ true)
+    × ((handle_call_step srv from_pid tag req cb).pending_timeout ≡ none)
+call_reply-hibernate srv from_pid tag req rep s' cb alive_eq cb_eq =
+  let step_eq : handle_call_step srv from_pid tag req cb
+        ≡ apply_call_result (wake_server srv) from_pid tag (call_reply rep s' hibernate) =
+        ap (λ b. cond b (apply_call_result (wake_server srv) from_pid tag (cb req srv.state)) srv) alive_eq
+        ∙ ap (λ r. apply_call_result (wake_server srv) from_pid tag r) cb_eq in
+  (ap (λ x. x.hibernating) step_eq, ap (λ x. x.pending_timeout) step_eq)
+
+-- Theorem 5: call_stop_reply BOTH sends the reply AND terminates with `reason`.
+pub call_stop_reply-replies-and-stops : {S : Type 0}
+  (srv : Server S) (from_pid : Pid) (tag req rep : ℕ) (reason : ExitReason) (s' : S) (cb : ℕ → S → CallResult S)
+  → srv.alive ≡ true
+  → cb req srv.state ≡ call_stop_reply reason rep s'
+  → ((handle_call_step srv from_pid tag req cb).alive ≡ false)
+    × ((handle_call_step srv from_pid tag req cb).last_terminate ≡ some reason)
+    × ((handle_call_step srv from_pid tag req cb).replies
+        ≡ srv.replies ++ [ record { to_pid = from_pid; tag = tag; value = rep } ])
+call_stop_reply-replies-and-stops srv from_pid tag req rep reason s' cb alive_eq cb_eq =
+  let step_eq : handle_call_step srv from_pid tag req cb
+        ≡ apply_call_result (wake_server srv) from_pid tag (call_stop_reply reason rep s') =
+        ap (λ b. cond b (apply_call_result (wake_server srv) from_pid tag (cb req srv.state)) srv) alive_eq
+        ∙ ap (λ r. apply_call_result (wake_server srv) from_pid tag r) cb_eq in
+  ( ap (λ x. x.alive) step_eq
+  , ap (λ x. x.last_terminate) step_eq
+  , ap (λ x. x.replies) step_eq )
+
+-- Theorem 6: call_noreply sends no reply immediately; explicit_reply delivers it later.
+pub call_noreply-then-explicit-reply : {S : Type 0}
+  (srv : Server S) (from_pid : Pid) (tag req rep : ℕ) (s' : S) (cb : ℕ → S → CallResult S)
+  → srv.alive ≡ true
+  → cb req srv.state ≡ call_noreply s' no_timeout
+  → ((handle_call_step srv from_pid tag req cb).replies ≡ srv.replies)
+    × ((explicit_reply (handle_call_step srv from_pid tag req cb) from_pid tag rep).replies
+        ≡ srv.replies ++ [ record { to_pid = from_pid; tag = tag; value = rep } ])
+call_noreply-then-explicit-reply srv from_pid tag req rep s' cb alive_eq cb_eq =
+  let step_eq : handle_call_step srv from_pid tag req cb
+        ≡ apply_call_result (wake_server srv) from_pid tag (call_noreply s' no_timeout) =
+        ap (λ b. cond b (apply_call_result (wake_server srv) from_pid tag (cb req srv.state)) srv) alive_eq
+        ∙ ap (λ r. apply_call_result (wake_server srv) from_pid tag r) cb_eq in
+  ( ap (λ x. x.replies) step_eq
+  , ap (λ x. (explicit_reply x from_pid tag rep).replies) step_eq )
+
+-- Theorem 7: A dead server ignores calls, casts, and info messages identically.
+pub dead_server-ignores-all : {S : Type 0}
+  (srv : Server S) (from_pid : Pid) (tag req : ℕ) (msg : MsgPayload)
+  (cb_call : ℕ → S → CallResult S) (cb_cast : ℕ → S → CastInfoResult S) (cb_info : MsgPayload → S → CastInfoResult S)
+  → srv.alive ≡ false
+  → (handle_call_step srv from_pid tag req cb_call ≡ srv)
+    × (handle_cast_step srv req cb_cast ≡ srv)
+    × (handle_info_step srv msg cb_info ≡ srv)
+dead_server-ignores-all srv from_pid tag req msg cb_call cb_cast cb_info dead_eq =
+  ( ap (λ b. cond b (apply_call_result (wake_server srv) from_pid tag (cb_call req srv.state)) srv) dead_eq
+  , ap (λ b. cond b (apply_cast_info_result (wake_server srv) (cb_cast req srv.state)) srv) dead_eq
+  , ap (λ b. cond b (apply_cast_info_result (wake_server srv) (cb_info msg srv.state)) srv) dead_eq )

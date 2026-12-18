@@ -1,0 +1,184 @@
+-- Formal Erlang/OTP `application` & `application_controller` model & proofs in AnTT.
+--
+-- Mirrors `lib/kernel/src/application.erl` and `application_controller.erl`:
+-- - Load application specifications (`AppSpec` with dependency list `deps`)
+-- - Start application with start type (`app_permanent`, `app_transient`, `app_temporary`)
+-- - Dependency check: starting an app requires every dependency in `deps` to be running
+-- - Application exit handling:
+--   * `app_permanent`: ANY exit (even `normal`!) halts the node (`node_alive = false`)
+--   * `app_transient`: abnormal exit halts the node; `normal` exit only stops the app
+--   * `app_temporary`: ANY exit only stops the app, leaving `node_alive` untouched.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from otp.Types use ExitReason, custom, normal
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub AppId : Type 0
+AppId = ℕ
+
+pub data AppStartType : Type 0 where
+  app_permanent : AppStartType
+  app_transient : AppStartType
+  app_temporary : AppStartType
+
+pub record AppSpec : Type 0 where
+  pub app_id : AppId
+  pub deps : List AppId
+
+pub record RunningApp : Type 0 where
+  pub app_id : AppId
+  pub start_type : AppStartType
+
+pub data StartOutcome : Type 0 where
+  started_ok : StartOutcome
+  err_already_started : StartOutcome
+  err_not_loaded : StartOutcome
+  err_missing_dep : StartOutcome
+
+pub record AppController : Type 0 where
+  pub loaded : List AppSpec
+  pub running : List RunningApp
+  pub node_alive : Bool
+  pub halt_reason : Option ExitReason
+
+abbrev pub empty_controller : AppController
+empty_controller = record {
+  loaded = [];
+  running = [];
+  node_alive = true;
+  halt_reason = none;
+}
+
+abbrev pub find_spec : AppId → List AppSpec → Option AppSpec
+find_spec _ [] = none
+find_spec id (s ∷ ss) = cond (eqb s.app_id id) (some s) (find_spec id ss)
+
+abbrev pub find_running : AppId → List RunningApp → Option AppStartType
+find_running _ [] = none
+find_running id (r ∷ rs) = cond (eqb r.app_id id) (some r.start_type) (find_running id rs)
+
+abbrev pub is_running : AppId → List RunningApp → Bool
+is_running _ [] = false
+is_running id (r ∷ rs) = eqb r.app_id id || is_running id rs
+
+abbrev pub all_deps_running : List AppId → List RunningApp → Bool
+all_deps_running [] _ = true
+all_deps_running (d ∷ ds) rs = is_running d rs && all_deps_running ds rs
+
+abbrev pub remove_running : AppId → List RunningApp → List RunningApp
+remove_running _ [] = []
+remove_running id (r ∷ rs) = cond (eqb r.app_id id) (remove_running id rs) (r ∷ remove_running id rs)
+
+abbrev pub load_app : AppSpec → AppController → AppController
+load_app spec ctrl =
+  elim (find_spec spec.app_id ctrl.loaded) [
+    some _ ↦ ctrl
+    | none ↦ record ctrl { loaded = spec ∷ ctrl.loaded }
+  ]
+
+abbrev pub start_app : AppId → AppStartType → AppController → (StartOutcome × AppController)
+start_app id st ctrl =
+  cond (is_running id ctrl.running)
+    (err_already_started, ctrl)
+    (elim (find_spec id ctrl.loaded) [
+      none ↦ (err_not_loaded, ctrl)
+      | some spec ↦
+          cond (all_deps_running spec.deps ctrl.running)
+            (started_ok, record ctrl { running = record { app_id = id; start_type = st } ∷ ctrl.running })
+            (err_missing_dep, ctrl)
+    ])
+
+abbrev pub stop_app : AppId → AppController → AppController
+stop_app id ctrl = record ctrl { running = remove_running id ctrl.running }
+
+-- Exact OTP node-halt rule when a running application terminates.
+abbrev pub exit_halts_node : AppStartType → ExitReason → Bool
+exit_halts_node app_permanent _ = true
+exit_halts_node app_temporary _ = false
+exit_halts_node app_transient normal = false
+exit_halts_node app_transient _ = true
+
+abbrev pub on_app_exit : AppId → ExitReason → AppController → AppController
+on_app_exit id reason ctrl =
+  elim (find_running id ctrl.running) [
+    none ↦ ctrl
+    | some st ↦
+        let remaining = remove_running id ctrl.running in
+        cond (exit_halts_node st reason)
+          (record ctrl { running = remaining; node_alive = false; halt_reason = some reason })
+          (record ctrl { running = remaining })
+  ]
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- PROVED THEOREMS
+-- ═════════════════════════════════════════════════════════════════════════════
+
+-- Theorem 1: Starting an app with unmet dependencies fails with `err_missing_dep` and leaves controller unchanged.
+pub start_app-rejects-missing-deps : (id : AppId) (st : AppStartType) (spec : AppSpec) (ctrl : AppController)
+  → is_running id ctrl.running ≡ false
+  → find_spec id ctrl.loaded ≡ some spec
+  → all_deps_running spec.deps ctrl.running ≡ false
+  → start_app id st ctrl ≡ (err_missing_dep, ctrl)
+start_app-rejects-missing-deps id st spec ctrl not_run found_eq dep_false =
+  rw (not_run, found_eq, dep_false) refl
+
+-- Theorem 2: An `app_permanent` application exiting with ANY reason (even `normal`!) halts the node.
+pub permanent-exit-halts-node : (id : AppId) (reason : ExitReason) (ctrl : AppController)
+  → find_running id ctrl.running ≡ some app_permanent
+  → ((on_app_exit id reason ctrl).node_alive ≡ false)
+    × ((on_app_exit id reason ctrl).halt_reason ≡ some reason)
+permanent-exit-halts-node id reason ctrl found_eq =
+  let h : on_app_exit id reason ctrl
+        ≡ record ctrl { running = remove_running id ctrl.running; node_alive = false; halt_reason = some reason } =
+        rw found_eq refl in
+  (ap (λ c. c.node_alive) h, ap (λ c. c.halt_reason) h)
+
+-- Theorem 3: An `app_transient` application exiting with `normal` preserves `node_alive`.
+pub transient-normal-preserves-node : (id : AppId) (ctrl : AppController)
+  → find_running id ctrl.running ≡ some app_transient
+  → (on_app_exit id normal ctrl).node_alive ≡ ctrl.node_alive
+transient-normal-preserves-node id ctrl found_eq =
+  let h : on_app_exit id normal ctrl ≡ record ctrl { running = remove_running id ctrl.running } =
+        rw found_eq refl in
+  ap (λ c. c.node_alive) h
+
+-- Theorem 4: An `app_transient` application crashing with abnormal `custom code` halts the node.
+pub transient-crash-halts-node : (id code : ℕ) (ctrl : AppController)
+  → find_running id ctrl.running ≡ some app_transient
+  → ((on_app_exit id (custom code) ctrl).node_alive ≡ false)
+    × ((on_app_exit id (custom code) ctrl).halt_reason ≡ some (custom code))
+transient-crash-halts-node id code ctrl found_eq =
+  let h : on_app_exit id (custom code) ctrl
+        ≡ record ctrl { running = remove_running id ctrl.running; node_alive = false; halt_reason = some (custom code) } =
+        rw found_eq refl in
+  (ap (λ c. c.node_alive) h, ap (λ c. c.halt_reason) h)
+
+-- Theorem 5: An `app_temporary` application exiting with ANY reason NEVER halts the node.
+pub temporary-exit-preserves-node : (id : AppId) (reason : ExitReason) (ctrl : AppController)
+  → find_running id ctrl.running ≡ some app_temporary
+  → (on_app_exit id reason ctrl).node_alive ≡ ctrl.node_alive
+temporary-exit-preserves-node id reason ctrl found_eq =
+  let h : on_app_exit id reason ctrl ≡ record ctrl { running = remove_running id ctrl.running } =
+        rw found_eq refl in
+  ap (λ c. c.node_alive) h
+
+-- Theorem 6: `stop_app` removes `id` from `running` completely.
+pub remove_running-clears : (id : AppId) (rs : List RunningApp)
+  → is_running id (remove_running id rs) ≡ false
+remove_running-clears _ [] = refl
+remove_running-clears id (r ∷ rs) =
+  go (eqb r.app_id id) refl (remove_running-clears id rs)
+  where
+    go : (b : Bool) → eqb r.app_id id ≡ b
+      → is_running id (remove_running id rs) ≡ false
+      → is_running id (cond b (remove_running id rs) (r ∷ remove_running id rs)) ≡ false
+    go true _ ih = ih
+    go false neq ih = ap (λ b'. b' || is_running id (remove_running id rs)) neq ∙ ih
+
+pub stop_app-clears : (id : AppId) (ctrl : AppController)
+  → is_running id (stop_app id ctrl).running ≡ false
+stop_app-clears id ctrl = remove_running-clears id ctrl.running

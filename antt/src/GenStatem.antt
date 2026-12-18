@@ -1,0 +1,222 @@
+-- Formal Erlang/OTP `gen_statem` behaviour model & proofs in AnTT.
+--
+-- Mirrors `lib/stdlib/src/gen_statem.erl`:
+-- - Callback modes: state_functions, handle_event_function (with optional state_enter)
+-- - Event types: call, cast, info, internal, enter, state_timeout, event_timeout
+-- - Transitions: next_state, keep_state, keep_state_and_data, repeat_state, stop
+-- - Actions: reply, postpone, next_event, state_timeout, cancel_state_timeout,
+--            event_timeout, hibernate
+-- - Exact OTP state-change semantics:
+--   * Changing state replays postponed events at the front of the queue (FIFO)
+--     AND cancels any active `state_timeout`.
+--   * `next_event` actions are inserted at the front ahead of postponed/queued events.
+--   * Any non-internal event cancels `event_timeout`.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from otp.Types use ExitReason, Pid, Ref, Tick
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data CallbackMode : Type 0 where
+  state_functions : CallbackMode
+  handle_event_function : CallbackMode
+
+pub data EventType : Type 0 where
+  ev_call : Pid → Ref → EventType
+  ev_cast : EventType
+  ev_info : EventType
+  ev_internal : EventType
+  ev_enter : EventType
+  ev_state_timeout : EventType
+  ev_event_timeout : EventType
+
+pub record StatemEvent : Type 0 where
+  pub ev_type : EventType
+  pub content : ℕ
+
+pub data StatemAction : Type 0 where
+  act_reply : Pid → Ref → ℕ → StatemAction
+  act_postpone : StatemAction
+  act_next_event : EventType → ℕ → StatemAction
+  act_state_timeout : Tick → ℕ → StatemAction
+  act_cancel_state_timeout : StatemAction
+  act_event_timeout : Tick → ℕ → StatemAction
+  act_hibernate : StatemAction
+
+pub data Transition (D : Type 0) : Type 0 where
+  next_state : ℕ → D → List StatemAction → Transition D
+  keep_state : D → List StatemAction → Transition D
+  keep_state_and_data : List StatemAction → Transition D
+  repeat_state : D → List StatemAction → Transition D
+  stop_statem : ExitReason → D → List StatemAction → Transition D
+
+pub record StatemReply : Type 0 where
+  pub to_pid : Pid
+  pub tag : Ref
+  pub value : ℕ
+
+pub record Statem (D : Type 0) : Type 0 where
+  pub mode : CallbackMode
+  pub state_enter : Bool
+  pub cur_state : ℕ
+  pub sdata : D
+  pub alive : Bool
+  pub hibernating : Bool
+  pub queue : List StatemEvent
+  pub postponed : List StatemEvent
+  pub state_timeout : Option (Tick × ℕ)
+  pub event_timeout : Option (Tick × ℕ)
+  pub replies : List StatemReply
+  pub last_terminate : Option ExitReason
+
+abbrev pub init_statem : {D : Type 0} → CallbackMode → Bool → ℕ → D → Statem D
+init_statem mode se st d = record {
+  mode = mode;
+  state_enter = se;
+  cur_state = st;
+  sdata = d;
+  alive = true;
+  hibernating = false;
+  queue = [];
+  postponed = [];
+  state_timeout = none;
+  event_timeout = none;
+  replies = [];
+  last_terminate = none;
+}
+
+-- Apply a list of actions produced by a transition.
+abbrev pub apply_actions : {D : Type 0} → StatemEvent → List StatemAction → Statem D → Statem D
+apply_actions _ [] sm = sm
+apply_actions {D = D} cur_ev (act ∷ rest) sm =
+  let sm1 : Statem D = elim act [
+    act_reply p r v ↦
+      record sm { replies = sm.replies ++ [ record { to_pid = p; tag = r; value = v } ] }
+    | act_postpone ↦
+      record sm { postponed = sm.postponed ++ [ cur_ev ] }
+    | act_next_event et c ↦
+      record sm { queue = record { ev_type = et; content = c } ∷ sm.queue }
+    | act_state_timeout t msg ↦
+      record sm { state_timeout = some (t, msg) }
+    | act_cancel_state_timeout ↦
+      record sm { state_timeout = none }
+    | act_event_timeout t msg ↦
+      record sm { event_timeout = some (t, msg) }
+    | act_hibernate ↦
+      record sm { hibernating = true }
+  ] in
+  apply_actions cur_ev rest sm1
+
+-- Apply a transition in response to `cur_ev`.
+abbrev pub apply_transition : {D : Type 0} → StatemEvent → Transition D → Statem D → Statem D
+apply_transition {D = D} cur_ev (next_state new_st new_d acts) sm =
+  let changed = eqb sm.cur_state new_st in
+  let sm_base : Statem D = cond changed
+    (record sm { cur_state = new_st; sdata = new_d; hibernating = false })
+    (record sm {
+      cur_state = new_st;
+      sdata = new_d;
+      hibernating = false;
+      state_timeout = none;
+      queue = sm.postponed ++ sm.queue;
+      postponed = [];
+    }) in
+  apply_actions cur_ev acts sm_base
+apply_transition cur_ev (keep_state new_d acts) sm =
+  apply_actions cur_ev acts (record sm { sdata = new_d; hibernating = false })
+apply_transition cur_ev (keep_state_and_data acts) sm =
+  apply_actions cur_ev acts (record sm { hibernating = false })
+apply_transition cur_ev (repeat_state new_d acts) sm =
+  apply_actions cur_ev acts (record sm { sdata = new_d; hibernating = false })
+apply_transition cur_ev (stop_statem reason new_d acts) sm =
+  let sm_replied = apply_actions cur_ev acts (record sm { sdata = new_d }) in
+  record sm_replied {
+    alive = false;
+    hibernating = false;
+    state_timeout = none;
+    event_timeout = none;
+    last_terminate = some reason;
+  }
+
+abbrev pub is_internal_event : EventType → Bool
+is_internal_event ev_internal = true
+is_internal_event _ = false
+
+-- Step `gen_statem` with one event using callback `cb : ℕ → EventType → ℕ → D → Transition D`.
+abbrev pub step_statem : {D : Type 0}
+  → Statem D → StatemEvent → (ℕ → EventType → ℕ → D → Transition D) → Statem D
+step_statem {D = D} sm ev cb =
+  cond sm.alive
+    (let sm0 : Statem D = cond (is_internal_event ev.ev_type) sm (record sm { event_timeout = none }) in
+     apply_transition ev (cb sm0.cur_state ev.ev_type ev.content sm0.sdata) sm0)
+    sm
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- PROVED THEOREMS
+-- ═════════════════════════════════════════════════════════════════════════════
+
+-- Theorem 1: A true state change (`eqb sm.cur_state new_st ≡ false`) with no actions
+-- cancels `state_timeout`, clears `postponed`, and prepends postponed events to `queue` in FIFO order!
+pub state_change-replays-postponed-and-cancels-timeout : {D : Type 0}
+  (sm : Statem D) (ev : StatemEvent) (new_st : ℕ) (new_d : D)
+  → eqb sm.cur_state new_st ≡ false
+  → ((apply_transition ev (next_state new_st new_d []) sm).cur_state ≡ new_st)
+    × ((apply_transition ev (next_state new_st new_d []) sm).state_timeout ≡ none)
+    × ((apply_transition ev (next_state new_st new_d []) sm).postponed ≡ [])
+    × ((apply_transition ev (next_state new_st new_d []) sm).queue ≡ sm.postponed ++ sm.queue)
+state_change-replays-postponed-and-cancels-timeout sm ev new_st new_d neq =
+  let h : apply_transition ev (next_state new_st new_d []) sm
+        ≡ record sm {
+            cur_state = new_st;
+            sdata = new_d;
+            hibernating = false;
+            state_timeout = none;
+            queue = sm.postponed ++ sm.queue;
+            postponed = [];
+          } =
+        rw neq refl in
+  ( ap (λ s. s.cur_state) h
+  , ap (λ s. s.state_timeout) h
+  , ap (λ s. s.postponed) h
+  , ap (λ s. s.queue) h )
+
+-- Theorem 2: `keep_state` with `act_postpone` appends the event to `postponed` and preserves `state_timeout`.
+pub keep_state-postpone-preserves-timeout : {D : Type 0}
+  (sm : Statem D) (ev : StatemEvent) (new_d : D)
+  → ((apply_transition ev (keep_state new_d [ act_postpone ]) sm).postponed ≡ sm.postponed ++ [ ev ])
+    × ((apply_transition ev (keep_state new_d [ act_postpone ]) sm).state_timeout ≡ sm.state_timeout)
+keep_state-postpone-preserves-timeout _ _ _ = (refl, refl)
+
+-- Theorem 3: `act_next_event` inserts at the head of `queue` (ahead of existing queued events).
+pub next_event-prepends-to-queue : {D : Type 0}
+  (sm : Statem D) (ev : StatemEvent) (et : EventType) (c : ℕ)
+  → (apply_transition ev (keep_state_and_data [ act_next_event et c ]) sm).queue
+    ≡ record { ev_type = et; content = c } ∷ sm.queue
+next_event-prepends-to-queue _ _ _ _ = refl
+
+-- Theorem 4: `stop_statem` delivers pending reply action, marks `alive = false`, and records `reason`.
+pub stop_statem-replies-and-stops : {D : Type 0}
+  (sm : Statem D) (ev : StatemEvent) (reason : ExitReason) (p : Pid) (r v : ℕ) (d' : D)
+  → ((apply_transition ev (stop_statem reason d' [ act_reply p r v ]) sm).alive ≡ false)
+    × ((apply_transition ev (stop_statem reason d' [ act_reply p r v ]) sm).last_terminate ≡ some reason)
+    × ((apply_transition ev (stop_statem reason d' [ act_reply p r v ]) sm).replies
+        ≡ sm.replies ++ [ record { to_pid = p; tag = r; value = v } ])
+stop_statem-replies-and-stops _ _ _ _ _ _ _ = (refl, refl, refl)
+
+-- Theorem 5: A non-internal event cancels `event_timeout` before running `keep_state_and_data []`.
+pub external_event-cancels-event-timeout : {D : Type 0}
+  (sm : Statem D) (c : ℕ) (cb : ℕ → EventType → ℕ → D → Transition D)
+  → sm.alive ≡ true
+  → cb sm.cur_state ev_cast c sm.sdata ≡ keep_state_and_data []
+  → (step_statem sm (record { ev_type = ev_cast; content = c }) cb).event_timeout ≡ none
+external_event-cancels-event-timeout sm c cb alive_eq cb_eq =
+  let h : step_statem sm (record { ev_type = ev_cast; content = c }) cb
+        ≡ apply_transition (record { ev_type = ev_cast; content = c })
+            (keep_state_and_data []) (record sm { event_timeout = none }) =
+        ap (λ b. cond b (apply_transition (record { ev_type = ev_cast; content = c })
+            (cb sm.cur_state ev_cast c sm.sdata) (record sm { event_timeout = none })) sm) alive_eq
+        ∙ ap (λ t. apply_transition (record { ev_type = ev_cast; content = c }) t (record sm { event_timeout = none })) cb_eq in
+  ap (λ s. s.event_timeout) h

@@ -1,0 +1,274 @@
+-- Formal Erlang/OTP `supervisor` behaviour model & proofs in AnTT.
+--
+-- Mirrors `lib/stdlib/src/supervisor.erl`:
+-- - Strategies: one_for_one, one_for_all, rest_for_one, simple_one_for_one
+-- - Restart types: permanent, transient, temporary
+-- - Shutdown specs: brutal_kill, shutdown_timeout Tick, infinity
+-- - Restart intensity/period sliding window (shuts down supervisor if > intensity restarts in period)
+-- - Reverse-order shutdown of children on one_for_all / rest_for_one / supervisor termination.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from otp.Types use ExitReason, Pid, Tick, custom, kill, killed, noproc, normal, shutdown
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data Strategy : Type 0 where
+  one_for_one : Strategy
+  one_for_all : Strategy
+  rest_for_one : Strategy
+  simple_one_for_one : Strategy
+
+pub data RestartType : Type 0 where
+  permanent : RestartType
+  transient : RestartType
+  temporary : RestartType
+
+pub data ShutdownType : Type 0 where
+  brutal_kill : ShutdownType
+  shutdown_timeout : Tick → ShutdownType
+  infinity : ShutdownType
+
+pub record ChildSpec : Type 0 where
+  pub child_id : ℕ
+  pub restart : RestartType
+  pub shutdown : ShutdownType
+
+pub record ChildEntry : Type 0 where
+  pub spec : ChildSpec
+  pub pid : Option Pid
+  pub restarts : ℕ
+
+pub record SupFlags : Type 0 where
+  pub strategy : Strategy
+  pub intensity : ℕ
+  pub period : Tick
+
+pub record SupState : Type 0 where
+  pub flags : SupFlags
+  pub children : List ChildEntry
+  pub restart_times : List Tick
+  pub next_pid : Pid
+  pub alive : Bool
+  pub shutdown_reason : Option ExitReason
+
+-- ── Exact OTP restart & shutdown rules ───────────────────────────────────────
+
+abbrev pub should_restart : RestartType → ExitReason → Bool
+should_restart permanent _ = true
+should_restart temporary _ = false
+should_restart transient normal = false
+should_restart transient shutdown = false
+should_restart transient _ = true
+
+abbrev pub shutdown_signal : ShutdownType → ExitReason
+shutdown_signal brutal_kill = kill
+shutdown_signal (shutdown_timeout _) = shutdown
+shutdown_signal infinity = shutdown
+
+-- Prune restart timestamps strictly outside the sliding window `[now - period, now]`.
+abbrev pub prune_window : Tick → Tick → List Tick → List Tick
+prune_window _ _ [] = []
+prune_window now period (t ∷ ts) =
+  cond (leb (now - t) period) (t ∷ prune_window now period ts) (prune_window now period ts)
+
+-- Check if recording a restart at `now` exceeds max restart intensity.
+-- OTP rule: if more than `intensity` restarts occur within `period`, shut down supervisor!
+abbrev pub check_intensity : Tick → SupState → (Bool × List Tick)
+check_intensity now sup =
+  let recent = now ∷ prune_window now sup.flags.period sup.restart_times in
+  (ltb sup.flags.intensity (length recent), recent)
+
+-- Helper: find a child by id.
+abbrev pub find_child : ℕ → List ChildEntry → Option ChildEntry
+find_child _ [] = none
+find_child id (c ∷ cs) = cond (eqb c.spec.child_id id) (some c) (find_child id cs)
+
+-- Helper: remove a child by id (used for `simple_one_for_one` temporary child exit).
+abbrev pub remove_child : ℕ → List ChildEntry → List ChildEntry
+remove_child _ [] = []
+remove_child id (c ∷ cs) = cond (eqb c.spec.child_id id) (remove_child id cs) (c ∷ remove_child id cs)
+
+-- Helper: mark a child stopped (`pid = none`) without restarting.
+abbrev pub mark_child_stopped : ℕ → List ChildEntry → List ChildEntry
+mark_child_stopped _ [] = []
+mark_child_stopped id (c ∷ cs) =
+  cond (eqb c.spec.child_id id) (record c { pid = none } ∷ cs) (c ∷ mark_child_stopped id cs)
+
+-- Helper: restart a single child in place (one_for_one / simple_one_for_one).
+abbrev pub restart_one_child : ℕ → Pid → List ChildEntry → List ChildEntry
+restart_one_child _ _ [] = []
+restart_one_child id new_pid (c ∷ cs) =
+  cond (eqb c.spec.child_id id)
+    (record c { pid = some new_pid; restarts = suc c.restarts } ∷ cs)
+    (c ∷ restart_one_child id new_pid cs)
+
+-- Helper: restart ALL children in a list, allocating sequential PIDs.
+abbrev pub restart_all_children : Pid → List ChildEntry → (Pid × List ChildEntry)
+restart_all_children next_p [] = (next_p, [])
+restart_all_children next_p (c ∷ cs) =
+  let rest = restart_all_children (suc next_p) cs in
+  (rest.0, record c { pid = some next_p; restarts = suc c.restarts } ∷ rest.1)
+
+-- Helper: rest_for_one — keep prefix strictly before `id` untouched; restart `id` and all after it.
+abbrev pub restart_from_child : ℕ → Pid → List ChildEntry → (Pid × List ChildEntry)
+restart_from_child _ next_p [] = (next_p, [])
+restart_from_child id next_p (c ∷ cs) =
+  cond (eqb c.spec.child_id id)
+    (restart_all_children next_p (c ∷ cs))
+    (let rest = restart_from_child id next_p cs in (rest.0, c ∷ rest.1))
+
+-- Helper: shut down all children (marking pid = none).
+abbrev pub stop_all_children : List ChildEntry → List ChildEntry
+stop_all_children [] = []
+stop_all_children (c ∷ cs) = record c { pid = none } ∷ stop_all_children cs
+
+-- Max restart intensity reason tag (999 = reached_max_restart_intensity).
+abbrev pub max_intensity_reason : ExitReason
+max_intensity_reason = custom 999
+
+-- Handle child exit event `(child_id, reason)` at logical clock `now`.
+abbrev pub handle_child_exit : Tick → ℕ → ExitReason → SupState → SupState
+handle_child_exit now id reason sup =
+  cond sup.alive
+    (elim (find_child id sup.children) [
+      none ↦ sup
+      | some ch ↦
+          cond (should_restart ch.spec.restart reason)
+            (let chk = check_intensity now sup in
+             cond chk.0
+               -- Exceeded max restart intensity: shut down all children & terminate supervisor.
+               (record sup {
+                 children = stop_all_children sup.children;
+                 restart_times = chk.1;
+                 alive = false;
+                 shutdown_reason = some max_intensity_reason;
+               })
+               -- Within intensity budget: apply supervision strategy.
+               (elim sup.flags.strategy [
+                 one_for_one ↦ record sup {
+                   children = restart_one_child id sup.next_pid sup.children;
+                   restart_times = chk.1;
+                   next_pid = suc sup.next_pid;
+                 }
+                 | simple_one_for_one ↦ record sup {
+                     children = restart_one_child id sup.next_pid sup.children;
+                     restart_times = chk.1;
+                     next_pid = suc sup.next_pid;
+                   }
+                 | one_for_all ↦
+                     let r = restart_all_children sup.next_pid sup.children in
+                     record sup {
+                       children = r.1;
+                       restart_times = chk.1;
+                       next_pid = r.0;
+                     }
+                 | rest_for_one ↦
+                     let r = restart_from_child id sup.next_pid sup.children in
+                     record sup {
+                       children = r.1;
+                       restart_times = chk.1;
+                       next_pid = r.0;
+                     }
+               ]))
+            -- Child should NOT be restarted (temporary, or transient + normal/shutdown).
+            (elim sup.flags.strategy [
+              simple_one_for_one ↦ record sup { children = remove_child id sup.children }
+              | _ ↦ record sup { children = mark_child_stopped id sup.children }
+            ])
+    ])
+    sup
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- PROVED THEOREMS
+-- ═════════════════════════════════════════════════════════════════════════════
+
+-- Theorem 1: `permanent` children are ALWAYS restarted for every exit reason (including normal & shutdown).
+pub permanent-always-restarts : (r : ExitReason) → should_restart permanent r ≡ true
+permanent-always-restarts _ = refl
+
+-- Theorem 2: `temporary` children are NEVER restarted for any exit reason.
+pub temporary-never-restarts : (r : ExitReason) → should_restart temporary r ≡ false
+temporary-never-restarts _ = refl
+
+-- Theorem 3: `transient` children are NOT restarted on `normal` or `shutdown`,
+-- and ARE restarted on abnormal exits (`killed`, `noproc`, `custom code`).
+pub transient-restart-rules : (code : ℕ)
+  → (should_restart transient normal ≡ false)
+    × (should_restart transient shutdown ≡ false)
+    × (should_restart transient killed ≡ true)
+    × (should_restart transient noproc ≡ true)
+    × (should_restart transient (custom code) ≡ true)
+transient-restart-rules _ = (refl, refl, refl, refl, refl)
+
+-- Theorem 4: `brutal_kill` always sends untrappable `kill`; timeout/infinity send `shutdown`.
+pub shutdown_signal-laws : (t : Tick)
+  → (shutdown_signal brutal_kill ≡ kill)
+    × (shutdown_signal (shutdown_timeout t) ≡ shutdown)
+    × (shutdown_signal infinity ≡ shutdown)
+shutdown_signal-laws _ = (refl, refl, refl)
+
+-- Theorem 5: In `one_for_one`, restarting child `id` leaves every sibling `other ≠ id` untouched!
+pub restart_one_child-preserves-sibling : (id other : ℕ) (new_pid : Pid) (cs : List ChildEntry)
+  → eqb id other ≡ false
+  → find_child other (restart_one_child id new_pid cs) ≡ find_child other cs
+restart_one_child-preserves-sibling _ _ _ [] _ = refl
+restart_one_child-preserves-sibling id other new_pid (c ∷ cs) neq =
+  go (eqb c.spec.child_id id) (eqb c.spec.child_id other) refl refl
+    (restart_one_child-preserves-sibling id other new_pid cs neq)
+  where
+    go : (b1 b2 : Bool)
+      → eqb c.spec.child_id id ≡ b1
+      → eqb c.spec.child_id other ≡ b2
+      → find_child other (restart_one_child id new_pid cs) ≡ find_child other cs
+      → find_child other (cond b1 (record c { pid = some new_pid; restarts = suc c.restarts } ∷ cs)
+                                  (c ∷ restart_one_child id new_pid cs))
+        ≡ cond b2 (some c) (find_child other cs)
+    go true true h1 h2 _ = absurd (grind only (h1, h2, neq))
+    go true false _ h2 _ = ap (λ b. cond b (some (record c { pid = some new_pid; restarts = suc c.restarts })) (find_child other cs)) h2
+    go false true _ h2 _ = ap (λ b. cond b (some c) (find_child other (restart_one_child id new_pid cs))) h2
+    go false false _ h2 ih =
+      ap (λ b. cond b (some c) (find_child other (restart_one_child id new_pid cs))) h2 ∙ ih
+
+-- Theorem 6: In `rest_for_one`, a child strictly before the failed child is NEVER restarted!
+pub restart_from_child-preserves-head : (id : ℕ) (next_p : Pid) (c : ChildEntry) (cs : List ChildEntry)
+  → eqb c.spec.child_id id ≡ false
+  → (restart_from_child id next_p (c ∷ cs)).1 ≡ c ∷ (restart_from_child id next_p cs).1
+restart_from_child-preserves-head id next_p c cs neq =
+  ap (λ b. (cond {A = Pid × List ChildEntry} b
+    (restart_all_children next_p (c ∷ cs))
+    (let rest = restart_from_child id next_p cs in (rest.0, c ∷ rest.1))).1) neq
+
+-- Theorem 7: `stop_all_children` leaves every child with `pid = none`.
+abbrev pub all_children_stopped : List ChildEntry → Type 0
+all_children_stopped [] = Unit {0}
+all_children_stopped (c ∷ cs) = (c.pid ≡ none) × all_children_stopped cs
+
+pub stop_all_children-stops-all : (cs : List ChildEntry) → all_children_stopped (stop_all_children cs)
+stop_all_children-stops-all [] = tt
+stop_all_children-stops-all (_ ∷ cs) = (refl, stop_all_children-stops-all cs)
+
+-- Theorem 8: Exceeding intensity (intensity = 0 on first restart) immediately shuts down supervisor.
+pub zero_intensity-shuts-down-on-first-restart : (now id : ℕ) (reason : ExitReason)
+  (ch : ChildEntry) (sup : SupState)
+  → sup.alive ≡ true
+  → sup.flags.intensity ≡ 0
+  → find_child id sup.children ≡ some ch
+  → should_restart ch.spec.restart reason ≡ true
+  → ((handle_child_exit now id reason sup).alive ≡ false)
+    × ((handle_child_exit now id reason sup).shutdown_reason ≡ some max_intensity_reason)
+zero_intensity-shuts-down-on-first-restart now id reason ch sup alive_eq zero_int found_eq rest_eq =
+  let ltb_true : ltb sup.flags.intensity (suc (length (prune_window now sup.flags.period sup.restart_times))) ≡ true =
+        grind only (zero_int) in
+  let h : handle_child_exit now id reason sup
+        ≡ record sup {
+            children = stop_all_children sup.children;
+            restart_times = now ∷ prune_window now sup.flags.period sup.restart_times;
+            alive = false;
+            shutdown_reason = some max_intensity_reason;
+          } =
+        rw (alive_eq, found_eq, rest_eq, ltb_true) refl in
+  (ap (λ s. s.alive) h, ap (λ s. s.shutdown_reason) h)

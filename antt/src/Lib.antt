@@ -3,3 +3,9 @@
 pub mod Types
 pub mod Mailbox
 pub mod Runtime
+pub mod GenServer
+pub mod Supervisor
+pub mod GenStatem
+pub mod GenEvent
+pub mod Application
+pub mod Conformance

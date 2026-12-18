@@ -1,0 +1,151 @@
+-- Formal Erlang/OTP `gen_event` behaviour model & proofs in AnTT.
+--
+-- Mirrors `lib/stdlib/src/gen_event.erl`:
+-- - Event manager holding dynamically registered event handlers `(HandlerId, State)`
+-- - Operations: add_handler, delete_handler, swap_handler, which_handlers,
+--               notify (broadcast), call_handler (targeted synchronous call)
+-- - Handlers may return `ev_ok new_state` or `ev_remove` (auto-removed on event/call).
+
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from otp.Types use eqb_refl
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub HandlerId : Type 0
+HandlerId = ℕ
+
+pub record Handler : Type 0 where
+  pub handler_id : HandlerId
+  pub state : ℕ
+
+pub data EventOutcome : Type 0 where
+  ev_ok : ℕ → EventOutcome
+  ev_remove : EventOutcome
+
+pub data CallOutcome : Type 0 where
+  call_ok : ℕ → ℕ → CallOutcome
+  call_remove : ℕ → CallOutcome
+
+pub record EventManager : Type 0 where
+  pub handlers : List Handler
+
+abbrev pub empty_manager : EventManager
+empty_manager = record { handlers = [] }
+
+abbrev pub has_handler_list : HandlerId → List Handler → Bool
+has_handler_list _ [] = false
+has_handler_list id (h ∷ hs) = eqb h.handler_id id || has_handler_list id hs
+
+abbrev pub has_handler : HandlerId → EventManager → Bool
+has_handler id mgr = has_handler_list id mgr.handlers
+
+abbrev pub which_handlers_list : List Handler → List HandlerId
+which_handlers_list [] = []
+which_handlers_list (h ∷ hs) = h.handler_id ∷ which_handlers_list hs
+
+abbrev pub which_handlers : EventManager → List HandlerId
+which_handlers mgr = which_handlers_list mgr.handlers
+
+abbrev pub add_handler : HandlerId → ℕ → EventManager → EventManager
+add_handler id init_st mgr =
+  record { handlers = record { handler_id = id; state = init_st } ∷ mgr.handlers }
+
+abbrev pub delete_handler_list : HandlerId → List Handler → List Handler
+delete_handler_list _ [] = []
+delete_handler_list id (h ∷ hs) =
+  cond (eqb h.handler_id id) (delete_handler_list id hs) (h ∷ delete_handler_list id hs)
+
+abbrev pub delete_handler : HandlerId → EventManager → EventManager
+delete_handler id mgr = record { handlers = delete_handler_list id mgr.handlers }
+
+abbrev pub swap_handler : HandlerId → HandlerId → ℕ → EventManager → EventManager
+swap_handler old_id new_id new_st mgr =
+  add_handler new_id new_st (delete_handler old_id mgr)
+
+abbrev pub notify_list : (HandlerId → ℕ → ℕ → EventOutcome) → ℕ → List Handler → List Handler
+notify_list _ _ [] = []
+notify_list cb ev (h ∷ hs) =
+  elim (cb h.handler_id ev h.state) [
+    ev_ok st' ↦ record h { state = st' } ∷ notify_list cb ev hs
+    | ev_remove ↦ notify_list cb ev hs
+  ]
+
+abbrev pub notify : (HandlerId → ℕ → ℕ → EventOutcome) → ℕ → EventManager → EventManager
+notify cb ev mgr = record { handlers = notify_list cb ev mgr.handlers }
+
+abbrev pub call_handler_list :
+  (HandlerId → ℕ → ℕ → CallOutcome) → HandlerId → ℕ → List Handler → (Option ℕ × List Handler)
+call_handler_list _ _ _ [] = (none, [])
+call_handler_list cb id req (h ∷ hs) =
+  cond (eqb h.handler_id id)
+    (elim (cb id req h.state) [
+      call_ok rep st' ↦ (some rep, record h { state = st' } ∷ hs)
+      | call_remove rep ↦ (some rep, hs)
+    ])
+    (let rest = call_handler_list cb id req hs in (rest.0, h ∷ rest.1))
+
+abbrev pub call_handler :
+  (HandlerId → ℕ → ℕ → CallOutcome) → HandlerId → ℕ → EventManager → (Option ℕ × EventManager)
+call_handler cb id req mgr =
+  let res = call_handler_list cb id req mgr.handlers in
+  (res.0, record { handlers = res.1 })
+
+-- ═════════════════════════════════════════════════════════════════════════════
+-- PROVED THEOREMS
+-- ═════════════════════════════════════════════════════════════════════════════
+
+-- Theorem 1: `add_handler` makes the handler immediately visible to `has_handler`.
+pub add_handler-present : (id st : ℕ) (mgr : EventManager)
+  → has_handler id (add_handler id st mgr) ≡ true
+add_handler-present id _ mgr =
+  ap (λ b. b || has_handler_list id mgr.handlers) (eqb_refl id)
+
+-- Theorem 2: `delete_handler` removes every instance of `id` from the manager.
+pub delete_handler_list-clears : (id : HandlerId) (hs : List Handler)
+  → has_handler_list id (delete_handler_list id hs) ≡ false
+delete_handler_list-clears _ [] = refl
+delete_handler_list-clears id (h ∷ hs) =
+  go (eqb h.handler_id id) refl (delete_handler_list-clears id hs)
+  where
+    go : (b : Bool) → eqb h.handler_id id ≡ b
+      → has_handler_list id (delete_handler_list id hs) ≡ false
+      → has_handler_list id (cond b (delete_handler_list id hs) (h ∷ delete_handler_list id hs)) ≡ false
+    go true _ ih = ih
+    go false neq ih = ap (λ b'. b' || has_handler_list id (delete_handler_list id hs)) neq ∙ ih
+
+pub delete_handler-clears : (id : HandlerId) (mgr : EventManager)
+  → has_handler id (delete_handler id mgr) ≡ false
+delete_handler-clears id mgr = delete_handler_list-clears id mgr.handlers
+
+-- Theorem 3: `swap_handler old_id new_id` installs `new_id` and removes `old_id` (when `old_id ≠ new_id`).
+pub swap_handler-replaces : (old_id new_id new_st : ℕ) (mgr : EventManager)
+  → eqb new_id old_id ≡ false
+  → (has_handler new_id (swap_handler old_id new_id new_st mgr) ≡ true)
+    × (has_handler old_id (swap_handler old_id new_id new_st mgr) ≡ false)
+swap_handler-replaces old_id new_id new_st mgr neq =
+  ( add_handler-present new_id new_st (delete_handler old_id mgr)
+  , ap (λ b. b || has_handler_list old_id (delete_handler_list old_id mgr.handlers)) neq
+    ∙ delete_handler_list-clears old_id mgr.handlers )
+
+-- Theorem 4: Calling an uninstalled handler returns `none` and leaves handlers unchanged.
+pub call_missing-returns-none :
+  (cb : HandlerId → ℕ → ℕ → CallOutcome) (id req : ℕ) (hs : List Handler)
+  → has_handler_list id hs ≡ false
+  → call_handler_list cb id req hs ≡ (none, hs)
+call_missing-returns-none _ _ _ [] _ = refl
+call_missing-returns-none cb id req (h ∷ hs) absent =
+  go (eqb h.handler_id id) refl absent (λ h'. call_missing-returns-none cb id req hs h')
+  where
+    go : (b : Bool) → eqb h.handler_id id ≡ b
+      → (b || has_handler_list id hs) ≡ false
+      → (has_handler_list id hs ≡ false → call_handler_list cb id req hs ≡ (none, hs))
+      → cond {A = Option ℕ × List Handler} b
+          (elim (cb id req h.state) [ call_ok rep st' ↦ (some rep, record h { state = st' } ∷ hs) | call_remove rep ↦ (some rep, hs) ])
+          (let rest = call_handler_list cb id req hs in (rest.0, h ∷ rest.1))
+        ≡ (none, h ∷ hs)
+    go true _ clash _ = absurd (grind only (clash))
+    go false _ tail_abs ih =
+      ap (λ r. (r.0, h ∷ r.1)) (ih tail_abs)
