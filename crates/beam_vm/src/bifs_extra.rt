@@ -17,7 +17,7 @@ use crate::bigint::{bigint_add, bigint_div_rem, bigint_mul, term_to_bigint};
 use crate::bs::{BitWriter, read_utf8};
 use crate::crypto_hash::{adler32_update, crc32_update, md5_digest};
 use crate::heap::{BigIntObj, Heap, HeapObj, Term};
-use crate::softfloat::{f64_add, f64_div, f64_format, f64_from_i64, f64_mul, f64_neg};
+use crate::softfloat::{f64_add, f64_div, f64_format, f64_format_decimals, f64_format_scientific, f64_from_i64, f64_mul, f64_neg};
 use crate::term::{bigint_to_term, map_put_sorted, term_cmp};
 
 // =========================================================================
@@ -940,8 +940,47 @@ pub fn dispatch_erlang_extra_bif(
             Term::Boxed(idx) => match heap.get(idx) { Some(HeapObj::Float(b)) => *b, _ => return BifResult::Err(ATOM_BADARG) },
             _ => return BifResult::Err(ATOM_BADARG),
         };
+        let mut mode: u8 = 0; // 0 = scientific, 1 = decimals, 2 = short
+        let mut prec: usize = 20;
+        let mut compact = false;
+        if args.len() == 2 {
+            let opts = match list_to_vec(heap, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut oi: usize = 0;
+            while oi < opts.len() {
+                match opts[oi] {
+                    Term::Atom(a) => {
+                        let ab = atoms.get_bytes(a);
+                        if bytes_eq(ab, b"compact") { compact = true; }
+                        else if bytes_eq(ab, b"short") { mode = 2; }
+                    }
+                    Term::Boxed(ti) => {
+                        if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                            if es.len() == 2 {
+                                if let (Term::Atom(ka), Term::Small(nv)) = (es[0], es[1]) {
+                                    if nv < 0 || nv > 249 { return BifResult::Err(ATOM_BADARG); }
+                                    let kb = atoms.get_bytes(ka);
+                                    if bytes_eq(kb, b"decimals") { mode = 1; prec = nv as usize; }
+                                    else if bytes_eq(kb, b"scientific") { mode = 0; prec = nv as usize; }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                oi += 1;
+            }
+        }
         let mut buf = Vec::new();
-        f64_format(bits, &mut buf);
+        if mode == 1 {
+            f64_format_decimals(bits, prec, compact, &mut buf);
+        } else if mode == 2 {
+            f64_format_decimals(bits, 15, true, &mut buf);
+        } else {
+            f64_format_scientific(bits, prec, &mut buf);
+        }
         if bytes_eq(f, b"float_to_binary") {
             return BifResult::Ok(heap.alloc_binary(buf));
         }

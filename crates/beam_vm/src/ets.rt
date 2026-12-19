@@ -682,6 +682,33 @@ fn eval_ms_clause(heap: &mut Heap, atoms: &AtomTable, clause: Term, row: Term) -
     Some(last)
 }
 
+/// Runs a compiled match-spec (`[{Head, Guards, Body}, ...]`) over a list of terms,
+/// prepending results in reverse onto `acc` (matches `ets:match_spec_run_r/3`).
+pub fn run_ms_on_list_r(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    list_term: Term,
+    ms_term: Term,
+    acc_init: Term,
+) -> Option<Term> {
+    let items = match list_to_vec(heap, list_term) { Some(v) => v, None => return None };
+    let clauses = match list_to_vec(heap, ms_term) { Some(v) => v, None => return None };
+    let mut acc = acc_init;
+    let mut i: usize = 0;
+    while i < items.len() {
+        let mut ci: usize = 0;
+        while ci < clauses.len() {
+            if let Some(res) = eval_ms_clause(heap, atoms, clauses[ci], items[i]) {
+                acc = heap.alloc_cons(res, acc);
+                break;
+            }
+            ci += 1;
+        }
+        i += 1;
+    }
+    Some(acc)
+}
+
 #[derive(Drop)]
 pub struct EtsManager {
     pub tables: Vec<EtsTable>,

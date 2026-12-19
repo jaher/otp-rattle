@@ -319,6 +319,20 @@ pub fn dispatch_erlang_guard_bif(
             return BifResult::Ok(bool_term(is_fun_arity(heap, a, ar)));
         }
     }
+    if args.len() == 3 && bytes_eq(name, b"is_integer") {
+        let val = args[0];
+        let lo = args[1];
+        let hi = args[2];
+        if !is_integer(heap, lo) || !is_integer(heap, hi) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if !is_integer(heap, val) {
+            return BifResult::Ok(bool_term(false));
+        }
+        let ok = term_cmp(heap, atoms, val, lo, false) >= 0
+            && term_cmp(heap, atoms, val, hi, false) <= 0;
+        return BifResult::Ok(bool_term(ok));
+    }
     BifResult::NotFound
 }
 

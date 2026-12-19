@@ -49,6 +49,7 @@ pub struct MonitorLink {
     pub mon_ref: u64,
     pub watcher: u64,
     pub target: u64,
+    pub tag: Term,
 }
 
 #[derive(Copy, Clone)]

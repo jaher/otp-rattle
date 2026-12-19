@@ -302,3 +302,166 @@ pub fn f64_format(bits: u64, out: &mut Vec<u8>) {
         i += 1;
     }
 }
+
+/// Formats IEEE-754 binary64 bits in scientific notation (e.g. `3.50000000000000000000e+00`)
+/// matching Erlang/OTP `erlang:float_to_list/1` and `{scientific, Prec}`.
+pub fn f64_format_scientific(bits: u64, prec: usize, out: &mut Vec<u8>) {
+    if f64_is_nan(bits) { push_bytes(out, b"nan"); return; }
+    if f64_is_inf(bits) {
+        if (bits & F64_SIGN_MASK) != 0 { push_bytes(out, b"-inf"); } else { push_bytes(out, b"inf"); }
+        return;
+    }
+    let neg = (bits & F64_SIGN_MASK) != 0;
+    if neg { out.push(b'-'); }
+    let p = if prec > 249 { 249 } else { prec };
+    if f64_is_zero(bits) {
+        out.push(b'0');
+        if p > 0 {
+            out.push(b'.');
+            let mut k: usize = 0;
+            while k < p { out.push(b'0'); k += 1; }
+        }
+        push_bytes(out, b"e+00");
+        return;
+    }
+    let ten = f64_from_i64(10);
+    let one = f64_from_i64(1);
+    let mut val = f64_abs(bits);
+    let mut exp10: i32 = 0;
+    // Normalize into [1.0, 10.0)
+    let mut guard: usize = 0;
+    while f64_cmp(val, ten) >= 0 && guard < 400 {
+        val = match f64_div(val, ten) { Some(v) => v, None => break };
+        exp10 += 1;
+        guard += 1;
+    }
+    guard = 0;
+    while f64_cmp(val, one) < 0 && guard < 400 {
+        val = f64_mul(val, ten);
+        exp10 -= 1;
+        guard += 1;
+    }
+    // Extract (p + 2) digits and round on the last digit
+    let total = p + 1;
+    let mut digits = Vec::new();
+    let mut i: usize = 0;
+    while i < total + 1 {
+        let d = match f64_to_i64_trunc(val) {
+            Some(v) => if v < 0 { 0u8 } else if v > 9 { 9u8 } else { v as u8 },
+            None => 0u8,
+        };
+        digits.push(d);
+        val = f64_sub(val, f64_from_i64(d as i64));
+        val = f64_mul(val, ten);
+        i += 1;
+    }
+    let round_up = digits[total] >= 5;
+    let _ = digits.pop();
+    if round_up {
+        let mut idx = total;
+        let mut carry = true;
+        while idx > 0 && carry {
+            idx -= 1;
+            if digits[idx] < 9 {
+                digits[idx] += 1;
+                carry = false;
+            } else {
+                digits[idx] = 0;
+            }
+        }
+        if carry {
+            digits[0] = 1;
+            exp10 += 1;
+        }
+    }
+    out.push(b'0' + digits[0]);
+    if p > 0 {
+        out.push(b'.');
+        let mut k: usize = 1;
+        while k <= p {
+            out.push(b'0' + digits[k]);
+            k += 1;
+        }
+    }
+    out.push(b'e');
+    if exp10 < 0 {
+        out.push(b'-');
+        let ae = (-exp10) as u64;
+        if ae < 10 { out.push(b'0'); }
+        push_u64(out, ae);
+    } else {
+        out.push(b'+');
+        let ae = exp10 as u64;
+        if ae < 10 { out.push(b'0'); }
+        push_u64(out, ae);
+    }
+}
+
+/// Formats IEEE-754 binary64 bits with `{decimals, N}` (and optional `compact`).
+pub fn f64_format_decimals(bits: u64, decimals: usize, compact: bool, out: &mut Vec<u8>) {
+    if f64_is_nan(bits) { push_bytes(out, b"nan"); return; }
+    if f64_is_inf(bits) {
+        if (bits & F64_SIGN_MASK) != 0 { push_bytes(out, b"-inf"); } else { push_bytes(out, b"inf"); }
+        return;
+    }
+    let neg = (bits & F64_SIGN_MASK) != 0;
+    let dec = if decimals > 249 { 249 } else { decimals };
+    if f64_is_zero(bits) {
+        if neg { out.push(b'-'); }
+        out.push(b'0');
+        if dec > 0 {
+            out.push(b'.');
+            let count = if compact { 1 } else { dec };
+            let mut k: usize = 0;
+            while k < count { out.push(b'0'); k += 1; }
+        }
+        return;
+    }
+    if neg { out.push(b'-'); }
+    let abs_bits = f64_abs(bits);
+    let whole: u64 = match f64_to_i64_trunc(abs_bits) {
+        Some(w) => w as u64,
+        None => {
+            f64_format_scientific(abs_bits, 15, out);
+            return;
+        }
+    };
+    let whole_f = f64_from_u64_signed(0, whole);
+    let mut frac = f64_sub(abs_bits, whole_f);
+    let ten = f64_from_i64(10);
+    let mut fdigs = Vec::new();
+    let mut i: usize = 0;
+    while i < dec + 1 {
+        frac = f64_mul(frac, ten);
+        let d = match f64_to_i64_trunc(frac) {
+            Some(v) => if v < 0 { 0u8 } else if v > 9 { 9u8 } else { v as u8 },
+            None => 0u8,
+        };
+        fdigs.push(d);
+        frac = f64_sub(frac, f64_from_i64(d as i64));
+        i += 1;
+    }
+    let mut carry = fdigs[dec] >= 5;
+    let _ = fdigs.pop();
+    let mut k = dec;
+    while k > 0 && carry {
+        k -= 1;
+        if fdigs[k] < 9 {
+            fdigs[k] += 1;
+            carry = false;
+        } else {
+            fdigs[k] = 0;
+        }
+    }
+    let final_whole = if carry { whole + 1 } else { whole };
+    push_u64(out, final_whole);
+    if dec > 0 {
+        out.push(b'.');
+        let mut end = dec;
+        if compact {
+            while end > 1 && fdigs[end - 1] == 0 { end -= 1; }
+        }
+        let mut j: usize = 0;
+        while j < end { out.push(b'0' + fdigs[j]); j += 1; }
+    }
+}
