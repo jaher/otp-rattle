@@ -4,7 +4,7 @@
 //!   number < atom < reference < fun < port < pid < tuple < map < nil < list < bitstring
 
 use std::vec::Vec;
-use crate::atom::{AtomTable, bytes_cmp};
+use crate::atom::{AtomTable, bytes_cmp, bytes_eq};
 use crate::heap::{BigIntObj, BinaryObj, Heap, HeapObj, Term};
 use crate::softfloat::{F64_SIGN_MASK, F64_ZERO, f64_add, f64_cmp, f64_format, f64_from_i64, f64_from_u64_signed, f64_mul};
 
@@ -421,8 +421,21 @@ pub fn format_term(heap: &Heap, atoms: &AtomTable, t: Term, out: &mut Vec<u8>) {
     }
 }
 
+fn is_erl_reserved_word(b: &[u8]) -> bool {
+    bytes_eq(b, b"after") || bytes_eq(b, b"and") || bytes_eq(b, b"andalso")
+        || bytes_eq(b, b"band") || bytes_eq(b, b"begin") || bytes_eq(b, b"bnot")
+        || bytes_eq(b, b"bor") || bytes_eq(b, b"bsl") || bytes_eq(b, b"bsr")
+        || bytes_eq(b, b"bxor") || bytes_eq(b, b"case") || bytes_eq(b, b"catch")
+        || bytes_eq(b, b"cond") || bytes_eq(b, b"div") || bytes_eq(b, b"else")
+        || bytes_eq(b, b"end") || bytes_eq(b, b"fun") || bytes_eq(b, b"if")
+        || bytes_eq(b, b"let") || bytes_eq(b, b"maybe") || bytes_eq(b, b"not")
+        || bytes_eq(b, b"of") || bytes_eq(b, b"or") || bytes_eq(b, b"orelse")
+        || bytes_eq(b, b"receive") || bytes_eq(b, b"rem") || bytes_eq(b, b"try")
+        || bytes_eq(b, b"when") || bytes_eq(b, b"xor")
+}
+
 fn format_atom(bytes: &[u8], out: &mut Vec<u8>) {
-    let mut simple = !bytes.is_empty() && bytes[0] >= b'a' && bytes[0] <= b'z';
+    let mut simple = !bytes.is_empty() && bytes[0] >= b'a' && bytes[0] <= b'z' && !is_erl_reserved_word(bytes);
     let mut i: usize = 0;
     while simple && i < bytes.len() {
         let c = bytes[i];
@@ -440,7 +453,14 @@ fn format_atom(bytes: &[u8], out: &mut Vec<u8>) {
         push_bytes(out, bytes);
     } else {
         out.push(b'\'');
-        push_bytes(out, bytes);
+        let mut j: usize = 0;
+        while j < bytes.len() {
+            if bytes[j] == b'\'' || bytes[j] == b'\\' {
+                out.push(b'\\');
+            }
+            out.push(bytes[j]);
+            j += 1;
+        }
         out.push(b'\'');
     }
 }

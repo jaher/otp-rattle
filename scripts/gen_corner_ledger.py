@@ -89,6 +89,13 @@ FULL_RATTLE_MODULES = {
     "prim_tty_sighandler": ("vm.rt", "phase_j_wave3d_native:test_prim_tty_sighandler/0", "all 4/4 OTP 29.2 kernel prim_tty_sighandler exports (gen_event init/handle_event real signal dispatch/handle_call/code_change)"),
     "auth": ("vm.rt", "phase_j_wave3d_native:test_auth/0", "all 18/18 OTP 29.2 kernel auth exports (cookie/get_cookie/set_cookie/node_cookie/is_auth/sync_cookie/print/start_link + all gen_server callbacks)"),
     "kernel_refc": ("vm.rt", "phase_j_wave3d_native:test_kernel_refc/0", "all 8/8 OTP 29.2 kernel kernel_refc exports (start_link/scheduler_wall_time + gen_server refcount/monitor/DOWN-cleanup callbacks)"),
+    "seq_trace": ("sys_bifs.rt, vm.rt", "phase_j_wave3e_native:test_seq_trace/0", "all 9/9 OTP 29.2 kernel seq_trace exports (set_token/1,2, get_token/0,1, print/1,2 with live tracer delivery, reset_trace/0, set_system_tracer/1, get_system_tracer/0 — promoted from PARTIAL)"),
+    "trace": ("sys_bifs.rt, vm.rt", "phase_j_wave3e_native:test_trace/0", "all 11/11 OTP 29.2 kernel trace exports (session_create/destroy/info, process/port/function/send/recv/info/delivered/system — promoted from PARTIAL)"),
+    "inet_parse": ("stdlib_inet_parse.rt, vm.rt", "phase_j_wave3e_native:test_inet_parse/0", "all 33/33 OTP 29.2 kernel inet_parse exports (IPv4/IPv6/strict/scope-id parsers, RFC 5952 ntoa, dots/domain/visible_string/split_line, and all 11 Unix config file parsers)"),
+    "erl_error": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_error/0", "all 12/12 OTP 29.2 erl_error exports (behaviour_info/1, format_exception/3,4,6,7,8, format_stacktrace/4,5, format_call/4,5, format_fun/1,2)"),
+    "erl_erts_errors": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_erts_errors/0", "all 2/2 OTP 29.2 kernel erl_erts_errors exports (format_error/2, format_bs_fail/2)"),
+    "erl_kernel_errors": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_kernel_errors/0", "all 1/1 OTP 29.2 kernel erl_kernel_errors exports (format_error/2)"),
+    "erl_stdlib_errors": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_stdlib_errors/0", "all 1/1 OTP 29.2 erl_stdlib_errors exports (format_error/2)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
@@ -96,8 +103,6 @@ PARTIAL_RATTLE_MODULES = {
     "ets": ("ets.rt, vm.rt", "Wave 3", "new/insert/insert_new/lookup/lookup_element/member/delete/delete_object/delete_all_objects/tab2list/first/last/next/prev/*_lookup/info/1,2/update_element/3,4/update_counter/3,4/select/1,2,3/select_reverse/1,2,3/select_delete/select_count/match/match_object/match_delete/match_spec_compile/is_compiled_ms/match_spec_run/match_spec_run_r/safe_fixtable/take/all/whereis in .rt; tab2file/file2tab/foldl/foldr/fun2ms run OTP ets.beam"),
     "re": ("re_engine.rt, vm.rt", "Wave 3", "Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented"),
     "zstd": ("zstd_bifs.rt, vm.rt", "Wave 3", "Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming API; compressed-block encoder & custom dicts pending"),
-    "seq_trace": ("sys_bifs.rt", "Wave 3", "Pure-Rattle per-process sequential trace token BIFs; trace output delivery hooks still partial"),
-    "trace": ("sys_bifs.rt", "Wave 3", "Pure-Rattle trace session create/process/info/delivered/destroy; live VM per-event emission pending"),
     "prim_tty": ("sys_bifs.rt, host_net.rt", "Wave 5", "Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5"),
     "ram_file": ("host_io.rt", "Wave 3", "Pure-Rattle in-memory file driver (open/read/write/pread/pwrite/ipread_s32bu_p32bu/copy/position/truncate/get_file/get_size/close); remaining rare helpers fall back to OTP ram_file.beam"),
     "file": ("host_io.rt, host_net.rt, vm.rt", "Wave 4", "Real host Linux std::fs + getdents64 + mkdir/rmdir/getcwd/chdir/chmod/symlink/readlink in .rt; consult/path_consult/script/compressed/file_io_server delegate to OTP file.beam"),

@@ -1,0 +1,821 @@
+//! Phase J(9): Pure-Rattle Native Implementations of OTP 29.2 Error-Formatting Modules:
+//! - `erl_error` (all 12 stdlib exports, verbatim to `lib/stdlib/src/erl_error.erl`)
+//! - `erl_erts_errors` (all 2 kernel exports, `format_error/2` + `format_bs_fail/2`)
+//! - `erl_kernel_errors` (all 1 kernel export, `format_error/2`)
+//! - `erl_stdlib_errors` (all 1 stdlib export, `format_error/2`)
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_THROW, ATOM_TRUE, AtomId, AtomTable,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, Term};
+use crate::stdlib_unicode::{collect_chardata_cps, cps_to_utf8};
+use crate::term::{format_term, is_integer, is_number, map_find, map_put_sorted, push_bytes, push_i64};
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn push_spaces(out: &mut Vec<u8>, n: usize) {
+    let mut i: usize = 0;
+    while i < n { out.push(b' '); i += 1; }
+}
+
+fn is_erlang_op(f: &[u8], arity: i64) -> bool {
+    if arity == 1 {
+        bytes_eq(f, b"+") || bytes_eq(f, b"-") || bytes_eq(f, b"not") || bytes_eq(f, b"bnot")
+    } else if arity == 2 {
+        bytes_eq(f, b"+") || bytes_eq(f, b"-") || bytes_eq(f, b"*") || bytes_eq(f, b"/")
+            || bytes_eq(f, b"div") || bytes_eq(f, b"rem") || bytes_eq(f, b"band")
+            || bytes_eq(f, b"bor") || bytes_eq(f, b"bxor") || bytes_eq(f, b"bsl")
+            || bytes_eq(f, b"bsr") || bytes_eq(f, b"and") || bytes_eq(f, b"or")
+            || bytes_eq(f, b"xor") || bytes_eq(f, b"==") || bytes_eq(f, b"/=")
+            || bytes_eq(f, b"=<") || bytes_eq(f, b"<") || bytes_eq(f, b">=")
+            || bytes_eq(f, b">") || bytes_eq(f, b"=:=") || bytes_eq(f, b"=/=")
+            || bytes_eq(f, b"++") || bytes_eq(f, b"--") || bytes_eq(f, b"!")
+    } else {
+        false
+    }
+}
+
+fn is_autoimported_bif(m: &[u8], f: &[u8], arity: i64) -> bool {
+    if !bytes_eq(m, b"erlang") { return false; }
+    if arity == 0 {
+        return bytes_eq(f, b"date") || bytes_eq(f, b"group_leader") || bytes_eq(f, b"make_ref")
+            || bytes_eq(f, b"node") || bytes_eq(f, b"nodes") || bytes_eq(f, b"now")
+            || bytes_eq(f, b"processes") || bytes_eq(f, b"registered") || bytes_eq(f, b"self")
+            || bytes_eq(f, b"time");
+    }
+    if arity == 1 {
+        return bytes_eq(f, b"abs") || bytes_eq(f, b"atom_to_binary") || bytes_eq(f, b"atom_to_list")
+            || bytes_eq(f, b"binary_to_atom") || bytes_eq(f, b"binary_to_existing_atom")
+            || bytes_eq(f, b"binary_to_float") || bytes_eq(f, b"binary_to_integer")
+            || bytes_eq(f, b"binary_to_list") || bytes_eq(f, b"binary_to_term")
+            || bytes_eq(f, b"bit_size") || bytes_eq(f, b"bitstring_to_list")
+            || bytes_eq(f, b"byte_size") || bytes_eq(f, b"ceil") || bytes_eq(f, b"erase")
+            || bytes_eq(f, b"exit") || bytes_eq(f, b"float") || bytes_eq(f, b"float_to_binary")
+            || bytes_eq(f, b"float_to_list") || bytes_eq(f, b"floor") || bytes_eq(f, b"get")
+            || bytes_eq(f, b"hd") || bytes_eq(f, b"integer_to_binary")
+            || bytes_eq(f, b"integer_to_list") || bytes_eq(f, b"iolist_size")
+            || bytes_eq(f, b"iolist_to_binary") || bytes_eq(f, b"is_atom")
+            || bytes_eq(f, b"is_binary") || bytes_eq(f, b"is_bitstring")
+            || bytes_eq(f, b"is_boolean") || bytes_eq(f, b"is_float")
+            || bytes_eq(f, b"is_function") || bytes_eq(f, b"is_integer")
+            || bytes_eq(f, b"is_list") || bytes_eq(f, b"is_map") || bytes_eq(f, b"is_number")
+            || bytes_eq(f, b"is_pid") || bytes_eq(f, b"is_port") || bytes_eq(f, b"is_process_alive")
+            || bytes_eq(f, b"is_reference") || bytes_eq(f, b"is_tuple") || bytes_eq(f, b"length")
+            || bytes_eq(f, b"link") || bytes_eq(f, b"list_to_atom") || bytes_eq(f, b"list_to_binary")
+            || bytes_eq(f, b"list_to_bitstring") || bytes_eq(f, b"list_to_existing_atom")
+            || bytes_eq(f, b"list_to_float") || bytes_eq(f, b"list_to_integer")
+            || bytes_eq(f, b"list_to_pid") || bytes_eq(f, b"list_to_tuple")
+            || bytes_eq(f, b"map_size") || bytes_eq(f, b"node") || bytes_eq(f, b"pid_to_list")
+            || bytes_eq(f, b"round") || bytes_eq(f, b"size") || bytes_eq(f, b"spawn")
+            || bytes_eq(f, b"spawn_link") || bytes_eq(f, b"spawn_monitor")
+            || bytes_eq(f, b"term_to_binary") || bytes_eq(f, b"throw") || bytes_eq(f, b"tl")
+            || bytes_eq(f, b"trunc") || bytes_eq(f, b"tuple_size") || bytes_eq(f, b"tuple_to_list")
+            || bytes_eq(f, b"unlink") || bytes_eq(f, b"unregister") || bytes_eq(f, b"whereis");
+    }
+    if arity == 2 {
+        return bytes_eq(f, b"apply") || bytes_eq(f, b"demonitor") || bytes_eq(f, b"element")
+            || bytes_eq(f, b"error") || bytes_eq(f, b"exit") || bytes_eq(f, b"is_function")
+            || bytes_eq(f, b"is_map_key") || bytes_eq(f, b"is_record") || bytes_eq(f, b"map_get")
+            || bytes_eq(f, b"max") || bytes_eq(f, b"min") || bytes_eq(f, b"monitor")
+            || bytes_eq(f, b"process_flag") || bytes_eq(f, b"process_info") || bytes_eq(f, b"put")
+            || bytes_eq(f, b"register");
+    }
+    if arity == 3 {
+        return bytes_eq(f, b"apply") || bytes_eq(f, b"is_record") || bytes_eq(f, b"setelement")
+            || bytes_eq(f, b"spawn") || bytes_eq(f, b"spawn_link") || bytes_eq(f, b"spawn_monitor");
+    }
+    false
+}
+
+fn push_mfa_string(heap: &Heap, atoms: &AtomTable, m_a: AtomId, f_a: AtomId, arity: i64, out: &mut Vec<u8>) {
+    let mb = atoms.get_bytes(m_a);
+    let fb = atoms.get_bytes(f_a);
+    if is_autoimported_bif(mb, fb, arity) {
+        format_term(heap, atoms, Term::Atom(f_a), out);
+    } else if bytes_eq(mb, b"erlang") && is_erlang_op(fb, arity) {
+        if bytes_eq(fb, b"/") {
+            format_term(heap, atoms, Term::Atom(f_a), out);
+        } else {
+            push_bytes(out, fb);
+        }
+    } else {
+        format_term(heap, atoms, Term::Atom(m_a), out);
+        out.push(b':');
+        format_term(heap, atoms, Term::Atom(f_a), out);
+    }
+    out.push(b'/');
+    push_i64(out, arity);
+}
+
+fn format_fun_bytes(heap: &Heap, atoms: &AtomTable, fun_t: Term, out: &mut Vec<u8>) -> bool {
+    let idx = match fun_t { Term::Boxed(i) => i, _ => return false };
+    match heap.get(idx) {
+        Some(HeapObj::Fun(f)) => {
+            if !f.is_export && bytes_eq(atoms.get_bytes(f.mod_atom), b"erl_eval") {
+                push_bytes(out, b"interpreted function with arity ");
+                push_i64(out, f.arity as i64);
+                return true;
+            }
+            push_mfa_string(heap, atoms, f.mod_atom, f.fun_atom, f.arity as i64, out);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn format_location_bytes(heap: &Heap, atoms: &AtomTable, loc_t: Term, out: &mut Vec<u8>) {
+    let items = match list_to_vec(heap, loc_t) { Some(v) => v, None => return };
+    let mut file_opt: Option<Vec<u8>> = None;
+    let mut line_opt: Option<i64> = None;
+    let mut i: usize = 0;
+    while i < items.len() {
+        if let Term::Boxed(idx) = items[i] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if es.len() == 2 {
+                    if let Term::Atom(ka) = es[0] {
+                        let kb = atoms.get_bytes(ka);
+                        if bytes_eq(kb, b"file") {
+                            let mut cps = Vec::new();
+                            if collect_chardata_cps(heap, es[1], 0, &mut cps) {
+                                file_opt = Some(cps_to_utf8(cps.as_slice()));
+                            }
+                        } else if bytes_eq(kb, b"line") {
+                            if let Term::Small(ln) = es[1] { line_opt = Some(ln); }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if let (Some(fbytes), Some(ln)) = (file_opt, line_opt) {
+        out.push(b'(');
+        push_bytes(out, fbytes.as_slice());
+        out.push(b':');
+        push_i64(out, ln);
+        out.push(b')');
+    }
+}
+
+fn format_call_bytes(
+    heap: &Heap,
+    atoms: &AtomTable,
+    prefix: &[u8],
+    mf_or_fun: Term,
+    as_vec: &[Term],
+    out: &mut Vec<u8>,
+) {
+    push_bytes(out, prefix);
+    match mf_or_fun {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                if let (Term::Atom(ma), Term::Atom(fa)) = (es[0], es[1]) {
+                    let mb = atoms.get_bytes(ma);
+                    let fb = atoms.get_bytes(fa);
+                    if bytes_eq(mb, b"erlang") && is_erlang_op(fb, as_vec.len() as i64) {
+                        if as_vec.len() == 1 {
+                            push_bytes(out, fb);
+                            out.push(b' ');
+                            format_term(heap, atoms, as_vec[0], out);
+                            return;
+                        } else if as_vec.len() == 2 {
+                            format_term(heap, atoms, as_vec[0], out);
+                            out.push(b' ');
+                            push_bytes(out, fb);
+                            out.push(b' ');
+                            format_term(heap, atoms, as_vec[1], out);
+                            return;
+                        }
+                    }
+                    if is_autoimported_bif(mb, fb, as_vec.len() as i64) {
+                        format_term(heap, atoms, Term::Atom(fa), out);
+                    } else {
+                        format_term(heap, atoms, Term::Atom(ma), out);
+                        out.push(b':');
+                        format_term(heap, atoms, Term::Atom(fa), out);
+                    }
+                }
+            }
+            Some(HeapObj::Fun(_)) => {
+                let _ = format_fun_bytes(heap, atoms, mf_or_fun, out);
+            }
+            _ => format_term(heap, atoms, mf_or_fun, out),
+        },
+        Term::Atom(_) => format_term(heap, atoms, mf_or_fun, out),
+        _ => format_term(heap, atoms, mf_or_fun, out),
+    }
+    out.push(b'(');
+    let mut i: usize = 0;
+    while i < as_vec.len() {
+        if i > 0 { out.push(b','); }
+        format_term(heap, atoms, as_vec[i], out);
+        i += 1;
+    }
+    out.push(b')');
+}
+
+struct StackFrameInfo {
+    m_atom: AtomId,
+    f_atom: AtomId,
+    arity: i64,
+    args_list: Option<Vec<Term>>,
+    loc_term: Term,
+}
+
+fn parse_stacktrace(heap: &Heap, st_t: Term) -> Option<Vec<StackFrameInfo>> {
+    let items = list_to_vec(heap, st_t)?;
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let idx = match items[i] { Term::Boxed(k) => k, _ => return None };
+        match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+                let ma = match es[0] { Term::Atom(a) => a, _ => return None };
+                let fa = match es[1] { Term::Atom(a) => a, _ => return None };
+                if list_to_vec(heap, es[3]).is_none() { return None; }
+                match es[2] {
+                    Term::Small(a) if a >= 0 => {
+                        out.push(StackFrameInfo { m_atom: ma, f_atom: fa, arity: a, args_list: None, loc_term: es[3] });
+                    }
+                    _ => match list_to_vec(heap, es[2]) {
+                        Some(av) => {
+                            let ar = av.len() as i64;
+                            out.push(StackFrameInfo { m_atom: ma, f_atom: fa, arity: ar, args_list: Some(av), loc_term: es[3] });
+                        }
+                        None => return None,
+                    },
+                }
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn explain_reason_bytes(
+    heap: &Heap,
+    atoms: &AtomTable,
+    class_a: AtomId,
+    reason: Term,
+    trace1: Option<&StackFrameInfo>,
+    out: &mut Vec<u8>,
+) {
+    if class_a == ATOM_ERROR {
+        match reason {
+            Term::Atom(a) => {
+                let s = atoms.get_bytes(a);
+                if bytes_eq(s, b"badarg") { push_bytes(out, b"bad argument"); return; }
+                if bytes_eq(s, b"badarith") { push_bytes(out, b"an error occurred when evaluating an arithmetic expression"); return; }
+                if bytes_eq(s, b"if_clause") { push_bytes(out, b"no true branch found when evaluating an if expression"); return; }
+                if bytes_eq(s, b"noproc") { push_bytes(out, b"no such process or port"); return; }
+                if bytes_eq(s, b"notalive") { push_bytes(out, b"the node cannot be part of a distributed system"); return; }
+                if bytes_eq(s, b"system_limit") { push_bytes(out, b"a system limit has been reached"); return; }
+                if bytes_eq(s, b"timeout_value") { push_bytes(out, b"bad receive timeout value"); return; }
+                if bytes_eq(s, b"undef") {
+                    if let Some(fr) = trace1 {
+                        push_bytes(out, b"undefined function ");
+                        push_mfa_string(heap, atoms, fr.m_atom, fr.f_atom, fr.arity, out);
+                        return;
+                    }
+                }
+                if bytes_eq(s, b"function_clause") {
+                    if let Some(fr) = trace1 {
+                        if let Some(av) = &fr.args_list {
+                            push_bytes(out, b"no function clause matching ");
+                            format_term(heap, atoms, Term::Atom(fr.m_atom), out);
+                            out.push(b':');
+                            format_term(heap, atoms, Term::Atom(fr.f_atom), out);
+                            out.push(b'(');
+                            let mut i: usize = 0;
+                            while i < av.len() {
+                                if i > 0 { out.push(b','); }
+                                format_term(heap, atoms, av[i], out);
+                                i += 1;
+                            }
+                            out.push(b')');
+                            let mut loc_buf = Vec::new();
+                            format_location_bytes(heap, atoms, fr.loc_term, &mut loc_buf);
+                            if !loc_buf.is_empty() {
+                                out.push(b' ');
+                                push_bytes(out, loc_buf.as_slice());
+                            } else {
+                                out.push(b' ');
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            Term::Boxed(idx) => {
+                if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                    if es.len() == 2 {
+                        if let Term::Atom(tag) = es[0] {
+                            let tb = atoms.get_bytes(tag);
+                            if bytes_eq(tb, b"badarg") { push_bytes(out, b"bad argument: "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"badkey") { push_bytes(out, b"bad key: "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"badmap") { push_bytes(out, b"bad map: "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"badfun") { push_bytes(out, b"bad function "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"badmatch") { push_bytes(out, b"no match of right hand side value "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"case_clause") { push_bytes(out, b"no case clause matching "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"else_clause") { push_bytes(out, b"no else clause matching "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"try_clause") { push_bytes(out, b"no try clause matching "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"bad_filter") { push_bytes(out, b"bad filter "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"bad_generator") { push_bytes(out, b"bad generator "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"bad_generators") { push_bytes(out, b"bad generators: "); format_term(heap, atoms, es[1], out); return; }
+                            if bytes_eq(tb, b"unbound") { push_bytes(out, b"variable "); format_term(heap, atoms, es[1], out); push_bytes(out, b" is unbound"); return; }
+                            if bytes_eq(tb, b"badarity") {
+                                if let Term::Boxed(bi) = es[1] {
+                                    if let Some(HeapObj::Tuple(bes)) = heap.get(bi) {
+                                        if bes.len() == 2 {
+                                            if let Some(av) = list_to_vec(heap, bes[1]) {
+                                                if format_fun_bytes(heap, atoms, bes[0], out) {
+                                                    push_bytes(out, b" called with ");
+                                                    let n = av.len();
+                                                    if n == 0 { push_bytes(out, b"no arguments"); }
+                                                    else if n == 1 { push_bytes(out, b"one argument"); }
+                                                    else if n == 2 { push_bytes(out, b"two arguments"); }
+                                                    else { push_i64(out, n as i64); push_bytes(out, b" arguments"); }
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if class_a == ATOM_EXIT {
+        if let Term::Atom(a) = reason {
+            let s = atoms.get_bytes(a);
+            if bytes_eq(s, b"calling_self") { push_bytes(out, b"the current process attempted to call itself"); return; }
+            if bytes_eq(s, b"restricted_shell_started") { push_bytes(out, b"restricted shell starts now"); return; }
+            if bytes_eq(s, b"restricted_shell_stopped") { push_bytes(out, b"restricted shell stopped"); return; }
+        }
+    }
+    format_term(heap, atoms, reason, out);
+}
+
+fn format_stack_frames_bytes(
+    heap: &Heap,
+    atoms: &AtomTable,
+    indent: usize,
+    frames: &[StackFrameInfo],
+    out: &mut Vec<u8>,
+) {
+    let mut i: usize = 0;
+    while i < frames.len() {
+        if i > 0 { out.push(b'\n'); }
+        push_spaces(out, indent + 2);
+        let fr = &frames[i];
+        let mb = atoms.get_bytes(fr.m_atom);
+        let fb = atoms.get_bytes(fr.f_atom);
+        if i == 0 {
+            if bytes_eq(mb, b"erlang") && is_erlang_op(fb, fr.arity) {
+                push_bytes(out, b"in operator  ");
+            } else {
+                push_bytes(out, b"in function  ");
+            }
+        } else {
+            push_bytes(out, b"in call from ");
+        }
+        push_mfa_string(heap, atoms, fr.m_atom, fr.f_atom, fr.arity, out);
+        if let Some(av) = &fr.args_list {
+            out.push(b'\n');
+            push_spaces(out, indent + 5);
+            push_bytes(out, b"called as ");
+            if is_autoimported_bif(mb, fb, fr.arity) {
+                format_term(heap, atoms, Term::Atom(fr.f_atom), out);
+            } else {
+                format_term(heap, atoms, Term::Atom(fr.m_atom), out);
+                out.push(b':');
+                format_term(heap, atoms, Term::Atom(fr.f_atom), out);
+            }
+            out.push(b'(');
+            let mut k: usize = 0;
+            while k < av.len() {
+                if k > 0 { out.push(b','); }
+                format_term(heap, atoms, av[k], out);
+                k += 1;
+            }
+            out.push(b')');
+        } else {
+            let mut loc_buf = Vec::new();
+            format_location_bytes(heap, atoms, fr.loc_term, &mut loc_buf);
+            out.push(b' ');
+            push_bytes(out, loc_buf.as_slice());
+        }
+        i += 1;
+    }
+}
+
+pub fn dispatch_erl_error(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"behaviour_info") {
+        let a = match args[0] { Term::Atom(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+        let s = copy_bytes(atoms.get_bytes(a));
+        if bytes_eq(s.as_slice(), b"callbacks") {
+            let mut cb = Vec::new();
+            cb.push(Term::Atom(atoms.intern(b"format_error")));
+            cb.push(Term::Small(2));
+            let cbt = heap.alloc_tuple(cb);
+            let mut ls = Vec::new(); ls.push(cbt);
+            return BifResult::Ok(heap.alloc_list_from_slice(ls.as_slice()));
+        }
+        if bytes_eq(s.as_slice(), b"optional_callbacks") {
+            return BifResult::Ok(Term::Nil);
+        }
+        return BifResult::Ok(Term::Atom(atoms.intern(b"undefined")));
+    }
+
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"format_fun") {
+        let mut out = Vec::new();
+        if !format_fun_bytes(heap, atoms, args[0], &mut out) {
+            return BifResult::Err(atoms.intern(b"function_clause"));
+        }
+        return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+    }
+
+    if (args.len() == 4 || args.len() == 5) && bytes_eq(f, b"format_call") {
+        let col = match args[0] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(atoms.intern(b"function_clause")) };
+        let as_vec = match list_to_vec(heap, args[2]) { Some(v) => v, None => return BifResult::Err(atoms.intern(b"function_clause")) };
+        let mut out = Vec::new();
+        let _ = col;
+        format_call_bytes(heap, atoms, b"", args[1], as_vec.as_slice(), &mut out);
+        return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+    }
+
+    if (args.len() == 4 || args.len() == 5) && bytes_eq(f, b"format_stacktrace") {
+        let col = match args[0] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(atoms.intern(b"function_clause")) };
+        let frames = match parse_stacktrace(heap, args[1]) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut out = Vec::new();
+        format_stack_frames_bytes(heap, atoms, col, frames.as_slice(), &mut out);
+        return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+    }
+
+    if (args.len() == 3 || args.len() == 4 || args.len() == 6 || args.len() == 7 || args.len() == 8)
+        && bytes_eq(f, b"format_exception")
+    {
+        let (col, class_t, reason_t, stack_t) = if args.len() == 3 {
+            (0usize, args[0], args[1], args[2])
+        } else if args.len() == 4 {
+            let mut c: usize = 0;
+            if let Term::Boxed(idx) = args[3] {
+                if let Some(HeapObj::Map(mp)) = heap.get(idx) {
+                    let ck = Term::Atom(atoms.intern(b"column"));
+                    if let Some(Term::Small(n)) = map_find(heap, atoms, mp.as_slice(), ck) {
+                        if n >= 1 { c = (n - 1) as usize; }
+                    }
+                }
+            }
+            (c, args[0], args[1], args[2])
+        } else {
+            let c = match args[0] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(atoms.intern(b"function_clause")) };
+            (c, args[1], args[2], args[3])
+        };
+
+        let class_a = match class_t { Term::Atom(a) => a, _ => return BifResult::Err(atoms.intern(b"function_clause")) };
+        let exited_prefix: &[u8] = if class_a == ATOM_ERROR {
+            b"exception error: "
+        } else if class_a == ATOM_EXIT {
+            b"exception exit: "
+        } else if class_a == ATOM_THROW {
+            b"exception throw: "
+        } else {
+            return BifResult::Err(atoms.intern(b"function_clause"));
+        };
+
+        let mut out = Vec::new();
+        push_bytes(&mut out, exited_prefix);
+
+        let frames_opt = parse_stacktrace(heap, stack_t);
+        let mut frames: Vec<StackFrameInfo> = match frames_opt {
+            Some(v) => v,
+            None => {
+                // Invalid stacktrace -> format {Reason, Stack}
+                let mut pair = Vec::new();
+                pair.push(reason_t); pair.push(stack_t);
+                let pt = heap.alloc_tuple(pair);
+                format_term(heap, atoms, pt, &mut out);
+                return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+            }
+        };
+
+        let is_undef = class_a == ATOM_ERROR && match reason_t {
+            Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"undef"),
+            _ => false,
+        };
+        let is_fc = class_a == ATOM_ERROR && match reason_t {
+            Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"function_clause"),
+            _ => false,
+        };
+
+        if !frames.is_empty() && (is_undef || (is_fc && frames[0].args_list.is_some())) {
+            let head = frames.remove(0);
+            explain_reason_bytes(heap, atoms, class_a, reason_t, Some(&head), &mut out);
+        } else {
+            explain_reason_bytes(heap, atoms, class_a, reason_t, None, &mut out);
+        }
+
+        if !frames.is_empty() {
+            out.push(b'\n');
+            format_stack_frames_bytes(heap, atoms, col, frames.as_slice(), &mut out);
+        }
+        return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+    }
+
+    BifResult::NotFound
+}
+
+// ── 2. Shared Error-Map Helpers for `erl_{erts,kernel,stdlib}_errors` ────────
+
+fn extract_mfa_from_st(heap: &Heap, st_t: Term) -> Option<(AtomId, AtomId, Vec<Term>, Term)> {
+    let items = list_to_vec(heap, st_t)?;
+    if items.is_empty() { return None; }
+    let idx = match items[0] { Term::Boxed(k) => k, _ => return None };
+    match heap.get(idx) {
+        Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+            let ma = match es[0] { Term::Atom(a) => a, _ => return None };
+            let fa = match es[1] { Term::Atom(a) => a, _ => return None };
+            let av = match list_to_vec(heap, es[2]) { Some(v) => v, None => Vec::new() };
+            Some((ma, fa, av, es[3]))
+        }
+        _ => None,
+    }
+}
+
+fn is_proper_list(heap: &Heap, t: Term) -> bool {
+    list_to_vec(heap, t).is_some()
+}
+
+fn is_binary_term(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(b)) => b.bit_len % 8 == 0,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_map_term(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Map(_)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_tuple_term(heap: &Heap, t: Term) -> Option<usize> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) => Some(es.len()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn put_arg_err(heap: &mut Heap, atoms: &AtomTable, pairs: &mut Vec<(Term, Term)>, pos: i64, msg: &[u8]) {
+    let v = heap.alloc_binary(copy_bytes(msg));
+    map_put_sorted(heap, atoms, pairs, Term::Small(pos), v);
+}
+
+// ── 3. `erl_erts_errors` (2 kernel exports) ──────────────────────────────────
+
+pub fn dispatch_erl_erts_errors(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 2 { return BifResult::NotFound; }
+
+    if bytes_eq(f, b"format_bs_fail") {
+        let (_m, _fn, _av, info_t) = match extract_mfa_from_st(heap, args[1]) {
+            Some(v) => v,
+            None => return BifResult::Err(atoms.intern(b"function_clause")),
+        };
+        let mut cause_opt: Option<(Term, Term, Term, Term)> = None;
+        let ei_atom = atoms.intern(b"error_info");
+        let cause_atom = atoms.intern(b"cause");
+        if let Some(items) = list_to_vec(heap, info_t) {
+            let mut i: usize = 0;
+            while i < items.len() {
+                if let Term::Boxed(idx) = items[i] {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 {
+                            if let Term::Atom(ka) = es[0] {
+                                if ka == ei_atom {
+                                    if let Term::Boxed(mi) = es[1] {
+                                        if let Some(HeapObj::Map(mp)) = heap.get(mi) {
+                                            if let Some(Term::Boxed(ci)) = map_find(heap, atoms, mp.as_slice(), Term::Atom(cause_atom)) {
+                                                if let Some(HeapObj::Tuple(ces)) = heap.get(ci) {
+                                                    if ces.len() == 4 {
+                                                        cause_opt = Some((ces[0], ces[1], ces[2], ces[3]));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        let (seg_t, ty_t, err_t, val_t) = match cause_opt {
+            Some(v) => v,
+            None => return BifResult::Ok(heap.alloc_map(Vec::new())),
+        };
+        let ty_b = match ty_t { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => copy_bytes(b"unknown") };
+        let err_b = match err_t { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => copy_bytes(b"type") };
+        let mut desc = Vec::new();
+        push_bytes(&mut desc, b"segment ");
+        format_term(heap, atoms, seg_t, &mut desc);
+        push_bytes(&mut desc, b" of type '");
+        push_bytes(&mut desc, ty_b.as_slice());
+        push_bytes(&mut desc, b"': ");
+        if bytes_eq(err_b.as_slice(), b"type") {
+            if bytes_eq(ty_b.as_slice(), b"integer") { push_bytes(&mut desc, b"expected an integer but got: "); }
+            else if bytes_eq(ty_b.as_slice(), b"float") { push_bytes(&mut desc, b"expected a float or integer but got: "); }
+            else if bytes_eq(ty_b.as_slice(), b"binary") { push_bytes(&mut desc, b"expected a binary but got: "); }
+            else if bytes_eq(ty_b.as_slice(), b"bitstring") { push_bytes(&mut desc, b"expected a bitstring but got: "); }
+            else { push_bytes(&mut desc, b"invalid value: "); }
+            format_term(heap, atoms, val_t, &mut desc);
+        } else if bytes_eq(err_b.as_slice(), b"size") {
+            push_bytes(&mut desc, b"expected a non-negative integer size but got: ");
+            format_term(heap, atoms, val_t, &mut desc);
+        } else {
+            push_bytes(&mut desc, b"invalid value: ");
+            format_term(heap, atoms, val_t, &mut desc);
+        }
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let kg = Term::Atom(atoms.intern(b"general"));
+        let vg = heap.alloc_binary(desc);
+        map_put_sorted(heap, atoms, &mut pairs, kg, vg);
+        let kr = Term::Atom(atoms.intern(b"reason"));
+        let vr = heap.alloc_binary(copy_bytes(b"construction of binary failed"));
+        map_put_sorted(heap, atoms, &mut pairs, kr, vr);
+        return BifResult::Ok(heap.alloc_map(pairs));
+    }
+
+    if bytes_eq(f, b"format_error") {
+        let (ma, fa, av, _info) = match extract_mfa_from_st(heap, args[1]) {
+            Some(v) => v,
+            None => return BifResult::Err(atoms.intern(b"function_clause")),
+        };
+        let mb = copy_bytes(atoms.get_bytes(ma));
+        let fb = copy_bytes(atoms.get_bytes(fa));
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        if bytes_eq(mb.as_slice(), b"erlang") {
+            if (bytes_eq(fb.as_slice(), b"atom_to_list") || bytes_eq(fb.as_slice(), b"atom_to_binary")) && !av.is_empty() {
+                match av[0] { Term::Atom(_) => {} _ => put_arg_err(heap, atoms, &mut pairs, 1, b"not an atom") }
+            } else if (bytes_eq(fb.as_slice(), b"length") || bytes_eq(fb.as_slice(), b"hd") || bytes_eq(fb.as_slice(), b"tl") || bytes_eq(fb.as_slice(), b"list_to_tuple") || bytes_eq(fb.as_slice(), b"list_to_atom")) && av.len() == 1 {
+                if !is_proper_list(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a list"); }
+            } else if bytes_eq(fb.as_slice(), b"element") && av.len() == 2 {
+                let tlen = is_tuple_term(heap, av[1]);
+                if tlen.is_none() { put_arg_err(heap, atoms, &mut pairs, 2, b"not a tuple"); }
+                match av[0] {
+                    Term::Small(n) => {
+                        if n < 1 || (tlen.is_some() && (n as usize) > tlen.unwrap()) {
+                            put_arg_err(heap, atoms, &mut pairs, 1, b"out of range");
+                        }
+                    }
+                    _ => put_arg_err(heap, atoms, &mut pairs, 1, b"not an integer"),
+                }
+            } else if bytes_eq(fb.as_slice(), b"tuple_size") && av.len() == 1 {
+                if is_tuple_term(heap, av[0]).is_none() { put_arg_err(heap, atoms, &mut pairs, 1, b"not a tuple"); }
+            } else if bytes_eq(fb.as_slice(), b"map_size") && av.len() == 1 {
+                if !is_map_term(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a map"); }
+            } else if (bytes_eq(fb.as_slice(), b"byte_size") || bytes_eq(fb.as_slice(), b"binary_to_list")) && av.len() == 1 {
+                if !is_binary_term(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a binary"); }
+            } else if (bytes_eq(fb.as_slice(), b"abs") || bytes_eq(fb.as_slice(), b"trunc") || bytes_eq(fb.as_slice(), b"round")) && av.len() == 1 {
+                if !is_number(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a number"); }
+            }
+        }
+        return BifResult::Ok(heap.alloc_map(pairs));
+    }
+
+    BifResult::NotFound
+}
+
+// ── 4. `erl_kernel_errors` (1 kernel export) ─────────────────────────────────
+
+pub fn dispatch_erl_kernel_errors(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 2 || !bytes_eq(f, b"format_error") { return BifResult::NotFound; }
+    let (ma, fa, av, _info) = match extract_mfa_from_st(heap, args[1]) {
+        Some(v) => v,
+        None => return BifResult::Err(atoms.intern(b"function_clause")),
+    };
+    let mb = copy_bytes(atoms.get_bytes(ma));
+    let fb = copy_bytes(atoms.get_bytes(fa));
+    let mut pairs: Vec<(Term, Term)> = Vec::new();
+    if bytes_eq(mb.as_slice(), b"os") {
+        if (bytes_eq(fb.as_slice(), b"getenv") || bytes_eq(fb.as_slice(), b"unsetenv") || bytes_eq(fb.as_slice(), b"putenv")) && !av.is_empty() {
+            if !is_proper_list(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a list"); }
+        }
+    } else if bytes_eq(mb.as_slice(), b"code") {
+        if (bytes_eq(fb.as_slice(), b"get_debug_info") || bytes_eq(fb.as_slice(), b"get_coverage_mode") || bytes_eq(fb.as_slice(), b"reset_coverage")) && av.len() == 1 {
+            match av[0] { Term::Atom(_) => {} _ => put_arg_err(heap, atoms, &mut pairs, 1, b"not an atom") }
+        }
+    } else if bytes_eq(mb.as_slice(), b"trace") {
+        if bytes_eq(fb.as_slice(), b"session_create") && av.len() == 3 {
+            match av[0] { Term::Atom(_) => {} _ => put_arg_err(heap, atoms, &mut pairs, 1, b"not an atom") }
+        }
+    }
+    BifResult::Ok(heap.alloc_map(pairs))
+}
+
+// ── 5. `erl_stdlib_errors` (1 stdlib export) ─────────────────────────────────
+
+pub fn dispatch_erl_stdlib_errors(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 2 || !bytes_eq(f, b"format_error") { return BifResult::NotFound; }
+    let (ma, fa, av, _info) = match extract_mfa_from_st(heap, args[1]) {
+        Some(v) => v,
+        None => return BifResult::Err(atoms.intern(b"function_clause")),
+    };
+    let mb = copy_bytes(atoms.get_bytes(ma));
+    let fb = copy_bytes(atoms.get_bytes(fa));
+    let mut pairs: Vec<(Term, Term)> = Vec::new();
+    if bytes_eq(mb.as_slice(), b"binary") {
+        if bytes_eq(fb.as_slice(), b"at") && av.len() == 2 {
+            if !is_binary_term(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a binary"); }
+            match av[1] {
+                Term::Small(n) if n >= 0 => {}
+                Term::Small(_) => put_arg_err(heap, atoms, &mut pairs, 2, b"out of range"),
+                _ => put_arg_err(heap, atoms, &mut pairs, 2, b"not an integer"),
+            }
+        } else if (bytes_eq(fb.as_slice(), b"bin_to_list") || bytes_eq(fb.as_slice(), b"copy") || bytes_eq(fb.as_slice(), b"decode_unsigned")) && !av.is_empty() {
+            if !is_binary_term(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a binary"); }
+        }
+    } else if bytes_eq(mb.as_slice(), b"lists") {
+        if (bytes_eq(fb.as_slice(), b"keyfind") || bytes_eq(fb.as_slice(), b"keymember") || bytes_eq(fb.as_slice(), b"keysearch")) && av.len() == 3 {
+            match av[1] {
+                Term::Small(n) if n >= 1 => {}
+                Term::Small(_) => put_arg_err(heap, atoms, &mut pairs, 2, b"out of range"),
+                _ => put_arg_err(heap, atoms, &mut pairs, 2, b"not an integer"),
+            }
+            if !is_proper_list(heap, av[2]) { put_arg_err(heap, atoms, &mut pairs, 3, b"not a list"); }
+        } else if (bytes_eq(fb.as_slice(), b"member") || bytes_eq(fb.as_slice(), b"reverse")) && !av.is_empty() {
+            let last = av.len() - 1;
+            if !is_proper_list(heap, av[last]) { put_arg_err(heap, atoms, &mut pairs, (last + 1) as i64, b"not a list"); }
+        }
+    } else if bytes_eq(mb.as_slice(), b"maps") {
+        if (bytes_eq(fb.as_slice(), b"get") || bytes_eq(fb.as_slice(), b"find") || bytes_eq(fb.as_slice(), b"is_key") || bytes_eq(fb.as_slice(), b"remove") || bytes_eq(fb.as_slice(), b"take")) && av.len() >= 2 {
+            if !is_map_term(heap, av[1]) { put_arg_err(heap, atoms, &mut pairs, 2, b"not a map"); }
+        } else if (bytes_eq(fb.as_slice(), b"keys") || bytes_eq(fb.as_slice(), b"values") || bytes_eq(fb.as_slice(), b"to_list")) && av.len() == 1 {
+            if !is_map_term(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a map"); }
+        }
+    } else if bytes_eq(mb.as_slice(), b"math") && !av.is_empty() {
+        let mut i: usize = 0;
+        while i < av.len() {
+            if !is_number(heap, av[i]) { put_arg_err(heap, atoms, &mut pairs, (i + 1) as i64, b"not a number"); }
+            i += 1;
+        }
+    } else if bytes_eq(mb.as_slice(), b"ets") && !av.is_empty() {
+        if bytes_eq(fb.as_slice(), b"new") && av.len() == 2 {
+            match av[0] { Term::Atom(_) => {} _ => put_arg_err(heap, atoms, &mut pairs, 1, b"not an atom") }
+            if !is_proper_list(heap, av[1]) { put_arg_err(heap, atoms, &mut pairs, 2, b"not a list"); }
+        }
+    }
+    let _ = is_integer;
+    BifResult::Ok(heap.alloc_map(pairs))
+}

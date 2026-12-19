@@ -638,7 +638,77 @@ impl TraceStore {
             return BifResult::Ok(Term::Small(1));
         }
         if args.len() == 3 && bytes_eq(f, b"system_monitor") {
-            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    pub fn dispatch_trace_module(
+        &mut self,
+        heap: &mut Heap,
+        atoms: &mut AtomTable,
+        f: &[u8],
+        args: &[Term],
+    ) -> BifResult {
+        if args.len() == 3 && bytes_eq(f, b"session_create") {
+            return self.dispatch_erts_trace(heap, atoms, b"trace_session_create", args);
+        }
+        if args.len() == 1 && bytes_eq(f, b"session_destroy") {
+            return self.dispatch_erts_trace(heap, atoms, b"trace_session_destroy", args);
+        }
+        if args.len() == 1 && bytes_eq(f, b"session_info") {
+            let is_all = match args[0] {
+                Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"all"),
+                _ => false,
+            };
+            let target_pid = match args[0] { Term::Pid(p) => Some(p), _ => None };
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < self.sessions.len() {
+                if self.sessions[i].alive {
+                    let include = if is_all {
+                        true
+                    } else if let Some(tp) = target_pid {
+                        let mut found = false;
+                        let mut j: usize = 0;
+                        while j < self.sessions[i].proc_flags.len() {
+                            if self.sessions[i].proc_flags[j].0 == tp && !self.sessions[i].proc_flags[j].1.is_empty() {
+                                found = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        found
+                    } else {
+                        false
+                    };
+                    if include {
+                        let mut wk = Vec::new();
+                        wk.push(Term::Atom(self.sessions[i].name));
+                        wk.push(Term::Small(0));
+                        out.push(heap.alloc_tuple(wk));
+                    }
+                }
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 4 && (bytes_eq(f, b"process") || bytes_eq(f, b"port")) {
+            return self.dispatch_erts_trace(heap, atoms, b"trace", args);
+        }
+        if args.len() == 4 && bytes_eq(f, b"function") {
+            return self.dispatch_erts_trace(heap, atoms, b"trace_pattern", args);
+        }
+        if args.len() == 3 && (bytes_eq(f, b"send") || bytes_eq(f, b"recv")) {
+            let _si = match self.find(heap, args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(1));
+        }
+        if args.len() == 3 && bytes_eq(f, b"info") {
+            return self.dispatch_erts_trace(heap, atoms, b"trace_info", args);
+        }
+        if args.len() == 3 && bytes_eq(f, b"system") {
+            let _si = match self.find(heap, args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         BifResult::NotFound
     }

@@ -1,0 +1,981 @@
+//! Phase J(9): Pure-Rattle Native Implementation of OTP 29.2 `inet_parse` (all 33 kernel exports).
+//!
+//! Maps verbatim to `lib/kernel/src/inet_parse.erl`:
+//! - IPv4 (`ipv4_address/1`, `ipv4strict_address/1`)
+//! - IPv6 (`ipv6_address/1`, `ipv6strict_address/1`, scope IDs, IPv4-embedded suffix)
+//! - Combined `address/1`, `strict_address/1`, and RFC 5952 `ntoa/1`
+//! - `dots/1`, `domain/1`, `visible_string/1`, `split_line/1`
+//! - All 11 Unix network config file parsers (`hosts/1,2`, `protocols/1,2`, `netmasks/1,2`,
+//!   `networks/1,2`, `services/1,2`, `rpc/1,2`, `resolv/1,2`, `host_conf_linux/1,2`,
+//!   `host_conf_freebsd/1,2`, `host_conf_bsdos/1,2`, `nsswitch_conf/1,2`).
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::push_bytes;
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn charlist_to_bytes_strict(heap: &Heap, t: Term) -> Option<Vec<u8>> {
+    let items = list_to_vec(heap, t)?;
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        match items[i] {
+            Term::Small(c) if c >= 0 && c <= 255 => out.push(c as u8),
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn push_u64_dec(mut n: u64, out: &mut Vec<u8>) {
+    if n == 0 { out.push(b'0'); return; }
+    let mut d: Vec<u8> = Vec::new();
+    while n > 0 { d.push(b'0' + ((n % 10) as u8)); n /= 10; }
+    let mut i = d.len();
+    while i > 0 { i -= 1; out.push(d[i]); }
+}
+
+fn push_u16_hex(mut n: u16, out: &mut Vec<u8>) {
+    if n == 0 { out.push(b'0'); return; }
+    let hex = b"0123456789abcdef";
+    let mut d: Vec<u8> = Vec::new();
+    while n > 0 { d.push(hex[(n & 15) as usize]); n >>= 4; }
+    let mut i = d.len();
+    while i > 0 { i -= 1; out.push(d[i]); }
+}
+
+fn parse_uint_base(bs: &[u8], base: u64) -> Option<u64> {
+    if bs.is_empty() { return None; }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        let d: u64 = if c >= b'0' && c <= b'9' {
+            (c - b'0') as u64
+        } else if c >= b'a' && c <= b'f' {
+            (c - b'a' + 10) as u64
+        } else if c >= b'A' && c <= b'F' {
+            (c - b'A' + 10) as u64
+        } else {
+            return None;
+        };
+        if d >= base { return None; }
+        if acc > (u64::MAX - d) / base { return None; }
+        acc = acc * base + d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn parse_i64_dec(bs: &[u8]) -> Option<i64> {
+    if bs.is_empty() { return None; }
+    let mut neg = false;
+    let mut i: usize = 0;
+    if bs[0] == b'-' { neg = true; i = 1; }
+    else if bs[0] == b'+' { i = 1; }
+    if i >= bs.len() { return None; }
+    let mut acc: i64 = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        if c < b'0' || c > b'9' { return None; }
+        acc = acc.wrapping_mul(10).wrapping_add((c - b'0') as i64);
+        i += 1;
+    }
+    Some(if neg { -acc } else { acc })
+}
+
+// ── IPv4 Parsing ─────────────────────────────────────────────────────────────
+
+pub fn parse_ipv4_strict_bytes(s: &[u8]) -> Option<(u8, u8, u8, u8)> {
+    let mut parts: [u8; 4] = [0; 4];
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        if count >= 4 { return None; }
+        let start = i;
+        while i < s.len() && s[i] != b'.' { i += 1; }
+        let seg = &s[start..i];
+        if seg.is_empty() || seg.len() > 3 { return None; }
+        if seg.len() > 1 && seg[0] == b'0' { return None; }
+        let v = parse_uint_base(seg, 10)?;
+        if v > 255 { return None; }
+        parts[count] = v as u8;
+        count += 1;
+        if i < s.len() {
+            // Trailing dot not allowed
+            i += 1;
+            if i == s.len() { return None; }
+        }
+    }
+    if count != 4 { return None; }
+    Some((parts[0], parts[1], parts[2], parts[3]))
+}
+
+pub fn parse_ipv4_bytes(s: &[u8]) -> Option<(u8, u8, u8, u8)> {
+    if s.is_empty() { return None; }
+    let mut parts: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < s.len() {
+        if parts.len() >= 4 { return None; }
+        let start = i;
+        while i < s.len() && s[i] != b'.' { i += 1; }
+        let seg = &s[start..i];
+        if seg.is_empty() { return None; }
+        let v: u64 = if seg.len() >= 2 && seg[0] == b'0' && (seg[1] == b'x' || seg[1] == b'X') {
+            let mut k: usize = 2;
+            while k < seg.len() && seg[k] == b'0' { k += 1; }
+            if k == seg.len() {
+                if seg.len() == 2 { return None; }
+                0
+            } else {
+                let rem = &seg[k..];
+                if rem.len() > 8 { return None; }
+                parse_uint_base(rem, 16)?
+            }
+        } else if seg[0] == b'0' {
+            let mut k: usize = 1;
+            while k < seg.len() && seg[k] == b'0' { k += 1; }
+            if k == seg.len() {
+                0
+            } else {
+                let rem = &seg[k..];
+                if rem.len() > 11 { return None; }
+                parse_uint_base(rem, 8)?
+            }
+        } else {
+            if seg.len() > 10 { return None; }
+            parse_uint_base(seg, 10)?
+        };
+        parts.push(v);
+        if i < s.len() {
+            i += 1;
+            if i == s.len() { return None; }
+        }
+    }
+    if parts.len() == 1 {
+        let d = parts[0];
+        if d > 0xFFFF_FFFF { return None; }
+        Some((((d >> 24) & 0xFF) as u8, ((d >> 16) & 0xFF) as u8, ((d >> 8) & 0xFF) as u8, (d & 0xFF) as u8))
+    } else if parts.len() == 2 {
+        let d1 = parts[0]; let d = parts[1];
+        if d1 > 255 || d > 0xFF_FFFF { return None; }
+        Some((d1 as u8, ((d >> 16) & 0xFF) as u8, ((d >> 8) & 0xFF) as u8, (d & 0xFF) as u8))
+    } else if parts.len() == 3 {
+        let d1 = parts[0]; let d2 = parts[1]; let d = parts[2];
+        if d1 > 255 || d2 > 255 || d > 0xFFFF { return None; }
+        Some((d1 as u8, d2 as u8, ((d >> 8) & 0xFF) as u8, (d & 0xFF) as u8))
+    } else if parts.len() == 4 {
+        if parts[0] > 255 || parts[1] > 255 || parts[2] > 255 || parts[3] > 255 { return None; }
+        Some((parts[0] as u8, parts[1] as u8, parts[2] as u8, parts[3] as u8))
+    } else {
+        None
+    }
+}
+
+// ── IPv6 Parsing (RFC 4291 + OTP Scope IDs) ──────────────────────────────────
+
+pub fn parse_ipv6_strict_bytes(s: &[u8]) -> Option<[u16; 8]> {
+    if s.is_empty() { return None; }
+    // Split optional %scope
+    let mut main_s = s;
+    let mut scope_opt: Option<u16> = None;
+    let mut pi: usize = 0;
+    while pi < s.len() {
+        if s[pi] == b'%' {
+            main_s = &s[0..pi];
+            let sc = &s[pi + 1..];
+            if sc.is_empty() {
+                scope_opt = Some(0);
+            } else if sc[0] == b'0' {
+                let sv = if sc.len() == 1 { 0u64 } else { parse_uint_base(&sc[1..], 10)? };
+                if sv > 0xFFFF { return None; }
+                scope_opt = Some(sv as u16);
+            } else {
+                scope_opt = Some(0);
+            }
+            break;
+        }
+        pi += 1;
+    }
+
+    if bytes_eq(main_s, b"::") {
+        if scope_opt.is_some() { return None; }
+        return Some([0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    // Find "::" if any (at most one)
+    let mut dcolon_pos: Option<usize> = None;
+    let mut i: usize = 0;
+    while i + 1 < main_s.len() {
+        if main_s[i] == b':' && main_s[i + 1] == b':' {
+            if dcolon_pos.is_some() { return None; }
+            dcolon_pos = Some(i);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let (left_s, right_s, has_dc) = match dcolon_pos {
+        Some(pos) => (&main_s[0..pos], &main_s[pos + 2..], true),
+        None => (main_s, &main_s[0..0], false),
+    };
+
+    let mut left_words: Vec<u16> = Vec::new();
+    let mut right_words: Vec<u16> = Vec::new();
+
+    if !left_s.is_empty() {
+        if !parse_ipv6_half(left_s, !has_dc, &mut left_words) { return None; }
+    }
+    if has_dc && !right_s.is_empty() {
+        if !parse_ipv6_half(right_s, true, &mut right_words) { return None; }
+    }
+
+    let total = left_words.len() + right_words.len();
+    let mut res: [u16; 8] = [0; 8];
+    if has_dc {
+        if total >= 8 { return None; }
+        let zeros = 8 - total;
+        let mut idx: usize = 0;
+        let mut li: usize = 0;
+        while li < left_words.len() { res[idx] = left_words[li]; idx += 1; li += 1; }
+        idx += zeros;
+        let mut ri: usize = 0;
+        while ri < right_words.len() { res[idx] = right_words[ri]; idx += 1; ri += 1; }
+    } else {
+        if total != 8 { return None; }
+        let mut li: usize = 0;
+        while li < 8 { res[li] = left_words[li]; li += 1; }
+    }
+
+    if let Some(sc) = scope_opt {
+        if (res[0] == 0xFE80 || res[0] == 0xFF02) && res[1] == 0 {
+            res[1] = sc;
+        } else {
+            return None;
+        }
+    }
+    Some(res)
+}
+
+fn parse_ipv6_half(s: &[u8], allow_ipv4_tail: bool, out: &mut Vec<u16>) -> bool {
+    if s.is_empty() || s[0] == b':' || s[s.len() - 1] == b':' { return false; }
+    let mut i: usize = 0;
+    while i < s.len() {
+        let start = i;
+        while i < s.len() && s[i] != b':' { i += 1; }
+        let seg = &s[start..i];
+        if seg.is_empty() { return false; }
+        let mut has_dot = false;
+        let mut k: usize = 0;
+        while k < seg.len() { if seg[k] == b'.' { has_dot = true; break; } k += 1; }
+        if has_dot {
+            if !allow_ipv4_tail || i != s.len() { return false; }
+            match parse_ipv4_strict_bytes(seg) {
+                Some((a, b, c, d)) => {
+                    out.push(((a as u16) << 8) | (b as u16));
+                    out.push(((c as u16) << 8) | (d as u16));
+                    return true;
+                }
+                None => return false,
+            }
+        }
+        if seg.len() > 4 { return false; }
+        match parse_uint_base(seg, 16) {
+            Some(v) if v <= 0xFFFF => out.push(v as u16),
+            _ => return false,
+        }
+        if i < s.len() { i += 1; }
+    }
+    true
+}
+
+pub fn parse_ipv6_bytes(s: &[u8]) -> Option<[u16; 8]> {
+    if let Some((a, b, c, d)) = parse_ipv4_bytes(s) {
+        return Some([0, 0, 0, 0, 0, 0xFFFF, ((a as u16) << 8) | (b as u16), ((c as u16) << 8) | (d as u16)]);
+    }
+    parse_ipv6_strict_bytes(s)
+}
+
+// ── `ntoa/1` Formatting ──────────────────────────────────────────────────────
+
+fn push_dig_to_dec(x: u16, out: &mut Vec<u8>) {
+    push_u64_dec(((x >> 8) & 0xFF) as u64, out);
+    out.push(b'.');
+    push_u64_dec((x & 0xFF) as u64, out);
+}
+
+fn format_ipv6_words(w: &[u16; 8], out: &mut Vec<u8>) {
+    if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0 && w[6] == 0 && w[7] == 0 {
+        push_bytes(out, b"::");
+        return;
+    }
+    if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0 && w[6] == 0 && w[7] == 1 {
+        push_bytes(out, b"::1");
+        return;
+    }
+    if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0 {
+        push_bytes(out, b"::");
+        push_dig_to_dec(w[6], out);
+        out.push(b'.');
+        push_dig_to_dec(w[7], out);
+        return;
+    }
+    if w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0 && w[4] == 0 && w[5] == 0xFFFF {
+        push_bytes(out, b"::ffff:");
+        push_dig_to_dec(w[6], out);
+        out.push(b'.');
+        push_dig_to_dec(w[7], out);
+        return;
+    }
+
+    let mut eff = *w;
+    let mut scope_suffix: Option<u16> = None;
+    if (eff[0] == 0xFE80 || eff[0] == 0xFF02) && eff[1] != 0 {
+        scope_suffix = Some(eff[1]);
+        eff[1] = 0;
+    }
+
+    // Find longest run of zeros (len >= 2)
+    let mut best_start: usize = 8;
+    let mut best_len: usize = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        if eff[i] == 0 {
+            let st = i;
+            while i < 8 && eff[i] == 0 { i += 1; }
+            let ln = i - st;
+            if ln >= 2 && ln > best_len {
+                best_start = st;
+                best_len = ln;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if best_len >= 2 {
+        let mut k: usize = 0;
+        while k < best_start {
+            if k > 0 { out.push(b':'); }
+            push_u16_hex(eff[k], out);
+            k += 1;
+        }
+        push_bytes(out, b"::");
+        let mut r = best_start + best_len;
+        let mut first = true;
+        while r < 8 {
+            if !first { out.push(b':'); }
+            first = false;
+            push_u16_hex(eff[r], out);
+            r += 1;
+        }
+    } else {
+        let mut k: usize = 0;
+        while k < 8 {
+            if k > 0 { out.push(b':'); }
+            push_u16_hex(eff[k], out);
+            k += 1;
+        }
+    }
+
+    if let Some(sc) = scope_suffix {
+        push_bytes(out, b"%0");
+        push_u64_dec(sc as u64, out);
+    }
+}
+
+// ── Domain, visible_string, dots, split_line ─────────────────────────────────
+
+fn is_domain_bytes(s: &[u8]) -> bool {
+    if s.is_empty() { return false; }
+    // Verify label syntax via OTP's is_dom1/is_dom_ldh
+    let mut pos: usize = 0;
+    let starts_digit = s[0] >= b'0' && s[0] <= b'9';
+    loop {
+        if pos >= s.len() { return false; }
+        let c = s[pos];
+        let is_alnum = (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9');
+        if !is_alnum { return false; }
+        pos += 1;
+        while pos < s.len() {
+            let ch = s[pos];
+            if (ch >= b'a' && ch <= b'z') || (ch >= b'A' && ch <= b'Z') || (ch >= b'0' && ch <= b'9') {
+                pos += 1;
+            } else if ch == b'-' || ch == b'_' {
+                if pos + 1 < s.len() && s[pos + 1] == b'.' { return false; }
+                pos += 1;
+            } else if ch == b'.' {
+                pos += 1;
+                break;
+            } else {
+                return false;
+            }
+        }
+        if pos >= s.len() {
+            // If string ended with '.', previous loop broke on '.' and pos == s.len() -> false!
+            if s[s.len() - 1] == b'.' { return false; }
+            break;
+        }
+    }
+    if starts_digit {
+        // Reject if exactly 4 integer dot-separated tokens (is_dom2)
+        let mut segs: Vec<&[u8]> = Vec::new();
+        let mut i: usize = 0;
+        while i < s.len() {
+            while i < s.len() && s[i] == b'.' { i += 1; }
+            if i >= s.len() { break; }
+            let st = i;
+            while i < s.len() && s[i] != b'.' { i += 1; }
+            segs.push(&s[st..i]);
+        }
+        if segs.len() == 4
+            && parse_i64_dec(segs[0]).is_some()
+            && parse_i64_dec(segs[1]).is_some()
+            && parse_i64_dec(segs[2]).is_some()
+            && parse_i64_dec(segs[3]).is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn split_line_bytes(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut toks: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < line.len() {
+        let c = line[i];
+        if c == b'#' { break; }
+        if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+            i += 1;
+            continue;
+        }
+        let mut tok: Vec<u8> = Vec::new();
+        while i < line.len() {
+            let ch = line[i];
+            if ch == b'#' {
+                toks.push(tok);
+                return toks;
+            }
+            if ch == b' ' || ch == b'\t' || ch == b'\n' {
+                i += 1;
+                break;
+            }
+            if ch == b'\r' && i + 1 < line.len() && line[i + 1] == b'\n' {
+                i += 2;
+                break;
+            }
+            tok.push(ch);
+            i += 1;
+        }
+        toks.push(tok);
+    }
+    toks
+}
+
+fn split_comma_tokens(toks: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut ti: usize = 0;
+    while ti < toks.len() {
+        let t = toks[ti].as_slice();
+        let mut i: usize = 0;
+        while i < t.len() {
+            while i < t.len() && t[i] == b',' { i += 1; }
+            if i >= t.len() { break; }
+            let st = i;
+            while i < t.len() && t[i] != b',' { i += 1; }
+            out.push(copy_bytes(&t[st..i]));
+        }
+        ti += 1;
+    }
+    out
+}
+
+fn split_lines(content: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < content.len() {
+        let mut ln: Vec<u8> = Vec::new();
+        while i < content.len() {
+            if content[i] == b'\r' && i + 1 < content.len() && content[i + 1] == b'\n' {
+                ln.push(b'\n');
+                i += 2;
+                break;
+            }
+            let c = content[i];
+            ln.push(c);
+            i += 1;
+            if c == b'\n' { break; }
+        }
+        lines.push(ln);
+    }
+    lines
+}
+
+fn read_parse_source(heap: &Heap, atoms: &mut AtomTable, src: Term) -> Result<Vec<u8>, Term> {
+    if let Term::Boxed(idx) = src {
+        if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+            if es.len() == 2 {
+                if let Term::Atom(tag) = es[0] {
+                    if bytes_eq(atoms.get_bytes(tag), b"chars") {
+                        let mut bs = Vec::new();
+                        if collect_iolist(heap, es[1], &mut bs) {
+                            return Ok(bs);
+                        }
+                        return Err(Term::Atom(atoms.intern(b"einval")));
+                    }
+                }
+            }
+        }
+    }
+    let mut path_b = Vec::new();
+    if !collect_iolist(heap, src, &mut path_b) {
+        return Err(Term::Atom(atoms.intern(b"einval")));
+    }
+    let path_s = match String::from_utf8(path_b) {
+        Ok(s) => s,
+        Err(_) => return Err(Term::Atom(atoms.intern(b"enoent"))),
+    };
+    match fs::read(path_s) {
+        Ok(bs) => Ok(bs),
+        Err(_) => Err(Term::Atom(atoms.intern(b"enoent"))),
+    }
+}
+
+fn alloc_ipv4(heap: &mut Heap, ip: (u8, u8, u8, u8)) -> Term {
+    let mut t = Vec::new();
+    t.push(Term::Small(ip.0 as i64));
+    t.push(Term::Small(ip.1 as i64));
+    t.push(Term::Small(ip.2 as i64));
+    t.push(Term::Small(ip.3 as i64));
+    heap.alloc_tuple(t)
+}
+
+fn alloc_ipv6(heap: &mut Heap, ip: [u16; 8]) -> Term {
+    let mut t = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 { t.push(Term::Small(ip[i] as i64)); i += 1; }
+    heap.alloc_tuple(t)
+}
+
+fn parse_any_address_term(heap: &mut Heap, s: &[u8]) -> Option<Term> {
+    if let Some(v4) = parse_ipv4_bytes(s) {
+        return Some(alloc_ipv4(heap, v4));
+    }
+    if let Some(v6) = parse_ipv6_strict_bytes(s) {
+        return Some(alloc_ipv6(heap, v6));
+    }
+    None
+}
+
+fn make_ok(heap: &mut Heap, v: Term) -> BifResult {
+    let mut t = Vec::new();
+    t.push(Term::Atom(ATOM_OK));
+    t.push(v);
+    BifResult::Ok(heap.alloc_tuple(t))
+}
+
+fn make_err_einval(heap: &mut Heap, atoms: &mut AtomTable) -> BifResult {
+    let mut t = Vec::new();
+    t.push(Term::Atom(ATOM_ERROR));
+    t.push(Term::Atom(atoms.intern(b"einval")));
+    BifResult::Ok(heap.alloc_tuple(t))
+}
+
+fn string_vec_to_term_list(heap: &mut Heap, vs: &[Vec<u8>]) -> Term {
+    let mut ts = Vec::new();
+    let mut i: usize = 0;
+    while i < vs.len() {
+        ts.push(bytes_to_charlist(heap, vs[i].as_slice()));
+        i += 1;
+    }
+    heap.alloc_list_from_slice(ts.as_slice())
+}
+
+// ── Main Dispatcher ──────────────────────────────────────────────────────────
+
+pub fn dispatch_inet_parse(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 {
+        if bytes_eq(f, b"ipv4_address") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return make_err_einval(heap, atoms),
+            };
+            return match parse_ipv4_bytes(bs.as_slice()) {
+                Some(ip) => { let t = alloc_ipv4(heap, ip); make_ok(heap, t) }
+                None => make_err_einval(heap, atoms),
+            };
+        }
+        if bytes_eq(f, b"ipv4strict_address") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return make_err_einval(heap, atoms),
+            };
+            return match parse_ipv4_strict_bytes(bs.as_slice()) {
+                Some(ip) => { let t = alloc_ipv4(heap, ip); make_ok(heap, t) }
+                None => make_err_einval(heap, atoms),
+            };
+        }
+        if bytes_eq(f, b"ipv6_address") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return make_err_einval(heap, atoms),
+            };
+            return match parse_ipv6_bytes(bs.as_slice()) {
+                Some(ip) => { let t = alloc_ipv6(heap, ip); make_ok(heap, t) }
+                None => make_err_einval(heap, atoms),
+            };
+        }
+        if bytes_eq(f, b"ipv6strict_address") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return make_err_einval(heap, atoms),
+            };
+            return match parse_ipv6_strict_bytes(bs.as_slice()) {
+                Some(ip) => { let t = alloc_ipv6(heap, ip); make_ok(heap, t) }
+                None => make_err_einval(heap, atoms),
+            };
+        }
+        if bytes_eq(f, b"address") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return make_err_einval(heap, atoms),
+            };
+            return match parse_any_address_term(heap, bs.as_slice()) {
+                Some(t) => make_ok(heap, t),
+                None => make_err_einval(heap, atoms),
+            };
+        }
+        if bytes_eq(f, b"strict_address") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return make_err_einval(heap, atoms),
+            };
+            if let Some(ip4) = parse_ipv4_strict_bytes(bs.as_slice()) {
+                let t = alloc_ipv4(heap, ip4);
+                return make_ok(heap, t);
+            }
+            if let Some(ip6) = parse_ipv6_strict_bytes(bs.as_slice()) {
+                let t = alloc_ipv6(heap, ip6);
+                return make_ok(heap, t);
+            }
+            return make_err_einval(heap, atoms);
+        }
+        if bytes_eq(f, b"ntoa") {
+            if let Term::Boxed(idx) = args[0] {
+                let mut out = Vec::new();
+                let ok = match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+                        match (es[0], es[1], es[2], es[3]) {
+                            (Term::Small(a), Term::Small(b), Term::Small(c), Term::Small(d))
+                                if a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255 =>
+                            {
+                                push_u64_dec(a as u64, &mut out); out.push(b'.');
+                                push_u64_dec(b as u64, &mut out); out.push(b'.');
+                                push_u64_dec(c as u64, &mut out); out.push(b'.');
+                                push_u64_dec(d as u64, &mut out);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    Some(HeapObj::Tuple(es)) if es.len() == 8 => {
+                        let mut ws: [u16; 8] = [0; 8];
+                        let mut valid = true;
+                        let mut i: usize = 0;
+                        while i < 8 {
+                            match es[i] {
+                                Term::Small(v) if v >= 0 && v <= 0xFFFF => ws[i] = v as u16,
+                                _ => { valid = false; break; }
+                            }
+                            i += 1;
+                        }
+                        if valid { format_ipv6_words(&ws, &mut out); }
+                        valid
+                    }
+                    _ => false,
+                };
+                if ok {
+                    return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+                }
+            }
+            return make_err_einval(heap, atoms);
+        }
+        if bytes_eq(f, b"dots") {
+            let items = match list_to_vec(heap, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(atoms.intern(b"function_clause")),
+            };
+            let mut n: i64 = 0;
+            let mut trailing = false;
+            let mut i: usize = 0;
+            while i < items.len() {
+                if let Term::Small(c) = items[i] {
+                    if c == (b'.' as i64) {
+                        if i + 1 == items.len() {
+                            trailing = true;
+                        } else {
+                            n += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let mut tup = Vec::new();
+            tup.push(Term::Small(n));
+            tup.push(bool_term(trailing));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"visible_string") {
+            let items = match list_to_vec(heap, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+            let mut i: usize = 0;
+            while i < items.len() {
+                match items[i] {
+                    Term::Small(c) if c >= 0x21 && c <= 0x7E => {}
+                    _ => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"domain") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+            return BifResult::Ok(bool_term(is_domain_bytes(bs.as_slice())));
+        }
+        if bytes_eq(f, b"split_line") {
+            let bs = match charlist_to_bytes_strict(heap, args[0]) {
+                Some(b) => b,
+                None => return BifResult::Err(atoms.intern(b"function_clause")),
+            };
+            let toks = split_line_bytes(bs.as_slice());
+            return BifResult::Ok(string_vec_to_term_list(heap, toks.as_slice()));
+        }
+    }
+
+    // 11 Unix config file parsers (arity 1 or 2)
+    if args.len() == 1 || args.len() == 2 {
+        let src = if args.len() == 2 { args[1] } else { args[0] };
+        let kind: u8 = if bytes_eq(f, b"hosts") { 1 }
+            else if bytes_eq(f, b"protocols") { 2 }
+            else if bytes_eq(f, b"netmasks") { 3 }
+            else if bytes_eq(f, b"networks") { 4 }
+            else if bytes_eq(f, b"services") { 5 }
+            else if bytes_eq(f, b"rpc") { 6 }
+            else if bytes_eq(f, b"resolv") { 7 }
+            else if bytes_eq(f, b"host_conf_linux") { 8 }
+            else if bytes_eq(f, b"host_conf_freebsd") { 9 }
+            else if bytes_eq(f, b"host_conf_bsdos") { 10 }
+            else if bytes_eq(f, b"nsswitch_conf") { 11 }
+            else { 0 };
+        if kind == 0 { return BifResult::NotFound; }
+
+        let content = match read_parse_source(heap, atoms, src) {
+            Ok(bs) => bs,
+            Err(e) => {
+                let mut t = Vec::new();
+                t.push(Term::Atom(ATOM_ERROR));
+                t.push(e);
+                return BifResult::Ok(heap.alloc_tuple(t));
+            }
+        };
+        let lines = split_lines(content.as_slice());
+        let mut results: Vec<Term> = Vec::new();
+        let mut flat_strings: Vec<Vec<u8>> = Vec::new();
+
+        let mut li: usize = 0;
+        while li < lines.len() {
+            let toks = split_line_bytes(lines[li].as_slice());
+            li += 1;
+            if toks.is_empty() { continue; }
+            if kind == 1 {
+                // hosts: [Address, Name | Aliases]
+                if toks.len() >= 2 {
+                    let addr = toks[0].as_slice();
+                    let mut has_pct = false;
+                    let mut k: usize = 0;
+                    while k < addr.len() { if addr[k] == b'%' { has_pct = true; break; } k += 1; }
+                    if has_pct { continue; }
+                    if let Some(ip_t) = parse_any_address_term(heap, addr) {
+                        let name_t = bytes_to_charlist(heap, toks[1].as_slice());
+                        let aliases_t = string_vec_to_term_list(heap, &toks[2..]);
+                        let mut tup = Vec::new();
+                        tup.push(ip_t); tup.push(name_t); tup.push(aliases_t);
+                        results.push(heap.alloc_tuple(tup));
+                    }
+                }
+            } else if kind == 2 {
+                // protocols: [Name, Number, DName]
+                if toks.len() == 3 {
+                    if let Some(num) = parse_i64_dec(toks[1].as_slice()) {
+                        let na = atoms.intern(toks[0].as_slice());
+                        let dn = bytes_to_charlist(heap, toks[2].as_slice());
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(na)); tup.push(Term::Small(num)); tup.push(dn);
+                        results.push(heap.alloc_tuple(tup));
+                    }
+                }
+            } else if kind == 3 {
+                // netmasks: [Net, Subnetmask]
+                if toks.len() == 2 {
+                    if let Some(ip1) = parse_any_address_term(heap, toks[0].as_slice()) {
+                        if let Some(ip2) = parse_any_address_term(heap, toks[1].as_slice()) {
+                            let mut tup = Vec::new();
+                            tup.push(ip1); tup.push(ip2);
+                            results.push(heap.alloc_tuple(tup));
+                        }
+                    }
+                }
+            } else if kind == 4 {
+                // networks: [NetName, NetNumber]
+                if toks.len() == 2 {
+                    if let Some(num) = parse_i64_dec(toks[1].as_slice()) {
+                        let nm = bytes_to_charlist(heap, toks[0].as_slice());
+                        let mut tup = Vec::new();
+                        tup.push(nm); tup.push(Term::Small(num));
+                        results.push(heap.alloc_tuple(tup));
+                    }
+                }
+            } else if kind == 5 {
+                // services: [Name, Port/Proto | Aliases]
+                if toks.len() >= 2 {
+                    let pp = toks[1].as_slice();
+                    let mut slash: Option<usize> = None;
+                    let mut k: usize = 0;
+                    while k < pp.len() { if pp[k] == b'/' { slash = Some(k); break; } k += 1; }
+                    if let Some(sp) = slash {
+                        if let Some(port) = parse_uint_base(&pp[0..sp], 10) {
+                            if port != 0 && sp + 1 <= pp.len() {
+                                let proto_a = atoms.intern(&pp[sp + 1..]);
+                                let name_t = bytes_to_charlist(heap, toks[0].as_slice());
+                                let aliases_t = string_vec_to_term_list(heap, &toks[2..]);
+                                let mut tup = Vec::new();
+                                tup.push(name_t);
+                                tup.push(Term::Atom(proto_a));
+                                tup.push(Term::Small(port as i64));
+                                tup.push(aliases_t);
+                                results.push(heap.alloc_tuple(tup));
+                            }
+                        }
+                    }
+                }
+            } else if kind == 6 {
+                // rpc: [Name, Program | Aliases]
+                if toks.len() >= 2 {
+                    if let Some(prog) = parse_i64_dec(toks[1].as_slice()) {
+                        let name_t = bytes_to_charlist(heap, toks[0].as_slice());
+                        let aliases_t = string_vec_to_term_list(heap, &toks[2..]);
+                        let mut tup = Vec::new();
+                        tup.push(name_t); tup.push(Term::Small(prog)); tup.push(aliases_t);
+                        results.push(heap.alloc_tuple(tup));
+                    }
+                }
+            } else if kind == 7 {
+                // resolv
+                let head = toks[0].as_slice();
+                if bytes_eq(head, b"domain") && toks.len() == 2 {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"domain")));
+                    tup.push(bytes_to_charlist(heap, toks[1].as_slice()));
+                    results.push(heap.alloc_tuple(tup));
+                } else if bytes_eq(head, b"nameserver") && toks.len() == 2 {
+                    if let Some(ip_t) = parse_any_address_term(heap, toks[1].as_slice()) {
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(atoms.intern(b"nameserver")));
+                        tup.push(ip_t);
+                        results.push(heap.alloc_tuple(tup));
+                    }
+                } else if bytes_eq(head, b"search") {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"search")));
+                    tup.push(string_vec_to_term_list(heap, &toks[1..]));
+                    results.push(heap.alloc_tuple(tup));
+                } else if bytes_eq(head, b"lookup") {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"lookup")));
+                    tup.push(string_vec_to_term_list(heap, &toks[1..]));
+                    results.push(heap.alloc_tuple(tup));
+                }
+            } else if kind == 8 {
+                // host_conf_linux: ["order" | Order]
+                if bytes_eq(toks[0].as_slice(), b"order") {
+                    let split = split_comma_tokens(&toks[1..]);
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"lookup")));
+                    tup.push(string_vec_to_term_list(heap, split.as_slice()));
+                    results.push(heap.alloc_tuple(tup));
+                }
+            } else if kind == 9 {
+                // host_conf_freebsd: single token lines -> {ok, [{lookup, Ls}]}
+                if toks.len() == 1 {
+                    flat_strings.push(copy_bytes(toks[0].as_slice()));
+                }
+            } else if kind == 10 {
+                // host_conf_bsdos: ["hosts" | List] minus "continue"/"merge" -> {ok, [{lookup, Flat}]}
+                if bytes_eq(toks[0].as_slice(), b"hosts") {
+                    let split = split_comma_tokens(&toks[1..]);
+                    let mut si: usize = 0;
+                    while si < split.len() {
+                        let item = split[si].as_slice();
+                        if !bytes_eq(item, b"continue") && !bytes_eq(item, b"merge") {
+                            flat_strings.push(copy_bytes(item));
+                        }
+                        si += 1;
+                    }
+                }
+            } else if kind == 11 {
+                // nsswitch_conf: ["hosts:" | Types]
+                if bytes_eq(toks[0].as_slice(), b"hosts:") {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"lookup")));
+                    tup.push(string_vec_to_term_list(heap, &toks[1..]));
+                    results.push(heap.alloc_tuple(tup));
+                }
+            }
+        }
+
+        if kind == 9 || kind == 10 {
+            let ls_t = string_vec_to_term_list(heap, flat_strings.as_slice());
+            let mut lkup = Vec::new();
+            lkup.push(Term::Atom(atoms.intern(b"lookup")));
+            lkup.push(ls_t);
+            let lkup_t = heap.alloc_tuple(lkup);
+            let mut outer = Vec::new();
+            outer.push(lkup_t);
+            let list_t = heap.alloc_list_from_slice(outer.as_slice());
+            return make_ok(heap, list_t);
+        }
+        let list_t = heap.alloc_list_from_slice(results.as_slice());
+        return make_ok(heap, list_t);
+    }
+
+    BifResult::NotFound
+}

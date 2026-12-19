@@ -59,11 +59,16 @@ use crate::stdlib_collections::{
     orddict_parse, orddict_store_vec, orddict_to_term, queue_from_vec, queue_to_vec, set_build,
     set_extract_elems,
 };
+use crate::stdlib_errors::{
+    dispatch_erl_error, dispatch_erl_erts_errors, dispatch_erl_kernel_errors,
+    dispatch_erl_stdlib_errors,
+};
 use crate::stdlib_fgraph::{dispatch_fgraph_pure, fgraph_unpack};
 use crate::stdlib_filelib::{
     collect_fold_files_list, dispatch_erl_internal, dispatch_erl_reply, dispatch_filelib_pure,
 };
 use crate::stdlib_graph::DigraphStore;
+use crate::stdlib_inet_parse::dispatch_inet_parse;
 use crate::stdlib_json::{dispatch_json_pure, dispatch_uri_string};
 use crate::stdlib_kernel_misc::{
     dispatch_erl_features_pure, dispatch_logger_filters, dispatch_otp_internal,
@@ -1678,6 +1683,48 @@ impl BeamVm {
             }
             return self.dispatch_kernel_refc(pidx, f, args);
         }
+        if bytes_eq(m, b"seq_trace") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"seq_trace", args);
+            }
+            return self.dispatch_seq_trace_mod(pidx, f, args);
+        }
+        if bytes_eq(m, b"trace") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"trace", args);
+            }
+            return self.dispatch_trace_mod(pidx, f, args);
+        }
+        if bytes_eq(m, b"inet_parse") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"inet_parse", args);
+            }
+            return dispatch_inet_parse(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"erl_error") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_error", args);
+            }
+            return dispatch_erl_error(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"erl_erts_errors") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_erts_errors", args);
+            }
+            return dispatch_erl_erts_errors(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"erl_kernel_errors") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_kernel_errors", args);
+            }
+            return dispatch_erl_kernel_errors(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"erl_stdlib_errors") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_stdlib_errors", args);
+            }
+            return dispatch_erl_stdlib_errors(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
         if mod_atom == ATOM_MAPS || bytes_eq(m, b"maps") {
             if bytes_eq(f, b"module_info") {
                 return self.dispatch_native_mod_info(pidx, b"maps", args);
@@ -3149,6 +3196,13 @@ impl BeamVm {
                     || bytes_eq(mb, b"prim_tty_sighandler")
                     || bytes_eq(mb, b"auth")
                     || bytes_eq(mb, b"kernel_refc")
+                    || bytes_eq(mb, b"seq_trace")
+                    || bytes_eq(mb, b"trace")
+                    || bytes_eq(mb, b"inet_parse")
+                    || bytes_eq(mb, b"erl_error")
+                    || bytes_eq(mb, b"erl_erts_errors")
+                    || bytes_eq(mb, b"erl_kernel_errors")
+                    || bytes_eq(mb, b"erl_stdlib_errors")
                     || bytes_eq(mb, b"crypto");
                 return BifResult::Ok(bool_term(is_builtin));
             }
@@ -8495,6 +8549,176 @@ impl BeamVm {
         BifResult::NotFound
     }
 
+    fn dispatch_seq_trace_mod(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() {
+            if bytes_eq(f, b"get_token") {
+                return BifResult::Ok(self.procs[pidx].seq_trace_token);
+            }
+            if bytes_eq(f, b"get_system_tracer") {
+                return BifResult::Ok(self.seq_trace_system_tracer);
+            }
+            if bytes_eq(f, b"reset_trace") {
+                let mut i: usize = 0;
+                while i < self.procs.len() {
+                    self.procs[i].seq_trace_token = Term::Nil;
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            return BifResult::NotFound;
+        }
+        if args.len() == 1 {
+            if bytes_eq(f, b"get_token") {
+                return dispatch_seq_trace(
+                    &mut self.procs[pidx],
+                    &mut self.atoms,
+                    &mut self.seq_trace_system_tracer,
+                    b"seq_trace_info",
+                    args,
+                );
+            }
+            if bytes_eq(f, b"set_token") {
+                let old = self.procs[pidx].seq_trace_token;
+                match args[0] {
+                    Term::Nil => {
+                        self.procs[pidx].seq_trace_token = Term::Nil;
+                        return BifResult::Ok(old);
+                    }
+                    Term::Boxed(idx) => {
+                        let is_tok_tup = match self.procs[pidx].heap.get(idx) {
+                            Some(HeapObj::Tuple(es)) if es.len() == 5 => true,
+                            _ => false,
+                        };
+                        if is_tok_tup {
+                            self.procs[pidx].seq_trace_token = args[0];
+                            return BifResult::Ok(old);
+                        }
+                        return BifResult::Err(ATOM_BADARG);
+                    }
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+            }
+            if bytes_eq(f, b"set_system_tracer") {
+                let old = self.seq_trace_system_tracer;
+                match args[0] {
+                    Term::Pid(_) | Term::Port(_) => {
+                        self.seq_trace_system_tracer = args[0];
+                        return BifResult::Ok(old);
+                    }
+                    Term::Atom(a) if a == ATOM_FALSE => {
+                        self.seq_trace_system_tracer = Term::Atom(ATOM_FALSE);
+                        return BifResult::Ok(old);
+                    }
+                    Term::Boxed(idx) => {
+                        let is_pair = match self.procs[pidx].heap.get(idx) {
+                            Some(HeapObj::Tuple(es)) if es.len() == 2 => true,
+                            _ => false,
+                        };
+                        if is_pair {
+                            self.seq_trace_system_tracer = args[0];
+                            return BifResult::Ok(old);
+                        }
+                        return BifResult::Err(ATOM_BADARG);
+                    }
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+            }
+            if bytes_eq(f, b"print") {
+                self.emit_seq_trace_print(pidx, None, args[0]);
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            return BifResult::NotFound;
+        }
+        if args.len() == 2 {
+            if bytes_eq(f, b"set_token") {
+                return dispatch_seq_trace(
+                    &mut self.procs[pidx],
+                    &mut self.atoms,
+                    &mut self.seq_trace_system_tracer,
+                    b"seq_trace",
+                    args,
+                );
+            }
+            if bytes_eq(f, b"print") {
+                if let Term::Atom(_) = args[0] {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                self.emit_seq_trace_print(pidx, Some(args[0]), args[1]);
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+        }
+        BifResult::NotFound
+    }
+
+    fn emit_seq_trace_print(&mut self, pidx: usize, label_filter: Option<Term>, info: Term) {
+        let tracer_pid = match self.seq_trace_system_tracer {
+            Term::Pid(p) => p,
+            _ => return,
+        };
+        let me = self.procs[pidx].pid;
+        if tracer_pid == me {
+            return;
+        }
+        let tok = self.procs[pidx].seq_trace_token;
+        let parsed: Option<(i64, Term, i64, Term, i64)> = match tok {
+            Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 5 => match (es[0], es[2], es[4]) {
+                    (Term::Small(fl), Term::Small(ser), Term::Small(last)) => Some((fl, es[1], ser, es[3], last)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        let (fl, lbl, ser, from, last) = match parsed { Some(v) => v, None => return };
+        if (fl & 4) == 0 { return; } // print flag bit 4
+        if let Some(lf) = label_filter {
+            if !term_eq_exact(&self.procs[pidx].heap, &self.atoms, lbl, lf) { return; }
+        }
+        let new_ser = ser + 1;
+        let mut ntok = Vec::new();
+        ntok.push(Term::Small(fl));
+        ntok.push(lbl);
+        ntok.push(Term::Small(new_ser));
+        ntok.push(from);
+        ntok.push(Term::Small(last));
+        self.procs[pidx].seq_trace_token = self.procs[pidx].heap.alloc_tuple(ntok);
+
+        let mut spair = Vec::new();
+        spair.push(Term::Small(last));
+        spair.push(Term::Small(new_ser));
+        let spair_t = self.procs[pidx].heap.alloc_tuple(spair);
+        let mut inner = Vec::new();
+        inner.push(Term::Atom(self.atoms.intern(b"print")));
+        inner.push(spair_t);
+        inner.push(Term::Pid(me));
+        inner.push(Term::Nil);
+        inner.push(info);
+        let inner_t = self.procs[pidx].heap.alloc_tuple(inner);
+        let mut msg = Vec::new();
+        msg.push(Term::Atom(self.atoms.intern(b"seq_trace")));
+        msg.push(lbl);
+        msg.push(inner_t);
+        let msg_t = self.procs[pidx].heap.alloc_tuple(msg);
+        self.send_msg_from(pidx, tracer_pid, msg_t);
+    }
+
+    fn dispatch_trace_mod(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 2 && bytes_eq(f, b"delivered") {
+            let r = self.next_ref;
+            self.next_ref += 1;
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(self.atoms.intern(b"trace_delivered")));
+            tup.push(args[1]);
+            tup.push(Term::Ref(r));
+            let msg = self.procs[pidx].heap.alloc_tuple(tup);
+            let me = self.procs[pidx].pid;
+            self.send_msg_from(pidx, me, msg);
+            return BifResult::Ok(Term::Ref(r));
+        }
+        self.trace_store.dispatch_trace_module(&mut self.procs[pidx].heap, &mut self.atoms, f, args)
+    }
+
     fn dispatch_timer(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
         // ── Pure time conversions ────────────────────────────────────────────
         if args.len() == 1 && bytes_eq(f, b"seconds") {
@@ -10573,6 +10797,74 @@ fn push_native_exports_w3d(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"underline", 0), (b"underline_color", 1), (b"underline_color", 3), (b"underline_off", 0),
             (b"white", 0), (b"white_background", 0), (b"white_underline", 0),
             (b"yellow", 0), (b"yellow_background", 0), (b"yellow_underline", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w3e(mod_bytes, exps);
+    }
+}
+
+fn push_native_exports_w3e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"seq_trace") {
+        let arr: [(&[u8], i64); 11] = [
+            (b"get_system_tracer", 0), (b"get_token", 0), (b"get_token", 1),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"print", 1), (b"print", 2), (b"reset_trace", 0),
+            (b"set_system_tracer", 1), (b"set_token", 1), (b"set_token", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"trace") {
+        let arr: [(&[u8], i64); 13] = [
+            (b"delivered", 2), (b"function", 4), (b"info", 3),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"port", 4), (b"process", 4), (b"recv", 3), (b"send", 3),
+            (b"session_create", 3), (b"session_destroy", 1), (b"session_info", 1),
+            (b"system", 3),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"inet_parse") {
+        let arr: [(&[u8], i64); 35] = [
+            (b"address", 1), (b"domain", 1), (b"dots", 1),
+            (b"host_conf_bsdos", 1), (b"host_conf_bsdos", 2),
+            (b"host_conf_freebsd", 1), (b"host_conf_freebsd", 2),
+            (b"host_conf_linux", 1), (b"host_conf_linux", 2),
+            (b"hosts", 1), (b"hosts", 2),
+            (b"ipv4_address", 1), (b"ipv4strict_address", 1),
+            (b"ipv6_address", 1), (b"ipv6strict_address", 1),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"netmasks", 1), (b"netmasks", 2),
+            (b"networks", 1), (b"networks", 2),
+            (b"nsswitch_conf", 1), (b"nsswitch_conf", 2),
+            (b"ntoa", 1), (b"protocols", 1), (b"protocols", 2),
+            (b"resolv", 1), (b"resolv", 2), (b"rpc", 1), (b"rpc", 2),
+            (b"services", 1), (b"services", 2),
+            (b"split_line", 1), (b"strict_address", 1), (b"visible_string", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_error") {
+        let arr: [(&[u8], i64); 14] = [
+            (b"behaviour_info", 1), (b"format_call", 4), (b"format_call", 5),
+            (b"format_exception", 3), (b"format_exception", 4),
+            (b"format_exception", 6), (b"format_exception", 7), (b"format_exception", 8),
+            (b"format_fun", 1), (b"format_fun", 2),
+            (b"format_stacktrace", 4), (b"format_stacktrace", 5),
+            (b"module_info", 0), (b"module_info", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_erts_errors") {
+        let arr: [(&[u8], i64); 4] = [
+            (b"format_bs_fail", 2), (b"format_error", 2),
+            (b"module_info", 0), (b"module_info", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_kernel_errors") {
+        let arr: [(&[u8], i64); 3] = [
+            (b"format_error", 2), (b"module_info", 0), (b"module_info", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_stdlib_errors") {
+        let arr: [(&[u8], i64); 3] = [
+            (b"format_error", 2), (b"module_info", 0), (b"module_info", 1),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
     }

@@ -56,7 +56,7 @@ Target: **a BEAM Virtual Machine written in [Rattle](https://github.com/anthropi
     - **VM Core Corners**: **16 / 16** native Rattle (`.rt`) + formal AnTT proofs (`312 / 312` decls, `6,346` slow-kernel items), now including real host Linux syscalls & real multi-VM TCP distribution (`dist_tcp.rt`, `host_net.rt`).
     - **BIF Families, Drivers/Ports, & NIF-Equivalents**: **12 / 16** complete in Rattle `.rt` (`prim_file` and `prim_tty` promoted with real host Linux syscalls); **4 / 16** partial in Rattle `.rt` (`crypto` now has pure-Rattle MD5, SHA-1/224/256/384/512, HMAC, PBKDF2-HMAC, AES-128/192/256 ECB/CBC/CTR/GCM, `supports/0,1` — asymmetric RSA/ECDSA/Ed25519 & ChaCha20-Poly1305 remaining; `zstd` compressed-block encoder; `re` lookbehind/atomic groups; `prim_socket`/`prim_net` IPv6/SCTP/active-mode).
     - **OTP 29.2 `stdlib-8.1.3` (98) + `kernel-11.0.5` (104) Modules (202 Total)**:
-      - **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **45 / 202** (**1,164 exported stdlib/kernel functions**) — verified via `scripts/diff_rattle_native.sh` with **NO `stdlib/ebin` and NO `kernel/ebin` on the code path** (`phase_j_wave1_native` **10 / 10 PASS** + `phase_j_wave2_native` **11 / 11 PASS** + `phase_j_wave3_native` **8 / 8 PASS** + `phase_j_wave3b_native` **7 / 7 PASS** + `phase_j_wave3c_native` **4 / 4 PASS** + `phase_j_wave3d_native` **8 / 8 PASS** = **48 / 48 PASS** `=:=` vs OTP 29.2):
+      - **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **52 / 202** (**1,233 exported stdlib/kernel functions**) — verified via `scripts/diff_rattle_native.sh` with **NO `stdlib/ebin` and NO `kernel/ebin` on the code path** (`phase_j_wave1_native` **10 / 10 PASS** + `phase_j_wave2_native` **11 / 11 PASS** + `phase_j_wave3_native` **8 / 8 PASS** + `phase_j_wave3b_native` **7 / 7 PASS** + `phase_j_wave3c_native` **4 / 4 PASS** + `phase_j_wave3d_native` **8 / 8 PASS** + `phase_j_wave3e_native` **7 / 7 PASS** = **55 / 55 PASS** `=:=` vs OTP 29.2):
         1. `math` (**26 / 26** exports in `bifs_math.rt`, pure-integer IEEE-754 softfloat)
         2. `base64` (**13 / 13** exports in `stdlib_pure.rt`: `standard`/`urlsafe`, `padding => true|false`, `mime_decode*`, `format_error/2`)
         3. `proplists` (**22 / 22** exports in `stdlib_pure.rt`: full property list manipulation, `expand/2`, `normalize/2`, `split/2`, `from_map/1`, `to_map/1,2`)
@@ -102,8 +102,15 @@ Target: **a BEAM Virtual Machine written in [Rattle](https://github.com/anthropi
         43. `prim_tty_sighandler` (**4 / 4** `kernel` exports in `vm.rt`: `gen_event` signal handler with real `sigcont`/`sigwinch` message delivery)
         44. `auth` (**18 / 18** `kernel` exports in `vm.rt`: `cookie`/`get_cookie`/`set_cookie`/`node_cookie`/`is_auth`/`sync_cookie`/`print`/`start_link` + all `gen_server` callbacks)
         45. `kernel_refc` (**8 / 8** `kernel` exports in `vm.rt`: `start_link`/`scheduler_wall_time` + `gen_server` refcount/monitor/`DOWN`-cleanup callbacks)
-      - **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **20 / 202**
-      - **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **121 / 202** (each assigned to dependency-ordered Wave 2..6)
+        46. `seq_trace` (**9 / 9** `kernel` exports in `sys_bifs.rt` + `vm.rt`: `set_token/1,2`, `get_token/0,1`, `print/1,2` with live tracer message delivery, `reset_trace/0`, `set_system_tracer/1`, `get_system_tracer/0` — promoted from PARTIAL)
+        47. `trace` (**11 / 11** `kernel` exports in `sys_bifs.rt` + `vm.rt`: `session_create/destroy/info`, `process/port/function/send/recv/info/delivered/system` — promoted from PARTIAL)
+        48. `inet_parse` (**33 / 33** `kernel` exports in `stdlib_inet_parse.rt`: IPv4/IPv6/strict/scope-ID parsers, RFC 5952 `ntoa/1`, `dots/1`, `domain/1`, `visible_string/1`, `split_line/1`, and all 11 Unix config file parsers)
+        49. `erl_error` (**12 / 12** exports in `stdlib_errors.rt`: `behaviour_info/1`, `format_exception/3,4,6,7,8`, `format_stacktrace/4,5`, `format_call/4,5`, `format_fun/1,2`)
+        50. `erl_erts_errors` (**2 / 2** `kernel` exports in `stdlib_errors.rt`: `format_error/2`, `format_bs_fail/2`)
+        51. `erl_kernel_errors` (**1 / 1** `kernel` export in `stdlib_errors.rt`: `format_error/2`)
+        52. `erl_stdlib_errors` (**1 / 1** export in `stdlib_errors.rt`: `format_error/2`)
+      - **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **18 / 202**
+      - **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **116 / 202** (each assigned to dependency-ordered Wave 2..6)
       - **BLOCKED (fork/exec / SCTP / DNS active-UDP / TTY line-edit / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **16 / 202** (down from 17; `standard_error` unblocked)
   - **Strict Honesty Rule**: Executing OTP's compiled `.beam` stdlib/kernel on our VM does **NOT** count as rewritten in Rattle; a module only advances to `REWRITTEN IN RATTLE (.rt)` after its full public API runs natively in `crates/beam_vm/src/*.rt` and passes `scripts/diff_rattle_native.sh` with zero OTP `.beam` directories on the code path.
 - **Final Phase (Explicitly Deferred by User Order) — Erlang Compiler**: Explicitly out of scope until the full BEAM VM is complete (loads precompiled `.beam` files produced by real `erlc`; **not** counted as a current gap).
