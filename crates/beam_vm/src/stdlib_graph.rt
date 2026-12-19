@@ -1,0 +1,1292 @@
+//! Phase J(6): Pure-Rattle Native Implementations of OTP 29.2:
+//! - `digraph` (all 34 exports)
+//! - `digraph_utils` (all 18 exports)
+//!
+//! Each `digraph` instance owns an isolated `Heap` (mirroring ETS-backed OTP digraphs)
+//! so vertices, edge ids, and labels survive across process GC and cross-process calls.
+//! Handle representation: `{digraph, Id, Id, Id, CyclicBool}` (5-tuple matching OTP's
+//! `#digraph{}` record tag and arity).
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, bytes_eq,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::term_eq_exact;
+
+#[derive(Drop)]
+struct DgVertex {
+    id: Term,
+    label: Term,
+}
+
+#[derive(Drop)]
+struct DgEdge {
+    id: Term,
+    v1: Term,
+    v2: Term,
+    label: Term,
+}
+
+#[derive(Drop)]
+struct DigraphInst {
+    id: u64,
+    alive: bool,
+    cyclic: bool,
+    protection: u8, // 0=protected, 1=private, 2=public
+    next_v_seq: i64,
+    next_e_seq: i64,
+    heap: Heap,
+    vertices: Vec<DgVertex>,
+    edges: Vec<DgEdge>,
+}
+
+#[derive(Drop)]
+pub struct DigraphStore {
+    graphs: Vec<DigraphInst>,
+    next_id: u64,
+}
+
+impl DigraphStore {
+    pub fn new() -> DigraphStore {
+        DigraphStore {
+            graphs: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    fn alloc_graph(&mut self, cyclic: bool, protection: u8) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.graphs.push(DigraphInst {
+            id,
+            alive: true,
+            cyclic,
+            protection,
+            next_v_seq: 0,
+            next_e_seq: 0,
+            heap: Heap::new(),
+            vertices: Vec::new(),
+            edges: Vec::new(),
+        });
+        id
+    }
+
+    fn find_idx(&self, gid: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.graphs.len() {
+            if self.graphs[i].alive && self.graphs[i].id == gid {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn extract_gid(&self, heap: &Heap, atoms: &AtomTable, t: Term) -> Option<usize> {
+        let idx = match t { Term::Boxed(i) => i, _ => return None };
+        let gid = match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 5 => {
+                let tag_ok = match es[0] {
+                    Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"digraph"),
+                    _ => false,
+                };
+                if !tag_ok { return None; }
+                match es[1] { Term::Small(n) if n > 0 => n as u64, _ => return None }
+            }
+            _ => return None,
+        };
+        self.find_idx(gid)
+    }
+
+    fn make_handle(heap: &mut Heap, atoms: &mut AtomTable, gid: u64, cyclic: bool) -> Term {
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(atoms.intern(b"digraph")));
+        tup.push(Term::Small(gid as i64));
+        tup.push(Term::Small(gid as i64));
+        tup.push(Term::Small(gid as i64));
+        tup.push(bool_term(cyclic));
+        heap.alloc_tuple(tup)
+    }
+
+    fn find_vertex_in(g: &DigraphInst, atoms: &AtomTable, v_in_g: Term) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < g.vertices.len() {
+            if term_eq_exact(&g.heap, atoms, g.vertices[i].id, v_in_g) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_vertex_ext(g: &mut DigraphInst, proc_heap: &Heap, atoms: &AtomTable, v_ext: Term) -> Option<usize> {
+        let v_in = g.heap.import_term(proc_heap, v_ext);
+        DigraphStore::find_vertex_in(g, atoms, v_in)
+    }
+
+    fn find_edge_ext(g: &mut DigraphInst, proc_heap: &Heap, atoms: &AtomTable, e_ext: Term) -> Option<usize> {
+        let e_in = g.heap.import_term(proc_heap, e_ext);
+        let mut i: usize = 0;
+        while i < g.edges.len() {
+            if term_eq_exact(&g.heap, atoms, g.edges[i].id, e_in) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// BFS shortest path from vertex index `src` to vertex index `dst` (at least 1 edge).
+    /// Returns sequence of vertex indices `[src, ..., dst]`.
+    fn bfs_path(g: &DigraphInst, atoms: &AtomTable, src: usize, dst: usize) -> Option<Vec<usize>> {
+        let n = g.vertices.len();
+        if src >= n || dst >= n { return None; }
+        let mut parent: Vec<isize> = Vec::new();
+        let mut visited: Vec<bool> = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            parent.push(-1);
+            visited.push(false);
+            i += 1;
+        }
+        let mut queue: Vec<usize> = Vec::new();
+        // Start from out-neighbors of `src` so src==dst requires a non-trivial cycle (>=1 edge).
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(&g.heap, atoms, g.edges[ei].v1, g.vertices[src].id) {
+                if let Some(nb) = DigraphStore::find_vertex_in(g, atoms, g.edges[ei].v2) {
+                    if nb == dst {
+                        let mut p = Vec::new();
+                        p.push(src);
+                        p.push(dst);
+                        return Some(p);
+                    }
+                    if !visited[nb] {
+                        visited[nb] = true;
+                        parent[nb] = src as isize;
+                        queue.push(nb);
+                    }
+                }
+            }
+            ei += 1;
+        }
+        let mut head: usize = 0;
+        while head < queue.len() {
+            let cur = queue[head];
+            head += 1;
+            let mut k: usize = 0;
+            while k < g.edges.len() {
+                if term_eq_exact(&g.heap, atoms, g.edges[k].v1, g.vertices[cur].id) {
+                    if let Some(nb) = DigraphStore::find_vertex_in(g, atoms, g.edges[k].v2) {
+                        if nb == dst {
+                            let mut rev = Vec::new();
+                            rev.push(dst);
+                            let mut walk = cur as isize;
+                            while walk >= 0 {
+                                rev.push(walk as usize);
+                                if walk as usize == src { break; }
+                                walk = parent[walk as usize];
+                            }
+                            let mut path = Vec::new();
+                            let mut ri = rev.len();
+                            while ri > 0 {
+                                ri -= 1;
+                                path.push(rev[ri]);
+                            }
+                            return Some(path);
+                        }
+                        if !visited[nb] {
+                            visited[nb] = true;
+                            parent[nb] = cur as isize;
+                            queue.push(nb);
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
+        None
+    }
+
+    fn del_vertex_idx(g: &mut DigraphInst, atoms: &AtomTable, vi: usize) {
+        let vid = g.vertices[vi].id;
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(&g.heap, atoms, g.edges[ei].v1, vid)
+                || term_eq_exact(&g.heap, atoms, g.edges[ei].v2, vid)
+            {
+                let _ = g.edges.remove(ei);
+            } else {
+                ei += 1;
+            }
+        }
+        let _ = g.vertices.remove(vi);
+    }
+
+    pub fn dispatch_digraph(
+        &mut self,
+        heap: &mut Heap,
+        atoms: &mut AtomTable,
+        f: &[u8],
+        args: &[Term],
+    ) -> BifResult {
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"new") {
+            let mut cyclic = true;
+            let mut prot: u8 = 0;
+            if args.len() == 1 {
+                let opts = match list_to_vec(heap, args[0]) {
+                    Some(v) => v,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                let mut i: usize = 0;
+                while i < opts.len() {
+                    match opts[i] {
+                        Term::Atom(a) => {
+                            let s = atoms.get_bytes(a);
+                            if bytes_eq(s, b"cyclic") { cyclic = true; }
+                            else if bytes_eq(s, b"acyclic") { cyclic = false; }
+                            else if bytes_eq(s, b"protected") { prot = 0; }
+                            else if bytes_eq(s, b"private") { prot = 1; }
+                            else if bytes_eq(s, b"public") { prot = 2; }
+                            else { return BifResult::Err(ATOM_BADARG); }
+                        }
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    }
+                    i += 1;
+                }
+            }
+            let gid = self.alloc_graph(cyclic, prot);
+            return BifResult::Ok(DigraphStore::make_handle(heap, atoms, gid, cyclic));
+        }
+
+        if args.is_empty() { return BifResult::NotFound; }
+        let gi = match self.extract_gid(heap, atoms, args[0]) {
+            Some(i) => i,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+
+        if args.len() == 1 && bytes_eq(f, b"delete") {
+            self.graphs[gi].alive = false;
+            self.graphs[gi].vertices = Vec::new();
+            self.graphs[gi].edges = Vec::new();
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 1 && bytes_eq(f, b"info") {
+            let cyc_b: &[u8] = if self.graphs[gi].cyclic { b"cyclic" } else { b"acyclic" };
+            let prot_b: &[u8] = if self.graphs[gi].protection == 1 { b"private" }
+                else if self.graphs[gi].protection == 2 { b"public" }
+                else { b"protected" };
+            let mem = (self.graphs[gi].vertices.len() * 8 + self.graphs[gi].edges.len() * 12 + 300) as i64;
+            let mut items = Vec::new();
+            let mut t1 = Vec::new();
+            t1.push(Term::Atom(atoms.intern(b"cyclicity")));
+            t1.push(Term::Atom(atoms.intern(cyc_b)));
+            items.push(heap.alloc_tuple(t1));
+            let mut t2 = Vec::new();
+            t2.push(Term::Atom(atoms.intern(b"memory")));
+            t2.push(Term::Small(mem));
+            items.push(heap.alloc_tuple(t2));
+            let mut t3 = Vec::new();
+            t3.push(Term::Atom(atoms.intern(b"protection")));
+            t3.push(Term::Atom(atoms.intern(prot_b)));
+            items.push(heap.alloc_tuple(t3));
+            return BifResult::Ok(heap.alloc_list_from_slice(items.as_slice()));
+        }
+        if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"add_vertex") {
+            let v_ext = if args.len() == 1 {
+                let seq = self.graphs[gi].next_v_seq;
+                self.graphs[gi].next_v_seq += 1;
+                let tag = Term::Atom(atoms.intern(b"$v"));
+                heap.alloc_cons(tag, Term::Small(seq))
+            } else {
+                args[1]
+            };
+            let lbl_ext = if args.len() == 3 { args[2] } else { Term::Nil };
+            let v_in = self.graphs[gi].heap.import_term(heap, v_ext);
+            let lbl_in = self.graphs[gi].heap.import_term(heap, lbl_ext);
+            if let Some(vi) = DigraphStore::find_vertex_in(&self.graphs[gi], atoms, v_in) {
+                self.graphs[gi].vertices[vi].label = lbl_in;
+            } else {
+                self.graphs[gi].vertices.push(DgVertex { id: v_in, label: lbl_in });
+            }
+            return BifResult::Ok(v_ext);
+        }
+        if args.len() == 2 && bytes_eq(f, b"del_vertex") {
+            if let Some(vi) = DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                DigraphStore::del_vertex_idx(&mut self.graphs[gi], atoms, vi);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && bytes_eq(f, b"del_vertices") {
+            let vs = match list_to_vec(heap, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut i: usize = 0;
+            while i < vs.len() {
+                if let Some(vi) = DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, vs[i]) {
+                    DigraphStore::del_vertex_idx(&mut self.graphs[gi], atoms, vi);
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && bytes_eq(f, b"vertex") {
+            if let Some(vi) = DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                let vid = heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[vi].id);
+                let vlbl = heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[vi].label);
+                let mut tup = Vec::new();
+                tup.push(vid);
+                tup.push(vlbl);
+                return BifResult::Ok(heap.alloc_tuple(tup));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        }
+        if args.len() == 1 && bytes_eq(f, b"no_vertices") {
+            return BifResult::Ok(Term::Small(self.graphs[gi].vertices.len() as i64));
+        }
+        if args.len() == 1 && bytes_eq(f, b"vertices") {
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < self.graphs[gi].vertices.len() {
+                out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[i].id));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"source_vertices") {
+            let mut out = Vec::new();
+            let mut vi: usize = 0;
+            while vi < self.graphs[gi].vertices.len() {
+                let vid = self.graphs[gi].vertices[vi].id;
+                let mut has_in = false;
+                let mut ei: usize = 0;
+                while ei < self.graphs[gi].edges.len() {
+                    if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v2, vid) {
+                        has_in = true;
+                        break;
+                    }
+                    ei += 1;
+                }
+                if !has_in {
+                    out.push(heap.import_term(&self.graphs[gi].heap, vid));
+                }
+                vi += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"sink_vertices") {
+            let mut out = Vec::new();
+            let mut vi: usize = 0;
+            while vi < self.graphs[gi].vertices.len() {
+                let vid = self.graphs[gi].vertices[vi].id;
+                let mut has_out = false;
+                let mut ei: usize = 0;
+                while ei < self.graphs[gi].edges.len() {
+                    if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v1, vid) {
+                        has_out = true;
+                        break;
+                    }
+                    ei += 1;
+                }
+                if !has_out {
+                    out.push(heap.import_term(&self.graphs[gi].heap, vid));
+                }
+                vi += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"in_degree") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut cnt: i64 = 0;
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v2, v_in) {
+                    cnt += 1;
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(Term::Small(cnt));
+        }
+        if args.len() == 2 && bytes_eq(f, b"out_degree") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut cnt: i64 = 0;
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v1, v_in) {
+                    cnt += 1;
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(Term::Small(cnt));
+        }
+        if args.len() == 2 && bytes_eq(f, b"in_neighbours") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut out = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v2, v_in) {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].v1));
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"out_neighbours") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut out = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v1, v_in) {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].v2));
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"in_edges") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut out = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v2, v_in) {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].id));
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"out_edges") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut out = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v1, v_in) {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].id));
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if (args.len() >= 3 && args.len() <= 5) && bytes_eq(f, b"add_edge") {
+            let (e_ext, v1_ext, v2_ext, lbl_ext) = if args.len() == 3 {
+                let seq = self.graphs[gi].next_e_seq;
+                self.graphs[gi].next_e_seq += 1;
+                let tag = Term::Atom(atoms.intern(b"$e"));
+                (heap.alloc_cons(tag, Term::Small(seq)), args[1], args[2], Term::Nil)
+            } else if args.len() == 4 {
+                let seq = self.graphs[gi].next_e_seq;
+                self.graphs[gi].next_e_seq += 1;
+                let tag = Term::Atom(atoms.intern(b"$e"));
+                (heap.alloc_cons(tag, Term::Small(seq)), args[1], args[2], args[3])
+            } else {
+                (args[1], args[2], args[3], args[4])
+            };
+            let vi1 = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, v1_ext) {
+                Some(i) => i,
+                None => {
+                    let mut inner = Vec::new();
+                    inner.push(Term::Atom(atoms.intern(b"bad_vertex")));
+                    inner.push(v1_ext);
+                    let it = heap.alloc_tuple(inner);
+                    let mut out = Vec::new();
+                    out.push(Term::Atom(ATOM_ERROR));
+                    out.push(it);
+                    return BifResult::Ok(heap.alloc_tuple(out));
+                }
+            };
+            let vi2 = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, v2_ext) {
+                Some(i) => i,
+                None => {
+                    let mut inner = Vec::new();
+                    inner.push(Term::Atom(atoms.intern(b"bad_vertex")));
+                    inner.push(v2_ext);
+                    let it = heap.alloc_tuple(inner);
+                    let mut out = Vec::new();
+                    out.push(Term::Atom(ATOM_ERROR));
+                    out.push(it);
+                    return BifResult::Ok(heap.alloc_tuple(out));
+                }
+            };
+            if !self.graphs[gi].cyclic {
+                if vi1 == vi2 {
+                    let mut cyc = Vec::new();
+                    cyc.push(v1_ext);
+                    cyc.push(v2_ext);
+                    let cl = heap.alloc_list_from_slice(cyc.as_slice());
+                    let mut inner = Vec::new();
+                    inner.push(Term::Atom(atoms.intern(b"bad_edge")));
+                    inner.push(cl);
+                    let it = heap.alloc_tuple(inner);
+                    let mut out = Vec::new();
+                    out.push(Term::Atom(ATOM_ERROR));
+                    out.push(it);
+                    return BifResult::Ok(heap.alloc_tuple(out));
+                }
+                if let Some(p) = DigraphStore::bfs_path(&self.graphs[gi], atoms, vi2, vi1) {
+                    let mut cyc = Vec::new();
+                    let mut k: usize = 0;
+                    while k < p.len() {
+                        cyc.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[p[k]].id));
+                        k += 1;
+                    }
+                    let cl = heap.alloc_list_from_slice(cyc.as_slice());
+                    let mut inner = Vec::new();
+                    inner.push(Term::Atom(atoms.intern(b"bad_edge")));
+                    inner.push(cl);
+                    let it = heap.alloc_tuple(inner);
+                    let mut out = Vec::new();
+                    out.push(Term::Atom(ATOM_ERROR));
+                    out.push(it);
+                    return BifResult::Ok(heap.alloc_tuple(out));
+                }
+            }
+            let e_in = self.graphs[gi].heap.import_term(heap, e_ext);
+            let v1_in = self.graphs[gi].vertices[vi1].id;
+            let v2_in = self.graphs[gi].vertices[vi2].id;
+            let lbl_in = self.graphs[gi].heap.import_term(heap, lbl_ext);
+            // If edge with same id exists, replace it.
+            let mut ei: usize = 0;
+            let mut replaced = false;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].id, e_in) {
+                    self.graphs[gi].edges[ei].v1 = v1_in;
+                    self.graphs[gi].edges[ei].v2 = v2_in;
+                    self.graphs[gi].edges[ei].label = lbl_in;
+                    replaced = true;
+                    break;
+                }
+                ei += 1;
+            }
+            if !replaced {
+                self.graphs[gi].edges.push(DgEdge { id: e_in, v1: v1_in, v2: v2_in, label: lbl_in });
+            }
+            return BifResult::Ok(e_ext);
+        }
+        if args.len() == 2 && bytes_eq(f, b"del_edge") {
+            if let Some(ei) = DigraphStore::find_edge_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                let _ = self.graphs[gi].edges.remove(ei);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && bytes_eq(f, b"del_edges") {
+            let es = match list_to_vec(heap, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut i: usize = 0;
+            while i < es.len() {
+                if let Some(ei) = DigraphStore::find_edge_ext(&mut self.graphs[gi], heap, atoms, es[i]) {
+                    let _ = self.graphs[gi].edges.remove(ei);
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 1 && bytes_eq(f, b"no_edges") {
+            return BifResult::Ok(Term::Small(self.graphs[gi].edges.len() as i64));
+        }
+        if args.len() == 1 && bytes_eq(f, b"edges") {
+            let mut out = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].id));
+                ei += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"edges") {
+            let v_in = self.graphs[gi].heap.import_term(heap, args[1]);
+            let mut out = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v1, v_in)
+                    || term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v2, v_in)
+                {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].id));
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"edge") {
+            if let Some(ei) = DigraphStore::find_edge_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                let mut tup = Vec::new();
+                tup.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].id));
+                tup.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].v1));
+                tup.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].v2));
+                tup.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].label));
+                return BifResult::Ok(heap.alloc_tuple(tup));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        }
+        if args.len() == 3 && bytes_eq(f, b"del_path") {
+            let vi1 = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                Some(i) => i,
+                None => return BifResult::Ok(Term::Atom(ATOM_TRUE)),
+            };
+            let vi2 = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[2]) {
+                Some(i) => i,
+                None => return BifResult::Ok(Term::Atom(ATOM_TRUE)),
+            };
+            let mut guard: usize = 0;
+            while guard < 1000 {
+                let p = match DigraphStore::bfs_path(&self.graphs[gi], atoms, vi1, vi2) {
+                    Some(v) => v,
+                    None => break,
+                };
+                // Delete all edges along consecutive pairs in `p`
+                let mut k: usize = 0;
+                while k + 1 < p.len() {
+                    let a = self.graphs[gi].vertices[p[k]].id;
+                    let b = self.graphs[gi].vertices[p[k + 1]].id;
+                    let mut ei: usize = 0;
+                    while ei < self.graphs[gi].edges.len() {
+                        if term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v1, a)
+                            && term_eq_exact(&self.graphs[gi].heap, atoms, self.graphs[gi].edges[ei].v2, b)
+                        {
+                            let _ = self.graphs[gi].edges.remove(ei);
+                        } else {
+                            ei += 1;
+                        }
+                    }
+                    k += 1;
+                }
+                guard += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"get_cycle") || bytes_eq(f, b"get_short_cycle")) {
+            let vi = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                Some(i) => i,
+                None => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+            if let Some(p) = DigraphStore::bfs_path(&self.graphs[gi], atoms, vi, vi) {
+                let mut out = Vec::new();
+                let mut k: usize = 0;
+                while k < p.len() {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[p[k]].id));
+                    k += 1;
+                }
+                return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        }
+        if args.len() == 3 && (bytes_eq(f, b"get_path") || bytes_eq(f, b"get_short_path")) {
+            let vi1 = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[1]) {
+                Some(i) => i,
+                None => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+            let vi2 = match DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, args[2]) {
+                Some(i) => i,
+                None => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+            if let Some(p) = DigraphStore::bfs_path(&self.graphs[gi], atoms, vi1, vi2) {
+                let mut out = Vec::new();
+                let mut k: usize = 0;
+                while k < p.len() {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[p[k]].id));
+                    k += 1;
+                }
+                return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        }
+        BifResult::NotFound
+    }
+
+    // =========================================================================
+    // 2. `digraph_utils` (all 18 exports)
+    // =========================================================================
+
+    fn build_adj(g: &DigraphInst, atoms: &AtomTable) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+        let n = g.vertices.len();
+        let mut out_adj: Vec<Vec<usize>> = Vec::new();
+        let mut in_adj: Vec<Vec<usize>> = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            out_adj.push(Vec::new());
+            in_adj.push(Vec::new());
+            i += 1;
+        }
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if let (Some(u), Some(v)) = (
+                DigraphStore::find_vertex_in(g, atoms, g.edges[ei].v1),
+                DigraphStore::find_vertex_in(g, atoms, g.edges[ei].v2),
+            ) {
+                out_adj[u].push(v);
+                in_adj[v].push(u);
+            }
+            ei += 1;
+        }
+        (out_adj, in_adj)
+    }
+
+    fn dfs_postorder(adj: &[Vec<usize>], start: usize, visited: &mut Vec<bool>, order: &mut Vec<usize>) {
+        if visited[start] { return; }
+        visited[start] = true;
+        // Iterative DFS using explicit stack of (node, next_neighbor_idx)
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        stack.push((start, 0));
+        while !stack.is_empty() {
+            let top_idx = stack.len() - 1;
+            let u = stack[top_idx].0;
+            let ni = stack[top_idx].1;
+            if ni < adj[u].len() {
+                stack[top_idx].1 = ni + 1;
+                let w = adj[u][ni];
+                if !visited[w] {
+                    visited[w] = true;
+                    stack.push((w, 0));
+                }
+            } else {
+                let _ = stack.pop();
+                order.push(u);
+            }
+        }
+    }
+
+    fn dfs_preorder(adj: &[Vec<usize>], start: usize, visited: &mut Vec<bool>, order: &mut Vec<usize>) {
+        if visited[start] { return; }
+        visited[start] = true;
+        order.push(start);
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        stack.push((start, 0));
+        while !stack.is_empty() {
+            let top_idx = stack.len() - 1;
+            let u = stack[top_idx].0;
+            let ni = stack[top_idx].1;
+            if ni < adj[u].len() {
+                stack[top_idx].1 = ni + 1;
+                let w = adj[u][ni];
+                if !visited[w] {
+                    visited[w] = true;
+                    order.push(w);
+                    stack.push((w, 0));
+                }
+            } else {
+                let _ = stack.pop();
+            }
+        }
+    }
+
+    fn kosaraju_sccs(g: &DigraphInst, atoms: &AtomTable) -> Vec<Vec<usize>> {
+        let n = g.vertices.len();
+        let (out_adj, in_adj) = DigraphStore::build_adj(g, atoms);
+        let mut visited: Vec<bool> = Vec::new();
+        let mut i: usize = 0;
+        while i < n { visited.push(false); i += 1; }
+        let mut finish: Vec<usize> = Vec::new();
+        i = 0;
+        while i < n {
+            if !visited[i] {
+                DigraphStore::dfs_postorder(out_adj.as_slice(), i, &mut visited, &mut finish);
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < n { visited[i] = false; i += 1; }
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+        let mut fi = finish.len();
+        while fi > 0 {
+            fi -= 1;
+            let u = finish[fi];
+            if !visited[u] {
+                let mut comp: Vec<usize> = Vec::new();
+                DigraphStore::dfs_preorder(in_adj.as_slice(), u, &mut visited, &mut comp);
+                sccs.push(comp);
+            }
+        }
+        // Reverse so sinks come first (matching OTP digraph_utils:strong_components topological order)
+        let mut rev_sccs: Vec<Vec<usize>> = Vec::new();
+        let mut k = sccs.len();
+        while k > 0 {
+            k -= 1;
+            let mut c = Vec::new();
+            let mut j: usize = 0;
+            while j < sccs[k].len() { c.push(sccs[k][j]); j += 1; }
+            rev_sccs.push(c);
+        }
+        rev_sccs
+    }
+
+    fn has_self_loop(g: &DigraphInst, atoms: &AtomTable, vi: usize) -> bool {
+        let vid = g.vertices[vi].id;
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(&g.heap, atoms, g.edges[ei].v1, vid)
+                && term_eq_exact(&g.heap, atoms, g.edges[ei].v2, vid)
+            {
+                return true;
+            }
+            ei += 1;
+        }
+        false
+    }
+
+    fn has_cycle(g: &DigraphInst, atoms: &AtomTable) -> bool {
+        let sccs = DigraphStore::kosaraju_sccs(g, atoms);
+        let mut i: usize = 0;
+        while i < sccs.len() {
+            if sccs[i].len() > 1 { return true; }
+            if sccs[i].len() == 1 && DigraphStore::has_self_loop(g, atoms, sccs[i][0]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    pub fn dispatch_digraph_utils(
+        &mut self,
+        heap: &mut Heap,
+        atoms: &mut AtomTable,
+        f: &[u8],
+        args: &[Term],
+    ) -> BifResult {
+        if args.is_empty() { return BifResult::NotFound; }
+        // Note: reachable/reaching take (Vertices, G); others take (G, ...).
+        let is_reach = bytes_eq(f, b"reachable")
+            || bytes_eq(f, b"reachable_neighbours")
+            || bytes_eq(f, b"reaching")
+            || bytes_eq(f, b"reaching_neighbours");
+        if is_reach && args.len() == 2 {
+            let vs_in = match list_to_vec(heap, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let gi = match self.extract_gid(heap, atoms, args[1]) {
+                Some(i) => i,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let (out_adj, in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+            let use_in = bytes_eq(f, b"reaching") || bytes_eq(f, b"reaching_neighbours");
+            let neighbours_only = bytes_eq(f, b"reachable_neighbours") || bytes_eq(f, b"reaching_neighbours");
+            let adj = if use_in { in_adj.as_slice() } else { out_adj.as_slice() };
+            let n = self.graphs[gi].vertices.len();
+            let mut visited: Vec<bool> = Vec::new();
+            let mut i: usize = 0;
+            while i < n { visited.push(false); i += 1; }
+            let mut starts: Vec<usize> = Vec::new();
+            i = 0;
+            while i < vs_in.len() {
+                if let Some(vi) = DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, vs_in[i]) {
+                    starts.push(vi);
+                }
+                i += 1;
+            }
+            let mut res_idx: Vec<usize> = Vec::new();
+            if neighbours_only {
+                let mut si: usize = 0;
+                while si < starts.len() {
+                    let s = starts[si];
+                    let mut ni: usize = 0;
+                    while ni < adj[s].len() {
+                        let nb = adj[s][ni];
+                        if !visited[nb] {
+                            DigraphStore::dfs_preorder(adj, nb, &mut visited, &mut res_idx);
+                        }
+                        ni += 1;
+                    }
+                    si += 1;
+                }
+            } else {
+                let mut si: usize = 0;
+                while si < starts.len() {
+                    let s = starts[si];
+                    if !visited[s] {
+                        DigraphStore::dfs_preorder(adj, s, &mut visited, &mut res_idx);
+                    }
+                    si += 1;
+                }
+            }
+            let mut out = Vec::new();
+            let mut k: usize = 0;
+            while k < res_idx.len() {
+                out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[res_idx[k]].id));
+                k += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+
+        let gi = match self.extract_gid(heap, atoms, args[0]) {
+            Some(i) => i,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+
+        if args.len() == 1 && bytes_eq(f, b"components") {
+            let n = self.graphs[gi].vertices.len();
+            let (out_adj, in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+            let mut undir: Vec<Vec<usize>> = Vec::new();
+            let mut i: usize = 0;
+            while i < n {
+                let mut v = Vec::new();
+                let mut j: usize = 0;
+                while j < out_adj[i].len() { v.push(out_adj[i][j]); j += 1; }
+                j = 0;
+                while j < in_adj[i].len() { v.push(in_adj[i][j]); j += 1; }
+                undir.push(v);
+                i += 1;
+            }
+            let mut visited: Vec<bool> = Vec::new();
+            i = 0;
+            while i < n { visited.push(false); i += 1; }
+            let mut out = Vec::new();
+            i = 0;
+            while i < n {
+                if !visited[i] {
+                    let mut comp = Vec::new();
+                    DigraphStore::dfs_preorder(undir.as_slice(), i, &mut visited, &mut comp);
+                    let mut cterms = Vec::new();
+                    let mut k: usize = 0;
+                    while k < comp.len() {
+                        cterms.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[comp[k]].id));
+                        k += 1;
+                    }
+                    out.push(heap.alloc_list_from_slice(cterms.as_slice()));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"strong_components") || bytes_eq(f, b"cyclic_strong_components")) {
+            let only_cyc = bytes_eq(f, b"cyclic_strong_components");
+            let sccs = DigraphStore::kosaraju_sccs(&self.graphs[gi], atoms);
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < sccs.len() {
+                let keep = if only_cyc {
+                    sccs[i].len() > 1 || (sccs[i].len() == 1 && DigraphStore::has_self_loop(&self.graphs[gi], atoms, sccs[i][0]))
+                } else {
+                    true
+                };
+                if keep {
+                    let mut cterms = Vec::new();
+                    let mut k: usize = 0;
+                    while k < sccs[i].len() {
+                        cterms.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[sccs[i][k]].id));
+                        k += 1;
+                    }
+                    out.push(heap.alloc_list_from_slice(cterms.as_slice()));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"is_acyclic") {
+            return BifResult::Ok(bool_term(!DigraphStore::has_cycle(&self.graphs[gi], atoms)));
+        }
+        if args.len() == 1 && bytes_eq(f, b"topsort") {
+            if DigraphStore::has_cycle(&self.graphs[gi], atoms) {
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
+            let n = self.graphs[gi].vertices.len();
+            let (out_adj, _in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+            let mut visited: Vec<bool> = Vec::new();
+            let mut i: usize = 0;
+            while i < n { visited.push(false); i += 1; }
+            let mut post: Vec<usize> = Vec::new();
+            i = 0;
+            while i < n {
+                if !visited[i] {
+                    DigraphStore::dfs_postorder(out_adj.as_slice(), i, &mut visited, &mut post);
+                }
+                i += 1;
+            }
+            let mut out = Vec::new();
+            let mut k = post.len();
+            while k > 0 {
+                k -= 1;
+                out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[post[k]].id));
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"preorder") {
+            let n = self.graphs[gi].vertices.len();
+            let (out_adj, _in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+            let mut visited: Vec<bool> = Vec::new();
+            let mut i: usize = 0;
+            while i < n { visited.push(false); i += 1; }
+            let mut pre: Vec<usize> = Vec::new();
+            i = 0;
+            while i < n {
+                if !visited[i] {
+                    DigraphStore::dfs_preorder(out_adj.as_slice(), i, &mut visited, &mut pre);
+                }
+                i += 1;
+            }
+            let mut out = Vec::new();
+            i = 0;
+            while i < pre.len() {
+                out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[pre[i]].id));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"postorder") {
+            let n = self.graphs[gi].vertices.len();
+            let (out_adj, _in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+            let mut visited: Vec<bool> = Vec::new();
+            let mut i: usize = 0;
+            while i < n { visited.push(false); i += 1; }
+            let mut post: Vec<usize> = Vec::new();
+            i = 0;
+            while i < n {
+                if !visited[i] {
+                    DigraphStore::dfs_postorder(out_adj.as_slice(), i, &mut visited, &mut post);
+                }
+                i += 1;
+            }
+            let mut out = Vec::new();
+            i = 0;
+            while i < post.len() {
+                out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[post[i]].id));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"loop_vertices") {
+            let mut out = Vec::new();
+            let mut vi: usize = 0;
+            while vi < self.graphs[gi].vertices.len() {
+                if DigraphStore::has_self_loop(&self.graphs[gi], atoms, vi) {
+                    out.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[vi].id));
+                }
+                vi += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"arborescence_root") || bytes_eq(f, b"is_arborescence")) {
+            let want_root = bytes_eq(f, b"arborescence_root");
+            let n = self.graphs[gi].vertices.len();
+            let m = self.graphs[gi].edges.len();
+            let mut root_opt: Option<usize> = None;
+            if n > 0 && m + 1 == n {
+                let (_out_adj, in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+                let mut ok = true;
+                let mut i: usize = 0;
+                while i < n {
+                    let deg = in_adj[i].len();
+                    if deg == 0 {
+                        if root_opt.is_some() { ok = false; break; }
+                        root_opt = Some(i);
+                    } else if deg != 1 {
+                        ok = false;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !ok { root_opt = None; }
+                if let Some(r) = root_opt {
+                    // Verify all vertices reachable from r
+                    let (out_adj, _) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+                    let mut vis: Vec<bool> = Vec::new();
+                    let mut k: usize = 0;
+                    while k < n { vis.push(false); k += 1; }
+                    let mut ord: Vec<usize> = Vec::new();
+                    DigraphStore::dfs_preorder(out_adj.as_slice(), r, &mut vis, &mut ord);
+                    if ord.len() != n { root_opt = None; }
+                }
+            }
+            if want_root {
+                return match root_opt {
+                    Some(r) => {
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(atoms.intern(b"yes")));
+                        tup.push(heap.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[r].id));
+                        BifResult::Ok(heap.alloc_tuple(tup))
+                    }
+                    None => BifResult::Ok(Term::Atom(atoms.intern(b"no"))),
+                };
+            }
+            return BifResult::Ok(bool_term(root_opt.is_some()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"is_tree") {
+            let n = self.graphs[gi].vertices.len();
+            let m = self.graphs[gi].edges.len();
+            if n == 0 || m + 1 != n {
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
+            let (out_adj, in_adj) = DigraphStore::build_adj(&self.graphs[gi], atoms);
+            let mut undir: Vec<Vec<usize>> = Vec::new();
+            let mut i: usize = 0;
+            while i < n {
+                let mut v = Vec::new();
+                let mut j: usize = 0;
+                while j < out_adj[i].len() { v.push(out_adj[i][j]); j += 1; }
+                j = 0;
+                while j < in_adj[i].len() { v.push(in_adj[i][j]); j += 1; }
+                undir.push(v);
+                i += 1;
+            }
+            let mut vis: Vec<bool> = Vec::new();
+            i = 0;
+            while i < n { vis.push(false); i += 1; }
+            let mut ord: Vec<usize> = Vec::new();
+            DigraphStore::dfs_preorder(undir.as_slice(), 0, &mut vis, &mut ord);
+            return BifResult::Ok(bool_term(ord.len() == n));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"subgraph") {
+            let keep_vs = match list_to_vec(heap, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut keep_labels = true;
+            let mut sub_cyclic = self.graphs[gi].cyclic;
+            if args.len() == 3 {
+                if let Some(opts) = list_to_vec(heap, args[2]) {
+                    let mut oi: usize = 0;
+                    while oi < opts.len() {
+                        if let Term::Boxed(idx) = opts[oi] {
+                            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                                if es.len() == 2 {
+                                    if let Term::Atom(ka) = es[0] {
+                                        let ks = atoms.get_bytes(ka);
+                                        if bytes_eq(ks, b"keep_labels") {
+                                            keep_labels = match es[1] { Term::Atom(ATOM_TRUE) => true, _ => false };
+                                        } else if bytes_eq(ks, b"type") {
+                                            if let Term::Atom(ta) = es[1] {
+                                                let ts = atoms.get_bytes(ta);
+                                                if bytes_eq(ts, b"cyclic") { sub_cyclic = true; }
+                                                else if bytes_eq(ts, b"acyclic") { sub_cyclic = false; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        oi += 1;
+                    }
+                }
+            }
+            let mut sel: Vec<usize> = Vec::new();
+            let mut i: usize = 0;
+            while i < keep_vs.len() {
+                if let Some(vi) = DigraphStore::find_vertex_ext(&mut self.graphs[gi], heap, atoms, keep_vs[i]) {
+                    let mut dup = false;
+                    let mut j: usize = 0;
+                    while j < sel.len() { if sel[j] == vi { dup = true; break; } j += 1; }
+                    if !dup { sel.push(vi); }
+                }
+                i += 1;
+            }
+            let new_gid = self.alloc_graph(sub_cyclic, self.graphs[gi].protection);
+            let ngi = self.graphs.len() - 1;
+            // Copy selected vertices via scratch heap
+            i = 0;
+            while i < sel.len() {
+                let vi = sel[i];
+                let mut scratch = Heap::new();
+                let vid_s = scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[vi].id);
+                let lbl_s = if keep_labels {
+                    scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[vi].label)
+                } else { Term::Nil };
+                let vid_n = self.graphs[ngi].heap.import_term(&scratch, vid_s);
+                let lbl_n = self.graphs[ngi].heap.import_term(&scratch, lbl_s);
+                self.graphs[ngi].vertices.push(DgVertex { id: vid_n, label: lbl_n });
+                i += 1;
+            }
+            // Copy edges whose endpoints are both in `sel`
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                let u_opt = DigraphStore::find_vertex_in(&self.graphs[gi], atoms, self.graphs[gi].edges[ei].v1);
+                let v_opt = DigraphStore::find_vertex_in(&self.graphs[gi], atoms, self.graphs[gi].edges[ei].v2);
+                if let (Some(u), Some(v)) = (u_opt, v_opt) {
+                    let mut has_u = false;
+                    let mut has_v = false;
+                    let mut j: usize = 0;
+                    while j < sel.len() {
+                        if sel[j] == u { has_u = true; }
+                        if sel[j] == v { has_v = true; }
+                        j += 1;
+                    }
+                    if has_u && has_v {
+                        let mut scratch = Heap::new();
+                        let eid_s = scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].id);
+                        let v1_s = scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].v1);
+                        let v2_s = scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].v2);
+                        let lbl_s = if keep_labels {
+                            scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].edges[ei].label)
+                        } else { Term::Nil };
+                        let eid_n = self.graphs[ngi].heap.import_term(&scratch, eid_s);
+                        let v1_n = self.graphs[ngi].heap.import_term(&scratch, v1_s);
+                        let v2_n = self.graphs[ngi].heap.import_term(&scratch, v2_s);
+                        let lbl_n = self.graphs[ngi].heap.import_term(&scratch, lbl_s);
+                        self.graphs[ngi].edges.push(DgEdge { id: eid_n, v1: v1_n, v2: v2_n, label: lbl_n });
+                    }
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(DigraphStore::make_handle(heap, atoms, new_gid, sub_cyclic));
+        }
+        if args.len() == 1 && bytes_eq(f, b"condensation") {
+            let sccs = DigraphStore::kosaraju_sccs(&self.graphs[gi], atoms);
+            let n = self.graphs[gi].vertices.len();
+            let mut v_to_scc: Vec<usize> = Vec::new();
+            let mut i: usize = 0;
+            while i < n { v_to_scc.push(0); i += 1; }
+            let mut ci: usize = 0;
+            while ci < sccs.len() {
+                let mut k: usize = 0;
+                while k < sccs[ci].len() {
+                    v_to_scc[sccs[ci][k]] = ci;
+                    k += 1;
+                }
+                ci += 1;
+            }
+            let new_gid = self.alloc_graph(false, self.graphs[gi].protection);
+            let ngi = self.graphs.len() - 1;
+            ci = 0;
+            while ci < sccs.len() {
+                let mut scratch = Heap::new();
+                let mut elems = Vec::new();
+                let mut k: usize = 0;
+                while k < sccs[ci].len() {
+                    elems.push(scratch.import_term(&self.graphs[gi].heap, self.graphs[gi].vertices[sccs[ci][k]].id));
+                    k += 1;
+                }
+                let list_s = scratch.alloc_list_from_slice(elems.as_slice());
+                let vid_n = self.graphs[ngi].heap.import_term(&scratch, list_s);
+                self.graphs[ngi].vertices.push(DgVertex { id: vid_n, label: Term::Nil });
+                ci += 1;
+            }
+            // Add unique inter-SCC edges
+            let mut added_pairs: Vec<(usize, usize)> = Vec::new();
+            let mut ei: usize = 0;
+            while ei < self.graphs[gi].edges.len() {
+                if let (Some(u), Some(v)) = (
+                    DigraphStore::find_vertex_in(&self.graphs[gi], atoms, self.graphs[gi].edges[ei].v1),
+                    DigraphStore::find_vertex_in(&self.graphs[gi], atoms, self.graphs[gi].edges[ei].v2),
+                ) {
+                    let cu = v_to_scc[u];
+                    let cv = v_to_scc[v];
+                    if cu != cv {
+                        let mut seen = false;
+                        let mut p: usize = 0;
+                        while p < added_pairs.len() {
+                            if added_pairs[p].0 == cu && added_pairs[p].1 == cv { seen = true; break; }
+                            p += 1;
+                        }
+                        if !seen {
+                            added_pairs.push((cu, cv));
+                            let seq = self.graphs[ngi].next_e_seq;
+                            self.graphs[ngi].next_e_seq += 1;
+                            let tag = Term::Atom(atoms.intern(b"$e"));
+                            let eid_n = self.graphs[ngi].heap.alloc_cons(tag, Term::Small(seq));
+                            let v1_n = self.graphs[ngi].vertices[cu].id;
+                            let v2_n = self.graphs[ngi].vertices[cv].id;
+                            self.graphs[ngi].edges.push(DgEdge { id: eid_n, v1: v1_n, v2: v2_n, label: Term::Nil });
+                        }
+                    }
+                }
+                ei += 1;
+            }
+            return BifResult::Ok(DigraphStore::make_handle(heap, atoms, new_gid, false));
+        }
+        BifResult::NotFound
+    }
+}

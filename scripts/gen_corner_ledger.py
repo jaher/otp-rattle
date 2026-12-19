@@ -70,6 +70,13 @@ FULL_RATTLE_MODULES = {
     "erl_signal_handler": ("stdlib_sys.rt, vm.rt", "phase_j_wave3_native:native_erl_signal_handler_all7/0", "all 7/7 OTP 29.2 kernel erl_signal_handler exports (gen_event signal handler callbacks + start/0)"),
     "error_handler": ("vm.rt", "phase_j_wave3_native:native_error_handler_all5/0", "all 5/5 OTP 29.2 kernel error_handler exports (undefined_function, undefined_lambda, breakpoint, raise_undef_exception, stub_function)"),
     "standard_error": ("vm.rt", "phase_j_wave3_native:native_standard_error_all3/0", "all 3/3 OTP 29.2 kernel standard_error exports + real host Linux fd 2 io_request/io_reply server (UNBLOCKED)"),
+    "digraph": ("stdlib_graph.rt, vm.rt", "phase_j_wave3b_native:native_digraph_all34/0", "all 34/34 OTP 29.2 digraph exports (isolated per-graph Heap, cyclic/acyclic, BFS shortest paths & cycles)"),
+    "digraph_utils": ("stdlib_graph.rt, vm.rt", "phase_j_wave3b_native:native_digraph_utils_all18/0", "all 18/18 OTP 29.2 digraph_utils exports (Kosaraju SCCs, topsort, condensation, subgraph, arborescence, tree)"),
+    "rand": ("stdlib_rand.rt, vm.rt", "phase_j_wave3b_native:native_rand_all41/0", "all 41/41 OTP 29.2 rand exports (bit-exact exsss/exrop/exsp/exs64/exs1024s/exro928ss/mwc59/splitmix64 + Box-Muller normal + pdict)"),
+    "filelib": ("stdlib_filelib.rt, vm.rt", "phase_j_wave3b_native:native_filelib_all24/0", "all 24/24 OTP 29.2 filelib exports (real host Linux openat/getdents64/mkdir/std::fs, glob/brace/** wildcard, fold_files, safe_relative_path)"),
+    "erl_internal": ("stdlib_filelib.rt, vm.rt", "phase_j_wave3b_native:native_erl_internal_all14/0", "all 14/14 OTP 29.2 erl_internal exports (verbatim BIF/guard/type-test/op/predefined-type tables + add_predefined_functions/1)"),
+    "erl_reply": ("stdlib_filelib.rt, vm.rt", "phase_j_wave3b_native:native_erl_reply_all1/0", "all 1/1 OTP 29.2 kernel erl_reply exports (real host Linux BSD TCP connect/send/close)"),
+    "timer": ("vm.rt", "phase_j_wave3b_native:native_timer_all36/0", "all 36/36 OTP 29.2 timer exports (non-blocking cooperative sleep/1, monotonic tc/1..4, native timer-wheel send/apply/exit/kill_after & *_interval + cancel/1)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)

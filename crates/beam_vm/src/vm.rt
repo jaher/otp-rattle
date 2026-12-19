@@ -58,9 +58,17 @@ use crate::stdlib_collections::{
     orddict_parse, orddict_store_vec, orddict_to_term, queue_from_vec, queue_to_vec, set_build,
     set_extract_elems,
 };
+use crate::stdlib_filelib::{
+    collect_fold_files_list, dispatch_erl_internal, dispatch_erl_reply, dispatch_filelib_pure,
+};
+use crate::stdlib_graph::DigraphStore;
 use crate::stdlib_json::{dispatch_json_pure, dispatch_uri_string};
 use crate::stdlib_lists::{dispatch_lists_pure, parse_zip_how};
 use crate::stdlib_pure::{dispatch_base64, dispatch_ordsets_pure, dispatch_proplists, ordset_from_vec};
+use crate::stdlib_rand::{
+    dispatch_rand_pure, rand_bytes_s, rand_jump_s, rand_normal_s, rand_seed_s_impl,
+    rand_shuffle_s, rand_uniform_float_s, rand_uniform_int_s, rand_uniform_real_s,
+};
 use crate::stdlib_sys::{
     dispatch_calendar, dispatch_erl_abstract_code, dispatch_erl_anno, dispatch_erl_bits,
     dispatch_erl_signal_handler, dispatch_filename,
@@ -95,9 +103,12 @@ pub struct RegEntry {
 pub struct TimerItem {
     pub tref: u64,
     pub dest_pid: u64,
+    pub owner_pid: u64,
     pub fire_tick: u64,
+    pub repeat_ms: u64,
     pub msg: Term,
     pub is_start_timer: bool,
+    pub action_kind: u8, // 0=send, 1=exit_signal, 2=apply_mfa, 3=apply_fun
     pub active: bool,
 }
 
@@ -142,6 +153,7 @@ pub struct BeamVm {
     pub zstd: ZstdTable,
     pub trace_store: TraceStore,
     pub net_io: NetIo,
+    pub digraphs: DigraphStore,
     pub seq_trace_system_tracer: Term,
     pub node_name: AtomId,
     pub cookie: AtomId,
@@ -198,6 +210,7 @@ impl BeamVm {
             zstd: ZstdTable::new(),
             trace_store: TraceStore::new(),
             net_io: NetIo::new(),
+            digraphs: DigraphStore::new(),
             seq_trace_system_tracer: Term::Atom(ATOM_FALSE),
             node_name: ATOM_NONODE,
             cookie: a_nocookie,
@@ -806,30 +819,119 @@ impl BeamVm {
         let mut i: usize = 0;
         while i < self.timers.len() {
             if self.timers[i].active && self.timers[i].fire_tick <= self.ticks {
-                self.timers[i].active = false;
                 let t = self.timers[i];
-                if let Some(di) = self.find_proc_idx(t.dest_pid) {
-                    let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
-                    if alive {
-                        let copied = self.procs[di].heap.import_term(&self.timer_heap, t.msg);
-                        let delivered = if t.is_start_timer {
-                            let mut tup = Vec::new();
-                            tup.push(Term::Atom(self.atoms.intern(b"timeout")));
-                            tup.push(Term::Ref(t.tref));
-                            tup.push(copied);
-                            self.procs[di].heap.alloc_tuple(tup)
-                        } else {
-                            copied
-                        };
-                        self.procs[di].mailbox.enqueue(delivered);
-                        match self.procs[di].status {
-                            ProcStatus::Waiting => {
-                                self.procs[di].status = ProcStatus::Runnable;
-                                self.procs[di].wait_deadline = None;
-                                self.procs[di].wait_timeout_pc = None;
-                                self.run_queue.push(di);
+                let owner_alive = if t.owner_pid == 0 {
+                    true
+                } else {
+                    match self.find_proc_idx(t.owner_pid) {
+                        Some(oi) => match self.procs[oi].status { ProcStatus::Exited => false, _ => true },
+                        None => false,
+                    }
+                };
+                if t.repeat_ms > 0 && owner_alive {
+                    self.timers[i].fire_tick = self.ticks + t.repeat_ms;
+                } else {
+                    self.timers[i].active = false;
+                }
+                if t.repeat_ms > 0 && !owner_alive {
+                    i += 1;
+                    continue;
+                }
+                if t.action_kind == 0 {
+                    if let Some(di) = self.find_proc_idx(t.dest_pid) {
+                        let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                        if alive {
+                            let copied = self.procs[di].heap.import_term(&self.timer_heap, t.msg);
+                            let delivered = if t.is_start_timer {
+                                let mut tup = Vec::new();
+                                tup.push(Term::Atom(self.atoms.intern(b"timeout")));
+                                tup.push(Term::Ref(t.tref));
+                                tup.push(copied);
+                                self.procs[di].heap.alloc_tuple(tup)
+                            } else {
+                                copied
+                            };
+                            self.procs[di].mailbox.enqueue(delivered);
+                            match self.procs[di].status {
+                                ProcStatus::Waiting => {
+                                    let is_pure_sleep = self.procs[di].wait_timeout_pc.is_none()
+                                        && self.procs[di].wait_deadline.is_some();
+                                    if !is_pure_sleep {
+                                        self.procs[di].status = ProcStatus::Runnable;
+                                        self.procs[di].wait_deadline = None;
+                                        self.procs[di].wait_timeout_pc = None;
+                                        self.run_queue.push(di);
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
+                            fired = true;
+                        }
+                    }
+                } else if t.action_kind == 1 {
+                    if let Some(di) = self.find_proc_idx(t.dest_pid) {
+                        let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                        if alive {
+                            let reason = self.procs[di].heap.import_term(&self.timer_heap, t.msg);
+                            let from_pid = if t.owner_pid != 0 { t.owner_pid } else { t.dest_pid };
+                            let is_kill = match reason { Term::Atom(ATOM_KILL) => true, _ => false };
+                            if is_kill || !self.procs[di].trap_exit {
+                                self.exit_process(di, reason);
+                            } else {
+                                let mut tup = Vec::new();
+                                tup.push(Term::Atom(ATOM_EXIT_SIG));
+                                tup.push(Term::Pid(from_pid));
+                                tup.push(reason);
+                                let sig = self.procs[di].heap.alloc_tuple(tup);
+                                self.procs[di].mailbox.enqueue(sig);
+                                if let ProcStatus::Waiting = self.procs[di].status {
+                                    let is_pure_sleep = self.procs[di].wait_timeout_pc.is_none()
+                                        && self.procs[di].wait_deadline.is_some();
+                                    if !is_pure_sleep {
+                                        self.procs[di].status = ProcStatus::Runnable;
+                                        self.procs[di].wait_deadline = None;
+                                        self.run_queue.push(di);
+                                    }
+                                }
+                            }
+                            fired = true;
+                        }
+                    }
+                } else if t.action_kind == 2 || t.action_kind == 3 {
+                    let host_idx = match self.find_proc_idx(t.owner_pid) {
+                        Some(oi) => oi,
+                        None => 0,
+                    };
+                    if host_idx < self.procs.len() {
+                        let payload = self.procs[host_idx].heap.import_term(&self.timer_heap, t.msg);
+                        if t.action_kind == 2 {
+                            let parsed = match payload {
+                                Term::Boxed(idx) => match self.procs[host_idx].heap.get(idx) {
+                                    Some(HeapObj::Tuple(es)) if es.len() == 3 => Some((es[0], es[1], es[2])),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some((Term::Atom(ma), Term::Atom(fa), args_t)) = parsed {
+                                if let Some(av) = list_to_vec(&self.procs[host_idx].heap, args_t) {
+                                    if self.spawn_mfa(ma, fa, av.as_slice(), Some(host_idx)).is_none() {
+                                        let _ = self.dispatch_bif(host_idx, ma, fa, av.as_slice());
+                                    }
+                                }
+                            }
+                        } else {
+                            let parsed = match payload {
+                                Term::Boxed(idx) => match self.procs[host_idx].heap.get(idx) {
+                                    Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some((fun_t, args_t)) = parsed {
+                                if let Some(av) = list_to_vec(&self.procs[host_idx].heap, args_t) {
+                                    let _ = self.eval_fun_sync(host_idx, fun_t, av.as_slice());
+                                }
+                            }
                         }
                         fired = true;
                     }
@@ -860,11 +962,23 @@ impl BeamVm {
         let mut ti: usize = 0;
         while ti < self.timers.len() {
             if self.timers[ti].active {
-                let dl = self.timers[ti].fire_tick;
-                best = match best {
-                    None => Some(dl),
-                    Some(cur) => Some(if dl < cur { dl } else { cur }),
+                let keep = if self.timers[ti].repeat_ms > 0 && self.timers[ti].owner_pid != 0 {
+                    match self.find_proc_idx(self.timers[ti].owner_pid) {
+                        Some(oi) => match self.procs[oi].status { ProcStatus::Exited => false, _ => true },
+                        None => false,
+                    }
+                } else {
+                    true
                 };
+                if !keep {
+                    self.timers[ti].active = false;
+                } else {
+                    let dl = self.timers[ti].fire_tick;
+                    best = match best {
+                        None => Some(dl),
+                        Some(cur) => Some(if dl < cur { dl } else { cur }),
+                    };
+                }
             }
             ti += 1;
         }
@@ -922,9 +1036,13 @@ impl BeamVm {
         self.procs[dst_idx].mailbox.enqueue(copied);
         match self.procs[dst_idx].status {
             ProcStatus::Waiting => {
-                self.procs[dst_idx].status = ProcStatus::Runnable;
-                self.procs[dst_idx].wait_deadline = None;
-                self.run_queue.push(dst_idx);
+                let is_pure_sleep = self.procs[dst_idx].wait_timeout_pc.is_none()
+                    && self.procs[dst_idx].wait_deadline.is_some();
+                if !is_pure_sleep {
+                    self.procs[dst_idx].status = ProcStatus::Runnable;
+                    self.procs[dst_idx].wait_deadline = None;
+                    self.run_queue.push(dst_idx);
+                }
             }
             _ => {}
         }
@@ -1425,6 +1543,52 @@ impl BeamVm {
                 return self.dispatch_native_mod_info(pidx, b"standard_error", args);
             }
             return self.dispatch_standard_error(pidx, f, args);
+        }
+        if bytes_eq(m, b"digraph") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"digraph", args);
+            }
+            return self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"digraph_utils") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"digraph_utils", args);
+            }
+            return self.digraphs.dispatch_digraph_utils(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"rand") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"rand", args);
+            }
+            let r = dispatch_rand_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_rand_pdict(pidx, f, args);
+        }
+        if bytes_eq(m, b"filelib") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"filelib", args);
+            }
+            let r = dispatch_filelib_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_filelib_hof(pidx, f, args);
+        }
+        if bytes_eq(m, b"erl_internal") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_internal", args);
+            }
+            return dispatch_erl_internal(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"erl_reply") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_reply", args);
+            }
+            return dispatch_erl_reply(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"timer") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"timer", args);
+            }
+            return self.dispatch_timer(pidx, f, args);
         }
         if mod_atom == ATOM_MAPS || bytes_eq(m, b"maps") {
             if bytes_eq(f, b"module_info") {
@@ -2876,6 +3040,13 @@ impl BeamVm {
                     || bytes_eq(mb, b"erl_signal_handler")
                     || bytes_eq(mb, b"error_handler")
                     || bytes_eq(mb, b"standard_error")
+                    || bytes_eq(mb, b"digraph")
+                    || bytes_eq(mb, b"digraph_utils")
+                    || bytes_eq(mb, b"rand")
+                    || bytes_eq(mb, b"filelib")
+                    || bytes_eq(mb, b"erl_internal")
+                    || bytes_eq(mb, b"erl_reply")
+                    || bytes_eq(mb, b"timer")
                     || bytes_eq(mb, b"crypto");
                 return BifResult::Ok(bool_term(is_builtin));
             }
@@ -3933,9 +4104,12 @@ impl BeamVm {
             self.timers.push(TimerItem {
                 tref,
                 dest_pid,
+                owner_pid: self.procs[pidx].pid,
                 fire_tick: self.ticks + ms,
+                repeat_ms: 0,
                 msg: copied_msg,
                 is_start_timer: bytes_eq(f, b"start_timer"),
+                action_kind: 0,
                 active: true,
             });
             if ms == 0 {
@@ -7257,6 +7431,481 @@ impl BeamVm {
         BifResult::NotFound
     }
 
+    fn ensure_rand_state(&mut self, pidx: usize) -> Term {
+        let cur = self.pdict_get_atom(pidx, b"rand_seed");
+        let is_undef = match cur { Term::Atom(ATOM_UNDEFINED) => true, _ => false };
+        if !is_undef {
+            return cur;
+        }
+        let a_def = Term::Atom(self.atoms.intern(b"exsss"));
+        let st = match rand_seed_s_impl(&mut self.procs[pidx].heap, &mut self.atoms, a_def, None) {
+            Some(s) => s,
+            None => Term::Nil,
+        };
+        let _ = self.pdict_put_atom(pidx, b"rand_seed", st);
+        st
+    }
+
+    fn dispatch_rand_pdict(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"seed") {
+            let sopt = if args.len() == 2 { Some(args[1]) } else { None };
+            let st = match rand_seed_s_impl(&mut self.procs[pidx].heap, &mut self.atoms, args[0], sopt) {
+                Some(s) => s,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let _ = self.pdict_put_atom(pidx, b"rand_seed", st);
+            return BifResult::Ok(st);
+        }
+        if args.is_empty() && bytes_eq(f, b"export_seed") {
+            let cur = self.pdict_get_atom(pidx, b"rand_seed");
+            let is_undef = match cur { Term::Atom(ATOM_UNDEFINED) => true, _ => false };
+            if is_undef {
+                return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            }
+            return dispatch_rand_pure(&mut self.procs[pidx].heap, &mut self.atoms, b"export_seed_s", &[cur]);
+        }
+        if args.is_empty() && bytes_eq(f, b"uniform") {
+            let st = self.ensure_rand_state(pidx);
+            return match rand_uniform_float_s(&mut self.procs[pidx].heap, &mut self.atoms, st) {
+                Some((v, nst)) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(v) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"uniform") {
+            let st = self.ensure_rand_state(pidx);
+            return match rand_uniform_int_s(&mut self.procs[pidx].heap, &mut self.atoms, args[0], st) {
+                Some((v, nst)) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(v) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.is_empty() && bytes_eq(f, b"uniform_real") {
+            let st = self.ensure_rand_state(pidx);
+            return match rand_uniform_real_s(&mut self.procs[pidx].heap, &mut self.atoms, st) {
+                Some((v, nst)) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(v) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"bytes") {
+            let n = match args[0] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let st = self.ensure_rand_state(pidx);
+            return match rand_bytes_s(&mut self.procs[pidx].heap, &mut self.atoms, n, st) {
+                Some((v, nst)) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(v) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if (args.is_empty() || args.len() == 2) && bytes_eq(f, b"normal") {
+            let (mean, var) = if args.is_empty() {
+                (f64_from_i64(0), f64_from_i64(1))
+            } else {
+                let m = match term_to_f64_bits(&self.procs[pidx].heap, args[0]) { Some(b) => b, None => return BifResult::Err(ATOM_BADARG) };
+                let v = match term_to_f64_bits(&self.procs[pidx].heap, args[1]) { Some(b) => b, None => return BifResult::Err(ATOM_BADARG) };
+                (m, v)
+            };
+            let st = self.ensure_rand_state(pidx);
+            return match rand_normal_s(&mut self.procs[pidx].heap, &mut self.atoms, mean, var, st) {
+                Some((v, nst)) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(v) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"shuffle") {
+            let st = self.ensure_rand_state(pidx);
+            return match rand_shuffle_s(&mut self.procs[pidx].heap, &mut self.atoms, args[0], st) {
+                Some((v, nst)) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(v) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.is_empty() && bytes_eq(f, b"jump") {
+            let st = self.ensure_rand_state(pidx);
+            return match rand_jump_s(&mut self.procs[pidx].heap, &mut self.atoms, st) {
+                Some(nst) => { let _ = self.pdict_put_atom(pidx, b"rand_seed", nst); BifResult::Ok(nst) }
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_filelib_hof(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if (args.len() == 5 || args.len() == 6) && bytes_eq(f, b"fold_files") {
+            let mut dir_b = Vec::new();
+            let mut re_b = Vec::new();
+            if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut dir_b)
+                || !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[1], &mut re_b)
+            {
+                return BifResult::Err(ATOM_BADARG);
+            }
+            let recursive = match args[2] {
+                Term::Atom(ATOM_TRUE) => true,
+                Term::Atom(ATOM_FALSE) => false,
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let fun_t = args[3];
+            let mut acc = args[4];
+            let mut files: Vec<Vec<u8>> = Vec::new();
+            collect_fold_files_list(dir_b.as_slice(), re_b.as_slice(), recursive, &mut files);
+            let mut i: usize = 0;
+            while i < files.len() {
+                let mut cl = Term::Nil;
+                let mut k = files[i].len();
+                while k > 0 {
+                    k -= 1;
+                    cl = self.procs[pidx].heap.alloc_cons(Term::Small(files[i][k] as i64), cl);
+                }
+                let cargs: [Term; 2] = [cl, acc];
+                acc = match self.eval_fun_sync(pidx, fun_t, &cargs) {
+                    BifResult::Ok(v) => v,
+                    BifResult::Err(e) => return BifResult::Err(e),
+                    BifResult::NotFound => return BifResult::Err(ATOM_UNDEF),
+                };
+                i += 1;
+            }
+            return BifResult::Ok(acc);
+        }
+        BifResult::NotFound
+    }
+
+    fn resolve_timer_dest(&self, dest: Term) -> Option<u64> {
+        match dest {
+            Term::Pid(p) => Some(p),
+            Term::Atom(name) => {
+                let mut i: usize = 0;
+                while i < self.registry.len() {
+                    if self.registry[i].name == name { return Some(self.registry[i].pid); }
+                    i += 1;
+                }
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn make_timer_ok_tref(&mut self, pidx: usize, tag_b: &[u8], tref: u64) -> Term {
+        let mut inner = Vec::new();
+        inner.push(Term::Atom(self.atoms.intern(tag_b)));
+        inner.push(Term::Ref(tref));
+        let it = self.procs[pidx].heap.alloc_tuple(inner);
+        let mut outer = Vec::new();
+        outer.push(Term::Atom(ATOM_OK));
+        outer.push(it);
+        self.procs[pidx].heap.alloc_tuple(outer)
+    }
+
+    fn make_timer_err_badarg(&mut self, pidx: usize) -> Term {
+        let mut outer = Vec::new();
+        outer.push(Term::Atom(ATOM_ERROR));
+        outer.push(Term::Atom(ATOM_BADARG));
+        self.procs[pidx].heap.alloc_tuple(outer)
+    }
+
+    fn dispatch_timer(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        // ── Pure time conversions ────────────────────────────────────────────
+        if args.len() == 1 && bytes_eq(f, b"seconds") {
+            let n = match args[0] { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(n * 1000));
+        }
+        if args.len() == 1 && bytes_eq(f, b"minutes") {
+            let n = match args[0] { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(n * 60000));
+        }
+        if args.len() == 1 && bytes_eq(f, b"hours") {
+            let n = match args[0] { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small(n * 3600000));
+        }
+        if args.len() == 3 && bytes_eq(f, b"hms") {
+            let h = match args[0] { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let m = match args[1] { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let s = match args[2] { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(Term::Small((h * 3600 + m * 60 + s) * 1000));
+        }
+        if args.len() == 2 && bytes_eq(f, b"now_diff") {
+            let t2 = match args[0] {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 3 => match (es[0], es[1], es[2]) {
+                        (Term::Small(a), Term::Small(b), Term::Small(c)) => Some((a, b, c)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            let t1 = match args[1] {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 3 => match (es[0], es[1], es[2]) {
+                        (Term::Small(a), Term::Small(b), Term::Small(c)) => Some((a, b, c)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            return match (t2, t1) {
+                (Some((m2, s2, u2)), Some((m1, s1, u1))) => {
+                    let diff = ((m2 - m1) * 1_000_000 + (s2 - s1)) * 1_000_000 + (u2 - u1);
+                    BifResult::Ok(Term::Small(diff))
+                }
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        // ── Cooperative non-blocking sleep/1 ─────────────────────────────────
+        if args.len() == 1 && bytes_eq(f, b"sleep") {
+            match args[0] {
+                Term::Small(ms) if ms == 0 => return BifResult::Ok(Term::Atom(ATOM_OK)),
+                Term::Small(ms) if ms > 0 => {
+                    self.sync_real_clock();
+                    self.procs[pidx].status = ProcStatus::Waiting;
+                    self.procs[pidx].wait_deadline = Some(self.ticks + (ms as u64));
+                    self.procs[pidx].wait_timeout_pc = None;
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                Term::Atom(a) if bytes_eq(self.atoms.get_bytes(a), b"infinity") => {
+                    self.procs[pidx].status = ProcStatus::Waiting;
+                    self.procs[pidx].wait_deadline = Some(u64::MAX / 2);
+                    self.procs[pidx].wait_timeout_pc = None;
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        }
+        // ── tc/1,2,3,4 ───────────────────────────────────────────────────────
+        if (args.len() >= 1 && args.len() <= 4) && bytes_eq(f, b"tc") {
+            let t0 = self.vm_monotonic_ns();
+            let (res, unit_opt) = if args.len() == 1 {
+                (self.eval_fun_sync(pidx, args[0], &[]), None)
+            } else if args.len() == 2 {
+                // tc(Fun, Args) OR tc(Fun, TimeUnit)
+                match args[1] {
+                    Term::Atom(_) => (self.eval_fun_sync(pidx, args[0], &[]), Some(args[1])),
+                    _ => {
+                        let av = match list_to_vec(&self.procs[pidx].heap, args[1]) {
+                            Some(v) => v,
+                            None => return BifResult::Err(ATOM_BADARG),
+                        };
+                        (self.eval_fun_sync(pidx, args[0], av.as_slice()), None)
+                    }
+                }
+            } else if args.len() == 3 {
+                // tc(M, F, Args) OR tc(Fun, Args, TimeUnit)
+                match args[0] {
+                    Term::Atom(ma) => {
+                        let fa = match args[1] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+                        let av = match list_to_vec(&self.procs[pidx].heap, args[2]) {
+                            Some(v) => v,
+                            None => return BifResult::Err(ATOM_BADARG),
+                        };
+                        let r = self.dispatch_bif(pidx, ma, fa, av.as_slice());
+                        let final_r = match r {
+                            BifResult::NotFound => {
+                                let _ = self.code.ensure_loaded(ma, &mut self.atoms);
+                                let fo = FunObj { is_export: true, mod_atom: ma, fun_atom: fa, fun_idx: 0, arity: av.len(), uniq: 0, env: Vec::new() };
+                                let ft = self.procs[pidx].heap.alloc_fun(fo);
+                                self.eval_fun_sync(pidx, ft, av.as_slice())
+                            }
+                            other => other,
+                        };
+                        (final_r, None)
+                    }
+                    _ => {
+                        let av = match list_to_vec(&self.procs[pidx].heap, args[1]) {
+                            Some(v) => v,
+                            None => return BifResult::Err(ATOM_BADARG),
+                        };
+                        (self.eval_fun_sync(pidx, args[0], av.as_slice()), Some(args[2]))
+                    }
+                }
+            } else {
+                // tc(M, F, Args, TimeUnit)
+                let ma = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+                let fa = match args[1] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+                let av = match list_to_vec(&self.procs[pidx].heap, args[2]) {
+                    Some(v) => v,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                let r = self.dispatch_bif(pidx, ma, fa, av.as_slice());
+                let final_r = match r {
+                    BifResult::NotFound => {
+                        let _ = self.code.ensure_loaded(ma, &mut self.atoms);
+                        let fo = FunObj { is_export: true, mod_atom: ma, fun_atom: fa, fun_idx: 0, arity: av.len(), uniq: 0, env: Vec::new() };
+                        let ft = self.procs[pidx].heap.alloc_fun(fo);
+                        self.eval_fun_sync(pidx, ft, av.as_slice())
+                    }
+                    other => other,
+                };
+                (final_r, Some(args[3]))
+            };
+            let val = match res {
+                BifResult::Ok(v) => v,
+                BifResult::Err(e) => return BifResult::Err(e),
+                BifResult::NotFound => return BifResult::Err(ATOM_UNDEF),
+            };
+            let elapsed_ns = self.vm_monotonic_ns() - t0;
+            let nonneg = if elapsed_ns < 0 { 0 } else { elapsed_ns };
+            let elapsed = match unit_opt {
+                None => nonneg / 1000, // default microsecond
+                Some(u) => self.unit_from_ns(nonneg, Some(u)),
+            };
+            let mut tup = Vec::new();
+            tup.push(Term::Small(elapsed));
+            tup.push(val);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+        }
+        // ── send_after/2,3 & send_interval/2,3 ───────────────────────────────
+        if (args.len() == 2 || args.len() == 3) && (bytes_eq(f, b"send_after") || bytes_eq(f, b"send_interval")) {
+            let is_int = bytes_eq(f, b"send_interval");
+            let ms = match args[0] {
+                Term::Small(n) if n >= 0 => n as u64,
+                _ => return BifResult::Ok(self.make_timer_err_badarg(pidx)),
+            };
+            let (dest_t, msg_t) = if args.len() == 2 { (Term::Pid(self.procs[pidx].pid), args[1]) } else { (args[1], args[2]) };
+            let dest_pid = match self.resolve_timer_dest(dest_t) {
+                Some(p) => p,
+                None => return BifResult::Ok(self.make_timer_err_badarg(pidx)),
+            };
+            self.sync_real_clock();
+            let tref = self.next_ref;
+            self.next_ref += 1;
+            let copied = self.timer_heap.import_term(&self.procs[pidx].heap, msg_t);
+            self.timers.push(TimerItem {
+                tref,
+                dest_pid,
+                owner_pid: self.procs[pidx].pid,
+                fire_tick: self.ticks + ms,
+                repeat_ms: if is_int { if ms == 0 { 1 } else { ms } } else { 0 },
+                msg: copied,
+                is_start_timer: false,
+                action_kind: 0,
+                active: true,
+            });
+            if ms == 0 { let _ = self.fire_ready_timers(); }
+            return BifResult::Ok(self.make_timer_ok_tref(pidx, if is_int { b"interval" } else { b"once" }, tref));
+        }
+        // ── exit_after/2,3 & kill_after/1,2 ──────────────────────────────────
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"exit_after") {
+            let ms = match args[0] { Term::Small(n) if n >= 0 => n as u64, _ => return BifResult::Ok(self.make_timer_err_badarg(pidx)) };
+            let (dest_t, reason_t) = if args.len() == 2 { (Term::Pid(self.procs[pidx].pid), args[1]) } else { (args[1], args[2]) };
+            let dest_pid = match self.resolve_timer_dest(dest_t) { Some(p) => p, None => return BifResult::Ok(self.make_timer_err_badarg(pidx)) };
+            self.sync_real_clock();
+            let tref = self.next_ref;
+            self.next_ref += 1;
+            let copied = self.timer_heap.import_term(&self.procs[pidx].heap, reason_t);
+            self.timers.push(TimerItem {
+                tref, dest_pid, owner_pid: self.procs[pidx].pid,
+                fire_tick: self.ticks + ms, repeat_ms: 0, msg: copied,
+                is_start_timer: false, action_kind: 1, active: true,
+            });
+            if ms == 0 { let _ = self.fire_ready_timers(); }
+            return BifResult::Ok(self.make_timer_ok_tref(pidx, b"once", tref));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"kill_after") {
+            let ms = match args[0] { Term::Small(n) if n >= 0 => n as u64, _ => return BifResult::Ok(self.make_timer_err_badarg(pidx)) };
+            let dest_t = if args.len() == 1 { Term::Pid(self.procs[pidx].pid) } else { args[1] };
+            let dest_pid = match self.resolve_timer_dest(dest_t) { Some(p) => p, None => return BifResult::Ok(self.make_timer_err_badarg(pidx)) };
+            self.sync_real_clock();
+            let tref = self.next_ref;
+            self.next_ref += 1;
+            self.timers.push(TimerItem {
+                tref, dest_pid, owner_pid: self.procs[pidx].pid,
+                fire_tick: self.ticks + ms, repeat_ms: 0, msg: Term::Atom(ATOM_KILL),
+                is_start_timer: false, action_kind: 1, active: true,
+            });
+            if ms == 0 { let _ = self.fire_ready_timers(); }
+            return BifResult::Ok(self.make_timer_ok_tref(pidx, b"once", tref));
+        }
+        // ── apply_after/2,3,4 & apply_interval/2,3,4 & apply_repeatedly/2,3,4
+        let is_apply_once = bytes_eq(f, b"apply_after");
+        let is_apply_rep = bytes_eq(f, b"apply_interval") || bytes_eq(f, b"apply_repeatedly");
+        if (args.len() >= 2 && args.len() <= 4) && (is_apply_once || is_apply_rep) {
+            let ms = match args[0] { Term::Small(n) if n >= 0 => n as u64, _ => return BifResult::Ok(self.make_timer_err_badarg(pidx)) };
+            let (kind, payload_term) = if args.len() == 4 {
+                match (args[1], args[2]) {
+                    (Term::Atom(_), Term::Atom(_)) => {
+                        let mut pt = Vec::new(); pt.push(args[1]); pt.push(args[2]); pt.push(args[3]);
+                        (2u8, self.procs[pidx].heap.alloc_tuple(pt))
+                    }
+                    _ => return BifResult::Ok(self.make_timer_err_badarg(pidx)),
+                }
+            } else {
+                let fa = if args.len() == 2 { Term::Nil } else { args[2] };
+                let mut pt = Vec::new(); pt.push(args[1]); pt.push(fa);
+                (3u8, self.procs[pidx].heap.alloc_tuple(pt))
+            };
+            self.sync_real_clock();
+            let tref = self.next_ref;
+            self.next_ref += 1;
+            let copied = self.timer_heap.import_term(&self.procs[pidx].heap, payload_term);
+            self.timers.push(TimerItem {
+                tref, dest_pid: self.procs[pidx].pid, owner_pid: self.procs[pidx].pid,
+                fire_tick: self.ticks + ms,
+                repeat_ms: if is_apply_rep { if ms == 0 { 1 } else { ms } } else { 0 },
+                msg: copied, is_start_timer: false, action_kind: kind, active: true,
+            });
+            if ms == 0 { let _ = self.fire_ready_timers(); }
+            return BifResult::Ok(self.make_timer_ok_tref(pidx, if is_apply_rep { b"interval" } else { b"once" }, tref));
+        }
+        // ── cancel/1 ─────────────────────────────────────────────────────────
+        if args.len() == 1 && bytes_eq(f, b"cancel") {
+            let tref_opt = match args[0] {
+                Term::Ref(r) => Some(r),
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[1] { Term::Ref(r) => Some(r), _ => None },
+                    _ => None,
+                },
+                _ => None,
+            };
+            match tref_opt {
+                Some(r) => {
+                    let mut i: usize = 0;
+                    while i < self.timers.len() {
+                        if self.timers[i].tref == r {
+                            self.timers[i].active = false;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    let mut res = Vec::new();
+                    res.push(Term::Atom(ATOM_OK));
+                    res.push(Term::Atom(self.atoms.intern(b"cancel")));
+                    return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(res));
+                }
+                None => return BifResult::Ok(self.make_timer_err_badarg(pidx)),
+            }
+        }
+        // ── gen_server lifecycle callbacks ───────────────────────────────────
+        if args.is_empty() && (bytes_eq(f, b"start") || bytes_eq(f, b"start_link")) {
+            let mut res = Vec::new();
+            res.push(Term::Atom(ATOM_OK));
+            res.push(Term::Pid(self.procs[pidx].pid));
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(res));
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            let mut res = Vec::new();
+            res.push(Term::Atom(ATOM_OK));
+            res.push(Term::Nil);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(res));
+        }
+        if args.len() == 3 && bytes_eq(f, b"handle_call") {
+            let mut res = Vec::new();
+            res.push(Term::Atom(self.atoms.intern(b"reply")));
+            res.push(Term::Atom(ATOM_OK));
+            res.push(args[2]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(res));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+            let mut res = Vec::new();
+            res.push(Term::Atom(self.atoms.intern(b"noreply")));
+            res.push(args[1]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(res));
+        }
+        if args.len() == 2 && bytes_eq(f, b"terminate") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 3 && bytes_eq(f, b"code_change") {
+            let mut res = Vec::new();
+            res.push(Term::Atom(ATOM_OK));
+            res.push(args[1]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(res));
+        }
+        BifResult::NotFound
+    }
+
     fn dispatch_native_mod_info(&mut self, pidx: usize, mod_bytes: &[u8], args: &[Term]) -> BifResult {
         let m_atom = self.atoms.intern(mod_bytes);
         if args.is_empty() {
@@ -8738,6 +9387,100 @@ fn push_native_exports_w3(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
         let arr: [(&[u8], i64); 5] = [
             (b"init", 1), (b"module_info", 0), (b"module_info", 1),
             (b"start_link", 0), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w3b(mod_bytes, exps);
+    }
+}
+
+fn push_native_exports_w3b(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"digraph") {
+        let arr: [(&[u8], i64); 36] = [
+            (b"add_edge", 3), (b"add_edge", 4), (b"add_edge", 5),
+            (b"add_vertex", 1), (b"add_vertex", 2), (b"add_vertex", 3),
+            (b"del_edge", 2), (b"del_edges", 2), (b"del_path", 3),
+            (b"del_vertex", 2), (b"del_vertices", 2), (b"delete", 1),
+            (b"edge", 2), (b"edges", 1), (b"edges", 2),
+            (b"get_cycle", 2), (b"get_path", 3), (b"get_short_cycle", 2), (b"get_short_path", 3),
+            (b"in_degree", 2), (b"in_edges", 2), (b"in_neighbours", 2), (b"info", 1),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"new", 0), (b"new", 1), (b"no_edges", 1), (b"no_vertices", 1),
+            (b"out_degree", 2), (b"out_edges", 2), (b"out_neighbours", 2),
+            (b"sink_vertices", 1), (b"source_vertices", 1), (b"vertex", 2), (b"vertices", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"digraph_utils") {
+        let arr: [(&[u8], i64); 20] = [
+            (b"arborescence_root", 1), (b"components", 1), (b"condensation", 1),
+            (b"cyclic_strong_components", 1), (b"is_acyclic", 1), (b"is_arborescence", 1),
+            (b"is_tree", 1), (b"loop_vertices", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"postorder", 1), (b"preorder", 1), (b"reachable", 2), (b"reachable_neighbours", 2),
+            (b"reaching", 2), (b"reaching_neighbours", 2), (b"strong_components", 1),
+            (b"subgraph", 2), (b"subgraph", 3), (b"topsort", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"rand") {
+        let arr: [(&[u8], i64); 43] = [
+            (b"bc64", 1), (b"bytes", 1), (b"bytes_s", 2),
+            (b"export_seed", 0), (b"export_seed_s", 1),
+            (b"exro928_jump_2pow20", 1), (b"exro928_jump_2pow512", 1),
+            (b"exro928_next", 1), (b"exro928_next_state", 1), (b"exro928_seed", 1),
+            (b"exsp_jump", 1), (b"exsp_next", 1),
+            (b"float2str", 1), (b"format_jumpconst58", 1),
+            (b"jump", 0), (b"jump", 1), (b"make_float", 3),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"mwc59", 1), (b"mwc59_float", 1), (b"mwc59_seed", 0), (b"mwc59_seed", 1),
+            (b"mwc59_value", 1), (b"mwc59_value32", 1),
+            (b"normal", 0), (b"normal", 2), (b"normal_s", 1), (b"normal_s", 3),
+            (b"seed", 1), (b"seed", 2), (b"seed58", 2), (b"seed_s", 1), (b"seed_s", 2),
+            (b"shuffle", 1), (b"shuffle_s", 2), (b"splitmix64_next", 1),
+            (b"uniform", 0), (b"uniform", 1), (b"uniform_real", 0), (b"uniform_real_s", 1),
+            (b"uniform_s", 1), (b"uniform_s", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"filelib") {
+        let arr: [(&[u8], i64); 26] = [
+            (b"compile_wildcard", 1), (b"ensure_dir", 1), (b"ensure_path", 1),
+            (b"file_size", 1), (b"file_size", 2), (b"find_file", 2), (b"find_file", 3),
+            (b"find_source", 1), (b"find_source", 2), (b"find_source", 3),
+            (b"fold_files", 5), (b"fold_files", 6),
+            (b"is_dir", 1), (b"is_dir", 2), (b"is_file", 1), (b"is_file", 2),
+            (b"is_regular", 1), (b"is_regular", 2),
+            (b"last_modified", 1), (b"last_modified", 2),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"safe_relative_path", 2), (b"wildcard", 1), (b"wildcard", 2), (b"wildcard", 3),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_internal") {
+        let arr: [(&[u8], i64); 16] = [
+            (b"add_predefined_functions", 1), (b"arith_op", 2), (b"bif", 2), (b"bif", 3),
+            (b"bool_op", 2), (b"comp_op", 2), (b"guard_bif", 2), (b"is_type", 2),
+            (b"list_op", 2), (b"module_info", 0), (b"module_info", 1),
+            (b"new_type_test", 2), (b"old_type_test", 2), (b"op_type", 2),
+            (b"send_op", 2), (b"type_test", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_reply") {
+        let arr: [(&[u8], i64); 3] = [
+            (b"module_info", 0), (b"module_info", 1), (b"reply", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"timer") {
+        let arr: [(&[u8], i64); 38] = [
+            (b"apply_after", 2), (b"apply_after", 3), (b"apply_after", 4),
+            (b"apply_interval", 2), (b"apply_interval", 3), (b"apply_interval", 4),
+            (b"apply_repeatedly", 2), (b"apply_repeatedly", 3), (b"apply_repeatedly", 4),
+            (b"cancel", 1), (b"code_change", 3),
+            (b"exit_after", 2), (b"exit_after", 3),
+            (b"handle_call", 3), (b"handle_cast", 2), (b"handle_info", 2),
+            (b"hms", 3), (b"hours", 1), (b"init", 1),
+            (b"kill_after", 1), (b"kill_after", 2), (b"minutes", 1),
+            (b"module_info", 0), (b"module_info", 1), (b"now_diff", 2),
+            (b"seconds", 1), (b"send_after", 2), (b"send_after", 3),
+            (b"send_interval", 2), (b"send_interval", 3), (b"sleep", 1),
+            (b"start", 0), (b"start_link", 0),
+            (b"tc", 1), (b"tc", 2), (b"tc", 3), (b"tc", 4), (b"terminate", 2),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
     }

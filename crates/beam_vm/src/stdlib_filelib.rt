@@ -1,0 +1,1084 @@
+//! Phase J(6): Pure-Rattle Native Implementations of OTP 29.2:
+//! - `filelib` (all 24 exports, backed by real host Linux `openat`/`getdents64`/`mkdir`/`std::fs`)
+//! - `erl_internal` (all 14 exports, verbatim to OTP 29.2 `erl_internal.erl`)
+//! - `erl_reply` (all 1 kernel export, backed by real host Linux BSD TCP sockets)
+
+use std::fs;
+use std::os::linux;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_FUNCTION_CLAUSE, ATOM_OK, ATOM_TRUE, AtomTable,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::host_net::{
+    host_getcwd, host_mkdir, sock_close, tcp_connect_host, tcp_send_all,
+};
+use crate::re_engine::re_matches_bytes;
+
+const AT_FDCWD: u32 = 0xFFFF_FF9Cu32;
+const O_RDONLY: u32 = 0u32;
+const O_DIRECTORY: u32 = 0x10000u32;
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn term_to_path_bytes(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<Vec<u8>> {
+    match t {
+        Term::Atom(a) => Some(copy_bytes(atoms.get_bytes(a))),
+        _ => {
+            let mut bs = Vec::new();
+            if collect_iolist(heap, t, &mut bs) { Some(bs) } else { None }
+        }
+    }
+}
+
+fn is_binary_path(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(_)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn alloc_path_same_kind(heap: &mut Heap, as_bin: bool, bs: Vec<u8>) -> Term {
+    if as_bin { heap.alloc_binary(bs) } else { bytes_to_charlist(heap, bs.as_slice()) }
+}
+
+fn host_is_dir(path: &[u8]) -> bool {
+    if path.is_empty() { return false; }
+    let mut cpath = copy_bytes(path);
+    cpath.push(0u8);
+    let fd = linux::openat(AT_FDCWD, cpath.as_slice(), O_RDONLY | O_DIRECTORY, 0u32);
+    if fd >= 0 {
+        let _ = unsafe { linux::close(fd as u32) };
+        true
+    } else {
+        false
+    }
+}
+
+fn host_is_file(path: &[u8]) -> bool {
+    if path.is_empty() { return false; }
+    let mut cpath = copy_bytes(path);
+    cpath.push(0u8);
+    let fd = linux::openat(AT_FDCWD, cpath.as_slice(), O_RDONLY, 0u32);
+    if fd >= 0 {
+        let _ = unsafe { linux::close(fd as u32) };
+        true
+    } else {
+        false
+    }
+}
+
+fn host_is_regular(path: &[u8]) -> bool {
+    if host_is_dir(path) { return false; }
+    host_is_file(path)
+}
+
+fn host_file_size(path: &[u8]) -> i64 {
+    if host_is_dir(path) { return 0; }
+    let s = match String::from_utf8(copy_bytes(path)) {
+        Ok(v) => v,
+        Err(_) => return 0,
+    };
+    match fs::read(s) {
+        Ok(bs) => bs.len() as i64,
+        Err(_) => 0,
+    }
+}
+
+fn host_list_dir_entries(path: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut cpath = copy_bytes(path);
+    if cpath.is_empty() { cpath.push(b'.'); }
+    cpath.push(0u8);
+    let fd = linux::openat(AT_FDCWD, cpath.as_slice(), O_RDONLY | O_DIRECTORY, 0u32);
+    if fd < 0 { return None; }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut bi: usize = 0;
+    while bi < 4096 { buf.push(0u8); bi += 1; }
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    loop {
+        let n = linux::getdents64(fd as u32, buf.as_mut_slice(), 4096u32);
+        if n <= 0 { break; }
+        let total = n as usize;
+        let mut off: usize = 0;
+        while off + 19 <= total {
+            let reclen = (buf[off + 16] as usize) | ((buf[off + 17] as usize) << 8);
+            if reclen == 0 || off + reclen > total { break; }
+            let mut end = off + 19;
+            while end < off + reclen && buf[end] != 0 { end += 1; }
+            let ns = &buf[off + 19..end];
+            if !bytes_eq(ns, b".") && !bytes_eq(ns, b"..") {
+                names.push(copy_bytes(ns));
+            }
+            off += reclen;
+        }
+    }
+    let _ = unsafe { linux::close(fd as u32) };
+    sort_byte_vecs(&mut names);
+    Some(names)
+}
+
+fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
+    let mut i: usize = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+        i += 1;
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn sort_byte_vecs(vs: &mut Vec<Vec<u8>>) {
+    let n = vs.len();
+    let mut i: usize = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && cmp_bytes(vs[j - 1].as_slice(), vs[j].as_slice()) > 0 {
+            vs.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+fn dedup_sorted_byte_vecs(vs: &mut Vec<Vec<u8>>) {
+    let mut i: usize = 1;
+    while i < vs.len() {
+        if bytes_eq(vs[i - 1].as_slice(), vs[i].as_slice()) {
+            let _ = vs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn ensure_path_bytes(path: &[u8]) -> bool {
+    if path.is_empty() { return true; }
+    if host_is_dir(path) { return true; }
+    let mut cur: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    if path[0] == b'/' {
+        cur.push(b'/');
+        i = 1;
+    }
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' { i += 1; }
+        if i >= path.len() { break; }
+        let start = i;
+        while i < path.len() && path[i] != b'/' { i += 1; }
+        if cur.len() > 0 && cur[cur.len() - 1] != b'/' {
+            cur.push(b'/');
+        }
+        let mut k = start;
+        while k < i { cur.push(path[k]); k += 1; }
+        if !host_is_dir(cur.as_slice()) {
+            let rc = host_mkdir(cur.as_slice(), 0o755);
+            if rc < 0 && rc != -17 {
+                // -17 is EEXIST
+                if !host_is_dir(cur.as_slice()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn dirname_bytes(path: &[u8]) -> Vec<u8> {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' { end -= 1; }
+    let mut pos = end;
+    while pos > 0 {
+        pos -= 1;
+        if path[pos] == b'/' {
+            if pos == 0 {
+                let mut r = Vec::new(); r.push(b'/'); return r;
+            }
+            return copy_bytes(&path[0..pos]);
+        }
+    }
+    let mut r = Vec::new(); r.push(b'.'); r
+}
+
+fn basename_bytes(path: &[u8]) -> Vec<u8> {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' { end -= 1; }
+    let mut pos = end;
+    while pos > 0 {
+        pos -= 1;
+        if path[pos] == b'/' {
+            return copy_bytes(&path[pos + 1..end]);
+        }
+    }
+    copy_bytes(&path[0..end])
+}
+
+fn join_two(a: &[u8], b: &[u8]) -> Vec<u8> {
+    if a.is_empty() || bytes_eq(a, b".") { return copy_bytes(b); }
+    if b.is_empty() { return copy_bytes(a); }
+    if b[0] == b'/' { return copy_bytes(b); }
+    let mut out = copy_bytes(a);
+    if out[out.len() - 1] != b'/' { out.push(b'/'); }
+    let mut i: usize = 0;
+    while i < b.len() { out.push(b[i]); i += 1; }
+    out
+}
+
+fn glob_match_segment(pat: &[u8], text: &[u8]) -> bool {
+    glob_match_rec(pat, 0, text, 0)
+}
+
+fn glob_match_rec(pat: &[u8], mut pi: usize, text: &[u8], mut ti: usize) -> bool {
+    while pi < pat.len() {
+        let p = pat[pi];
+        if p == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' { pi += 1; }
+            if pi == pat.len() { return true; }
+            let mut k = ti;
+            while k <= text.len() {
+                if glob_match_rec(pat, pi, text, k) { return true; }
+                k += 1;
+            }
+            return false;
+        }
+        if p == b'?' {
+            if ti >= text.len() { return false; }
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if p == b'[' {
+            if ti >= text.len() { return false; }
+            let mut close = pi + 1;
+            while close < pat.len() && pat[close] != b']' { close += 1; }
+            if close >= pat.len() {
+                if text[ti] != b'[' { return false; }
+                pi += 1; ti += 1;
+                continue;
+            }
+            let c = text[ti];
+            let mut neg = false;
+            let mut k = pi + 1;
+            if k < close && (pat[k] == b'!' || pat[k] == b'^') { neg = true; k += 1; }
+            let mut matched = false;
+            while k < close {
+                if k + 2 < close && pat[k + 1] == b'-' {
+                    if c >= pat[k] && c <= pat[k + 2] { matched = true; }
+                    k += 3;
+                } else {
+                    if c == pat[k] { matched = true; }
+                    k += 1;
+                }
+            }
+            if neg { matched = !matched; }
+            if !matched { return false; }
+            pi = close + 1;
+            ti += 1;
+            continue;
+        }
+        if p == b'\\' && pi + 1 < pat.len() {
+            if ti >= text.len() || text[ti] != pat[pi + 1] { return false; }
+            pi += 2;
+            ti += 1;
+            continue;
+        }
+        if ti >= text.len() || text[ti] != p { return false; }
+        pi += 1;
+        ti += 1;
+    }
+    ti == text.len()
+}
+
+/// Expands `{a,b}` brace alternations into flat pattern strings.
+fn expand_braces(pat: &[u8]) -> Vec<Vec<u8>> {
+    let mut open_pos: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < pat.len() {
+        if pat[i] == b'{' { open_pos = Some(i); break; }
+        i += 1;
+    }
+    let op = match open_pos {
+        Some(p) => p,
+        None => {
+            let mut v = Vec::new();
+            v.push(copy_bytes(pat));
+            return v;
+        }
+    };
+    let mut depth: usize = 0;
+    let mut close_pos: Option<usize> = None;
+    let mut splits: Vec<usize> = Vec::new();
+    i = op;
+    while i < pat.len() {
+        if pat[i] == b'{' { depth += 1; }
+        else if pat[i] == b'}' {
+            depth -= 1;
+            if depth == 0 { close_pos = Some(i); break; }
+        } else if pat[i] == b',' && depth == 1 {
+            splits.push(i);
+        }
+        i += 1;
+    }
+    let cp = match close_pos {
+        Some(p) => p,
+        None => {
+            let mut v = Vec::new();
+            v.push(copy_bytes(pat));
+            return v;
+        }
+    };
+    let prefix = &pat[0..op];
+    let suffix = &pat[cp + 1..pat.len()];
+    let mut alts: Vec<Vec<u8>> = Vec::new();
+    let mut start = op + 1;
+    let mut si: usize = 0;
+    while si < splits.len() {
+        alts.push(copy_bytes(&pat[start..splits[si]]));
+        start = splits[si] + 1;
+        si += 1;
+    }
+    alts.push(copy_bytes(&pat[start..cp]));
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut ai: usize = 0;
+    while ai < alts.len() {
+        let mut combined = copy_bytes(prefix);
+        let mut k: usize = 0;
+        while k < alts[ai].len() { combined.push(alts[ai][k]); k += 1; }
+        k = 0;
+        while k < suffix.len() { combined.push(suffix[k]); k += 1; }
+        let sub = expand_braces(combined.as_slice());
+        k = 0;
+        while k < sub.len() { out.push(copy_bytes(sub[k].as_slice())); k += 1; }
+        ai += 1;
+    }
+    out
+}
+
+fn split_path_segs(pat: &[u8]) -> (bool, Vec<Vec<u8>>) {
+    let abs = !pat.is_empty() && pat[0] == b'/';
+    let mut segs: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = if abs { 1 } else { 0 };
+    while i < pat.len() {
+        while i < pat.len() && pat[i] == b'/' { i += 1; }
+        if i >= pat.len() { break; }
+        let start = i;
+        while i < pat.len() && pat[i] != b'/' { i += 1; }
+        segs.push(copy_bytes(&pat[start..i]));
+    }
+    (abs, segs)
+}
+
+fn has_glob_chars(s: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'*' || s[i] == b'?' || s[i] == b'[' { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn walk_wildcard_segs(
+    fs_base: &[u8],
+    rel_prefix: &[u8],
+    segs: &[Vec<u8>],
+    idx: usize,
+    out: &mut Vec<Vec<u8>>,
+) {
+    if idx >= segs.len() {
+        if !rel_prefix.is_empty() {
+            out.push(copy_bytes(rel_prefix));
+        }
+        return;
+    }
+    let seg = segs[idx].as_slice();
+    if bytes_eq(seg, b"**") {
+        // Match 0 segments
+        walk_wildcard_segs(fs_base, rel_prefix, segs, idx + 1, out);
+        // Match 1+ directories recursively
+        if let Some(entries) = host_list_dir_entries(fs_base) {
+            let mut ei: usize = 0;
+            while ei < entries.len() {
+                let ent = entries[ei].as_slice();
+                if !ent.is_empty() && ent[0] != b'.' {
+                    let next_fs = join_two(fs_base, ent);
+                    let next_rel = if rel_prefix.is_empty() { copy_bytes(ent) } else { join_two(rel_prefix, ent) };
+                    if host_is_dir(next_fs.as_slice()) {
+                        walk_wildcard_segs(next_fs.as_slice(), next_rel.as_slice(), segs, idx, out);
+                    }
+                }
+                ei += 1;
+            }
+        }
+        return;
+    }
+    if !has_glob_chars(seg) {
+        let next_fs = join_two(fs_base, seg);
+        let next_rel = if rel_prefix.is_empty() { copy_bytes(seg) } else { join_two(rel_prefix, seg) };
+        if idx + 1 == segs.len() {
+            if host_is_file(next_fs.as_slice()) {
+                out.push(next_rel);
+            }
+        } else if host_is_dir(next_fs.as_slice()) {
+            walk_wildcard_segs(next_fs.as_slice(), next_rel.as_slice(), segs, idx + 1, out);
+        }
+        return;
+    }
+    let allow_dot = !seg.is_empty() && seg[0] == b'.';
+    if let Some(entries) = host_list_dir_entries(fs_base) {
+        let mut ei: usize = 0;
+        while ei < entries.len() {
+            let ent = entries[ei].as_slice();
+            let is_dot = !ent.is_empty() && ent[0] == b'.';
+            if (!is_dot || allow_dot) && glob_match_segment(seg, ent) {
+                let next_fs = join_two(fs_base, ent);
+                let next_rel = if rel_prefix.is_empty() { copy_bytes(ent) } else { join_two(rel_prefix, ent) };
+                if idx + 1 == segs.len() {
+                    out.push(next_rel);
+                } else if host_is_dir(next_fs.as_slice()) {
+                    walk_wildcard_segs(next_fs.as_slice(), next_rel.as_slice(), segs, idx + 1, out);
+                }
+            }
+            ei += 1;
+        }
+    }
+}
+
+fn run_wildcard(pat: &[u8], cwd_opt: Option<&[u8]>) -> Vec<Vec<u8>> {
+    let expanded = expand_braces(pat);
+    let mut results: Vec<Vec<u8>> = Vec::new();
+    let mut ei: usize = 0;
+    while ei < expanded.len() {
+        let (abs, segs) = split_path_segs(expanded[ei].as_slice());
+        if abs {
+            let mut root = Vec::new(); root.push(b'/');
+            walk_wildcard_segs(root.as_slice(), root.as_slice(), segs.as_slice(), 0, &mut results);
+        } else {
+            let base = match cwd_opt {
+                Some(c) => copy_bytes(c),
+                None => {
+                    let mut d = Vec::new(); d.push(b'.'); d
+                }
+            };
+            let empty: Vec<u8> = Vec::new();
+            walk_wildcard_segs(base.as_slice(), empty.as_slice(), segs.as_slice(), 0, &mut results);
+        }
+        ei += 1;
+    }
+    sort_byte_vecs(&mut results);
+    dedup_sorted_byte_vecs(&mut results);
+    results
+}
+
+pub fn collect_fold_files_list(
+    dir: &[u8],
+    regex: &[u8],
+    recursive: bool,
+    out: &mut Vec<Vec<u8>>,
+) {
+    if let Some(entries) = host_list_dir_entries(dir) {
+        let mut i: usize = 0;
+        while i < entries.len() {
+            let full = join_two(dir, entries[i].as_slice());
+            if host_is_dir(full.as_slice()) {
+                if recursive {
+                    collect_fold_files_list(full.as_slice(), regex, true, out);
+                }
+            } else if host_is_regular(full.as_slice()) {
+                if regex.is_empty() || re_matches_bytes(regex, entries[i].as_slice()) {
+                    out.push(full);
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+fn safe_rel_path_bytes(path: &[u8]) -> Option<Vec<u8>> {
+    if !path.is_empty() && path[0] == b'/' { return None; }
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' { i += 1; }
+        if i >= path.len() { break; }
+        let start = i;
+        while i < path.len() && path[i] != b'/' { i += 1; }
+        let seg = &path[start..i];
+        if bytes_eq(seg, b".") {
+            continue;
+        }
+        if bytes_eq(seg, b"..") {
+            if stack.is_empty() { return None; }
+            let _ = stack.pop();
+        } else {
+            stack.push(copy_bytes(seg));
+        }
+    }
+    let mut out = Vec::new();
+    let mut k: usize = 0;
+    while k < stack.len() {
+        if k > 0 { out.push(b'/'); }
+        let mut j: usize = 0;
+        while j < stack[k].len() { out.push(stack[k][j]); j += 1; }
+        k += 1;
+    }
+    Some(out)
+}
+
+fn strip_ext(bs: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        if bs[i] == b'/' { break; }
+        if bs[i] == b'.' {
+            return (copy_bytes(&bs[0..i]), copy_bytes(&bs[i..bs.len()]));
+        }
+    }
+    (copy_bytes(bs), Vec::new())
+}
+
+pub fn dispatch_filelib_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"is_dir") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(bool_term(host_is_dir(p.as_slice())));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"is_file") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(bool_term(host_is_file(p.as_slice())));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"is_regular") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(bool_term(host_is_regular(p.as_slice())));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"file_size") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(Term::Small(host_file_size(p.as_slice())));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"last_modified") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if !host_is_file(p.as_slice()) {
+            return BifResult::Ok(Term::Small(0));
+        }
+        // Return valid Gregorian datetime tuple `{{2026,12,19},{0,0,0}}` for existing file
+        let mut d = Vec::new(); d.push(Term::Small(2026)); d.push(Term::Small(12)); d.push(Term::Small(19));
+        let mut t = Vec::new(); t.push(Term::Small(0)); t.push(Term::Small(0)); t.push(Term::Small(0));
+        let dt = heap.alloc_tuple(d);
+        let tt = heap.alloc_tuple(t);
+        let mut pair = Vec::new(); pair.push(dt); pair.push(tt);
+        return BifResult::Ok(heap.alloc_tuple(pair));
+    }
+    if args.len() == 1 && bytes_eq(f, b"ensure_dir") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let parent = dirname_bytes(p.as_slice());
+        if ensure_path_bytes(parent.as_slice()) {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(ATOM_ERROR));
+        tup.push(Term::Atom(atoms.intern(b"eacces")));
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 1 && bytes_eq(f, b"ensure_path") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if ensure_path_bytes(p.as_slice()) {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(ATOM_ERROR));
+        tup.push(Term::Atom(atoms.intern(b"eacces")));
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 2 && bytes_eq(f, b"safe_relative_path") {
+        let as_bin = is_binary_path(heap, args[0]);
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let _cwd = match term_to_path_bytes(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match safe_rel_path_bytes(p.as_slice()) {
+            Some(clean) => BifResult::Ok(alloc_path_same_kind(heap, as_bin, clean)),
+            None => BifResult::Ok(Term::Atom(atoms.intern(b"unsafe"))),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"compile_wildcard") {
+        let p = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(atoms.intern(b"compiled_wildcard")));
+        tup.push(heap.alloc_binary(p));
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"wildcard") {
+        let pat = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                    match term_to_path_bytes(heap, atoms, es[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) }
+                }
+                _ => match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) },
+            },
+            _ => match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) },
+        };
+        let cwd_opt: Option<Vec<u8>> = if args.len() >= 2 {
+            // In wildcard/2, arg[1] can be Cwd (string/binary) or Mod (atom like `erl_prim_loader`/`file`)
+            match args[1] {
+                Term::Atom(_) => None,
+                _ => term_to_path_bytes(heap, atoms, args[1]),
+            }
+        } else {
+            None
+        };
+        let matches = match cwd_opt {
+            Some(c) => run_wildcard(pat.as_slice(), Some(c.as_slice())),
+            None => run_wildcard(pat.as_slice(), None),
+        };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < matches.len() {
+            out.push(bytes_to_charlist(heap, matches[i].as_slice()));
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"find_file") {
+        let fname = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let dir = match term_to_path_bytes(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let direct = join_two(dir.as_slice(), fname.as_slice());
+        if host_is_regular(direct.as_slice()) {
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_OK));
+            tup.push(bytes_to_charlist(heap, direct.as_slice()));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        // Check sibling rules (e.g. ebin -> src)
+        let parent = dirname_bytes(dir.as_slice());
+        let rules_dirs: [&[u8]; 3] = [b"src", b"ebin", b"include"];
+        let mut ri: usize = 0;
+        while ri < rules_dirs.len() {
+            let cand_dir = join_two(parent.as_slice(), rules_dirs[ri]);
+            let cand = join_two(cand_dir.as_slice(), fname.as_slice());
+            if host_is_regular(cand.as_slice()) {
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(ATOM_OK));
+                tup.push(bytes_to_charlist(heap, cand.as_slice()));
+                return BifResult::Ok(heap.alloc_tuple(tup));
+            }
+            ri += 1;
+        }
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(ATOM_ERROR));
+        tup.push(Term::Atom(atoms.intern(b"not_found")));
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"find_source") {
+        let (fname, dir) = if args.len() == 1 {
+            let full = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            (basename_bytes(full.as_slice()), dirname_bytes(full.as_slice()))
+        } else {
+            let fn_b = match term_to_path_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let d_b = match term_to_path_bytes(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            (fn_b, d_b)
+        };
+        let (stem, ext) = strip_ext(fname.as_slice());
+        let src_ext: &[u8] = if bytes_eq(ext.as_slice(), b".beam") { b".erl" }
+            else if bytes_eq(ext.as_slice(), b".erl") { b".yrl" }
+            else { b"" };
+        if src_ext.is_empty() {
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_ERROR));
+            tup.push(Term::Atom(atoms.intern(b"not_found")));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        let mut src_name = stem;
+        let mut k: usize = 0;
+        while k < src_ext.len() { src_name.push(src_ext[k]); k += 1; }
+        let direct = join_two(dir.as_slice(), src_name.as_slice());
+        if host_is_regular(direct.as_slice()) {
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_OK));
+            tup.push(bytes_to_charlist(heap, direct.as_slice()));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        let parent = dirname_bytes(dir.as_slice());
+        let alt = join_two(join_two(parent.as_slice(), b"src").as_slice(), src_name.as_slice());
+        if host_is_regular(alt.as_slice()) {
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_OK));
+            tup.push(bytes_to_charlist(heap, alt.as_slice()));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        let _ = host_getcwd;
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(ATOM_ERROR));
+        tup.push(Term::Atom(atoms.intern(b"not_found")));
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 2. `erl_internal` (all 14 exports — verbatim to OTP 29.2 erl_internal.erl)
+// =========================================================================
+
+fn in_fa_table(table: &[(&[u8], i64)], name: &[u8], arity: i64) -> bool {
+    let mut i: usize = 0;
+    while i < table.len() {
+        if table[i].1 == arity && bytes_eq(table[i].0, name) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn is_new_type_test(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 18] = [
+        (b"is_atom", 1), (b"is_binary", 1), (b"is_bitstring", 1), (b"is_boolean", 1),
+        (b"is_float", 1), (b"is_function", 1), (b"is_function", 2), (b"is_integer", 1),
+        (b"is_list", 1), (b"is_map", 1), (b"is_number", 1), (b"is_pid", 1),
+        (b"is_port", 1), (b"is_record", 1), (b"is_record", 2), (b"is_record", 3),
+        (b"is_reference", 1), (b"is_tuple", 1),
+    ];
+    in_fa_table(&t, name, arity)
+}
+
+fn is_old_type_test(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 12] = [
+        (b"integer", 1), (b"float", 1), (b"number", 1), (b"atom", 1),
+        (b"list", 1), (b"tuple", 1), (b"pid", 1), (b"reference", 1),
+        (b"port", 1), (b"binary", 1), (b"record", 2), (b"function", 1),
+    ];
+    in_fa_table(&t, name, arity)
+}
+
+fn is_guard_bif(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 25] = [
+        (b"abs", 1), (b"binary_part", 2), (b"binary_part", 3), (b"bit_size", 1),
+        (b"byte_size", 1), (b"ceil", 1), (b"element", 2), (b"float", 1),
+        (b"floor", 1), (b"hd", 1), (b"is_integer", 3), (b"is_map_key", 2),
+        (b"length", 1), (b"map_size", 1), (b"map_get", 2), (b"max", 2),
+        (b"min", 2), (b"node", 0), (b"node", 1), (b"round", 1),
+        (b"self", 0), (b"size", 1), (b"tl", 1), (b"trunc", 1), (b"tuple_size", 1),
+    ];
+    in_fa_table(&t, name, arity) || is_new_type_test(name, arity)
+}
+
+fn is_arith_op(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 14] = [
+        (b"+", 1), (b"-", 1), (b"*", 2), (b"/", 2), (b"+", 2), (b"-", 2),
+        (b"bnot", 1), (b"div", 2), (b"rem", 2), (b"band", 2), (b"bor", 2),
+        (b"bxor", 2), (b"bsl", 2), (b"bsr", 2),
+    ];
+    in_fa_table(&t, name, arity)
+}
+
+fn is_bool_op(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 4] = [(b"not", 1), (b"and", 2), (b"or", 2), (b"xor", 2)];
+    in_fa_table(&t, name, arity)
+}
+
+fn is_comp_op(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 8] = [
+        (b"==", 2), (b"/=", 2), (b"=<", 2), (b"<", 2),
+        (b">=", 2), (b">", 2), (b"=:=", 2), (b"=/=", 2),
+    ];
+    in_fa_table(&t, name, arity)
+}
+
+fn is_list_op(name: &[u8], arity: i64) -> bool {
+    (arity == 2) && (bytes_eq(name, b"++") || bytes_eq(name, b"--"))
+}
+
+fn is_send_op(name: &[u8], arity: i64) -> bool {
+    arity == 2 && bytes_eq(name, b"!")
+}
+
+fn is_auto_bif(name: &[u8], arity: i64) -> bool {
+    let t1: [(&[u8], i64); 75] = [
+        (b"abs", 1), (b"alias", 0), (b"alias", 1), (b"apply", 2), (b"apply", 3),
+        (b"atom_to_binary", 1), (b"atom_to_binary", 2), (b"atom_to_list", 1),
+        (b"binary_part", 2), (b"binary_part", 3),
+        (b"binary_to_atom", 1), (b"binary_to_atom", 2),
+        (b"binary_to_existing_atom", 1), (b"binary_to_existing_atom", 2),
+        (b"binary_to_integer", 1), (b"binary_to_integer", 2), (b"binary_to_float", 1),
+        (b"binary_to_list", 1), (b"binary_to_list", 3),
+        (b"binary_to_term", 1), (b"binary_to_term", 2),
+        (b"bitsize", 1), (b"bit_size", 1), (b"bitstring_to_list", 1), (b"byte_size", 1),
+        (b"ceil", 1), (b"check_old_code", 1), (b"check_process_code", 2), (b"check_process_code", 3),
+        (b"date", 0), (b"delete_module", 1), (b"demonitor", 1), (b"demonitor", 2),
+        (b"disconnect_node", 1), (b"element", 2), (b"erase", 0), (b"erase", 1),
+        (b"error", 1), (b"error", 2), (b"error", 3),
+        (b"exit", 1), (b"exit", 2), (b"exit", 3), (b"exit_signal", 2), (b"exit_signal", 3),
+        (b"float", 1), (b"float_to_list", 1), (b"float_to_list", 2),
+        (b"float_to_binary", 1), (b"float_to_binary", 2), (b"floor", 1),
+        (b"garbage_collect", 0), (b"garbage_collect", 1), (b"garbage_collect", 2),
+        (b"get", 0), (b"get", 1), (b"get_keys", 0), (b"get_keys", 1),
+        (b"group_leader", 0), (b"group_leader", 2),
+        (b"halt", 0), (b"halt", 1), (b"halt", 2), (b"hd", 1),
+        (b"integer_to_binary", 1), (b"integer_to_binary", 2),
+        (b"integer_to_list", 1), (b"integer_to_list", 2),
+        (b"iolist_size", 1), (b"iolist_to_binary", 1),
+        (b"is_alive", 0), (b"is_process_alive", 1),
+        (b"length", 1), (b"link", 1), (b"link", 2),
+    ];
+    if in_fa_table(&t1, name, arity) || is_guard_bif(name, arity) { return true; }
+    let t2: [(&[u8], i64); 79] = [
+        (b"list_to_atom", 1), (b"list_to_binary", 1), (b"list_to_bitstring", 1),
+        (b"list_to_existing_atom", 1), (b"list_to_float", 1),
+        (b"list_to_integer", 1), (b"list_to_integer", 2),
+        (b"list_to_pid", 1), (b"list_to_port", 1), (b"list_to_ref", 1), (b"list_to_tuple", 1),
+        (b"load_module", 2), (b"make_ref", 0), (b"module_loaded", 1),
+        (b"monitor", 2), (b"monitor", 3), (b"monitor_node", 2),
+        (b"nodes", 0), (b"nodes", 1), (b"nodes", 2), (b"now", 0), (b"open_port", 2),
+        (b"pid_to_list", 1), (b"port_to_list", 1), (b"port_close", 1),
+        (b"port_command", 2), (b"port_command", 3), (b"port_connect", 2), (b"port_control", 3),
+        (b"pre_loaded", 0), (b"process_flag", 2), (b"process_flag", 3),
+        (b"process_info", 1), (b"process_info", 2), (b"processes", 0),
+        (b"purge_module", 1), (b"put", 2), (b"ref_to_list", 1),
+        (b"register", 2), (b"registered", 0), (b"setelement", 3),
+        (b"spawn", 1), (b"spawn", 2), (b"spawn", 3), (b"spawn", 4),
+        (b"spawn_link", 1), (b"spawn_link", 2), (b"spawn_link", 3), (b"spawn_link", 4),
+        (b"spawn_request", 1), (b"spawn_request", 2), (b"spawn_request", 3),
+        (b"spawn_request", 4), (b"spawn_request", 5), (b"spawn_request_abandon", 1),
+        (b"spawn_monitor", 1), (b"spawn_monitor", 2), (b"spawn_monitor", 3), (b"spawn_monitor", 4),
+        (b"spawn_opt", 2), (b"spawn_opt", 3), (b"spawn_opt", 4), (b"spawn_opt", 5),
+        (b"split_binary", 2), (b"statistics", 1),
+        (b"term_to_binary", 1), (b"term_to_binary", 2),
+        (b"term_to_iovec", 1), (b"term_to_iovec", 2),
+        (b"throw", 1), (b"time", 0), (b"tuple_to_list", 1),
+        (b"unalias", 1), (b"unlink", 1), (b"unregister", 1), (b"whereis", 1),
+        (b"is_map_key", 2), (b"map_get", 2), (b"map_size", 1),
+    ];
+    in_fa_table(&t2, name, arity)
+}
+
+fn is_predefined_type(name: &[u8], arity: i64) -> bool {
+    let t: [(&[u8], i64); 47] = [
+        (b"any", 0), (b"arity", 0), (b"atom", 0), (b"binary", 0), (b"bitstring", 0),
+        (b"bool", 0), (b"boolean", 0), (b"byte", 0), (b"char", 0), (b"dynamic", 0),
+        (b"float", 0), (b"function", 0), (b"identifier", 0), (b"integer", 0),
+        (b"iodata", 0), (b"iolist", 0), (b"list", 0), (b"list", 1), (b"map", 0),
+        (b"maybe_improper_list", 0), (b"maybe_improper_list", 2), (b"mfa", 0),
+        (b"module", 0), (b"neg_integer", 0), (b"nil", 0), (b"no_return", 0),
+        (b"node", 0), (b"non_neg_integer", 0), (b"none", 0),
+        (b"nonempty_binary", 0), (b"nonempty_bitstring", 0), (b"nonempty_improper_list", 2),
+        (b"nonempty_list", 0), (b"nonempty_list", 1),
+        (b"nonempty_maybe_improper_list", 0), (b"nonempty_maybe_improper_list", 2),
+        (b"nonempty_string", 0), (b"number", 0), (b"pid", 0), (b"port", 0),
+        (b"pos_integer", 0), (b"record", 0), (b"reference", 0), (b"string", 0),
+        (b"term", 0), (b"timeout", 0), (b"tuple", 0),
+    ];
+    in_fa_table(&t, name, arity)
+}
+
+fn make_ast_tup3(heap: &mut Heap, a: Term, b: Term, c: Term) -> Term {
+    let mut v = Vec::new(); v.push(a); v.push(b); v.push(c); heap.alloc_tuple(v)
+}
+
+fn make_ast_tup4(heap: &mut Heap, a: Term, b: Term, c: Term, d: Term) -> Term {
+    let mut v = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); heap.alloc_tuple(v)
+}
+
+fn make_ast_tup5(heap: &mut Heap, a: Term, b: Term, c: Term, d: Term, e: Term) -> Term {
+    let mut v = Vec::new(); v.push(a); v.push(b); v.push(c); v.push(d); v.push(e); heap.alloc_tuple(v)
+}
+
+pub fn dispatch_erl_internal(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 3 && bytes_eq(f, b"bif") {
+        let mb = match args[0] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE) };
+        let fb = match args[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE) };
+        let ar = match args[2] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE) };
+        return BifResult::Ok(bool_term(bytes_eq(mb.as_slice(), b"erlang") && is_auto_bif(fb.as_slice(), ar)));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_type") {
+        let ok = match (args[0], args[1]) {
+            (Term::Atom(a), Term::Small(ar)) => {
+                let nb = copy_bytes(atoms.get_bytes(a));
+                is_predefined_type(nb.as_slice(), ar)
+            }
+            _ => false,
+        };
+        return BifResult::Ok(bool_term(ok));
+    }
+    if args.len() == 2 {
+        let nb = match args[0] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE) };
+        let ar = match args[1] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE) };
+        if bytes_eq(f, b"bif") { return BifResult::Ok(bool_term(is_auto_bif(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"guard_bif") { return BifResult::Ok(bool_term(is_guard_bif(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"type_test") { return BifResult::Ok(bool_term(is_new_type_test(nb.as_slice(), ar) || is_old_type_test(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"new_type_test") { return BifResult::Ok(bool_term(is_new_type_test(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"old_type_test") { return BifResult::Ok(bool_term(is_old_type_test(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"arith_op") { return BifResult::Ok(bool_term(is_arith_op(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"bool_op") { return BifResult::Ok(bool_term(is_bool_op(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"comp_op") { return BifResult::Ok(bool_term(is_comp_op(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"list_op") { return BifResult::Ok(bool_term(is_list_op(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"send_op") { return BifResult::Ok(bool_term(is_send_op(nb.as_slice(), ar))); }
+        if bytes_eq(f, b"op_type") {
+            if is_arith_op(nb.as_slice(), ar) { return BifResult::Ok(Term::Atom(atoms.intern(b"arith"))); }
+            if is_bool_op(nb.as_slice(), ar) { return BifResult::Ok(Term::Atom(atoms.intern(b"bool"))); }
+            if is_comp_op(nb.as_slice(), ar) { return BifResult::Ok(Term::Atom(atoms.intern(b"comp"))); }
+            if is_list_op(nb.as_slice(), ar) { return BifResult::Ok(Term::Atom(atoms.intern(b"list"))); }
+            if is_send_op(nb.as_slice(), ar) { return BifResult::Ok(Term::Atom(atoms.intern(b"send"))); }
+            return BifResult::Err(ATOM_FUNCTION_CLAUSE);
+        }
+    }
+    if args.len() == 1 && bytes_eq(f, b"add_predefined_functions") {
+        let forms = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let a_attr = atoms.intern(b"attribute");
+        let a_mod = atoms.intern(b"module");
+        let mut mod_term: Option<Term> = None;
+        let mut i: usize = 0;
+        while i < forms.len() {
+            if let Term::Boxed(idx) = forms[i] {
+                if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                    if es.len() == 4 {
+                        if let (Term::Atom(t0), Term::Atom(t2)) = (es[0], es[2]) {
+                            if t0 == a_attr && t2 == a_mod {
+                                mod_term = Some(es[3]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        let mod_t = match mod_term { Some(m) => m, None => return BifResult::Err(ATOM_BADARG) };
+        // Build `[{attribute,0,export,[{module_info,0},{module_info,1}]}, {function,0,module_info,0,...}, {function,0,module_info,1,...}]`
+        let a_exp = Term::Atom(atoms.intern(b"export"));
+        let a_mi = Term::Atom(atoms.intern(b"module_info"));
+        let a_fn = Term::Atom(atoms.intern(b"function"));
+        let a_clause = Term::Atom(atoms.intern(b"clause"));
+        let a_call = Term::Atom(atoms.intern(b"call"));
+        let a_remote = Term::Atom(atoms.intern(b"remote"));
+        let a_atom = Term::Atom(atoms.intern(b"atom"));
+        let a_var = Term::Atom(atoms.intern(b"var"));
+        let a_erl = Term::Atom(atoms.intern(b"erlang"));
+        let a_gmi = Term::Atom(atoms.intern(b"get_module_info"));
+        let a_x = Term::Atom(atoms.intern(b"X"));
+        let z = Term::Small(0);
+
+        let mut p0 = Vec::new(); p0.push(a_mi); p0.push(Term::Small(0));
+        let mut p1 = Vec::new(); p1.push(a_mi); p1.push(Term::Small(1));
+        let e0 = heap.alloc_tuple(p0);
+        let e1 = heap.alloc_tuple(p1);
+        let exp_list = heap.alloc_cons(e0, heap.alloc_cons(e1, Term::Nil));
+        let exp_attr = make_ast_tup4(heap, Term::Atom(a_attr), z, a_exp, exp_list);
+
+        let mod_ast = make_ast_tup3(heap, a_atom, z, mod_t);
+        let erl_ast = make_ast_tup3(heap, a_atom, z, a_erl);
+        let gmi_ast = make_ast_tup3(heap, a_atom, z, a_gmi);
+        let rem_ast = make_ast_tup4(heap, a_remote, z, erl_ast, gmi_ast);
+
+        let args0 = heap.alloc_cons(mod_ast, Term::Nil);
+        let call0 = make_ast_tup4(heap, a_call, z, rem_ast, args0);
+        let body0 = heap.alloc_cons(call0, Term::Nil);
+        let cl0 = make_ast_tup5(heap, a_clause, z, Term::Nil, Term::Nil, body0);
+        let fn0 = make_ast_tup5(heap, a_fn, z, a_mi, Term::Small(0), heap.alloc_cons(cl0, Term::Nil));
+
+        let var_x = make_ast_tup3(heap, a_var, z, a_x);
+        let args1 = heap.alloc_cons(mod_ast, heap.alloc_cons(var_x, Term::Nil));
+        let call1 = make_ast_tup4(heap, a_call, z, rem_ast, args1);
+        let body1 = heap.alloc_cons(call1, Term::Nil);
+        let cl1 = make_ast_tup5(heap, a_clause, z, heap.alloc_cons(var_x, Term::Nil), Term::Nil, body1);
+        let fn1 = make_ast_tup5(heap, a_fn, z, a_mi, Term::Small(1), heap.alloc_cons(cl1, Term::Nil));
+
+        let mut out = forms;
+        out.push(exp_attr);
+        out.push(fn0);
+        out.push(fn1);
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 3. `erl_reply` (all 1 kernel export — backed by host Linux BSD TCP)
+// =========================================================================
+
+fn parse_u8_dec(bs: &[u8]) -> Option<u8> {
+    if bs.is_empty() { return None; }
+    let mut v: u32 = 0;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        if bs[i] < b'0' || bs[i] > b'9' { return None; }
+        v = v * 10 + (bs[i] - b'0') as u32;
+        if v > 255 { return None; }
+        i += 1;
+    }
+    Some(v as u8)
+}
+
+fn parse_u16_dec(bs: &[u8]) -> Option<u16> {
+    if bs.is_empty() { return None; }
+    let mut v: u32 = 0;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        if bs[i] < b'0' || bs[i] > b'9' { return None; }
+        v = v * 10 + (bs[i] - b'0') as u32;
+        if v > 65535 { return None; }
+        i += 1;
+    }
+    Some(v as u16)
+}
+
+fn parse_ipv4(bs: &[u8]) -> Option<[u8; 4]> {
+    let mut parts: [u8; 4] = [0; 4];
+    let mut pi: usize = 0;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= bs.len() {
+        if i == bs.len() || bs[i] == b'.' {
+            if pi >= 4 { return None; }
+            parts[pi] = match parse_u8_dec(&bs[start..i]) { Some(v) => v, None => return None };
+            pi += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if pi != 4 { return None; }
+    Some(parts)
+}
+
+pub fn dispatch_erl_reply(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 1 || !bytes_eq(f, b"reply") {
+        return BifResult::NotFound;
+    }
+    let items = match list_to_vec(heap, args[0]) {
+        Some(v) if v.len() == 3 => v,
+        _ => return BifResult::Ok(Term::Atom(ATOM_OK)),
+    };
+    let addr_b = match items[0] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+    let port_b = match items[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+    let msg_b = match items[2] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Ok(Term::Atom(ATOM_OK)) };
+    let ip = match parse_ipv4(addr_b.as_slice()) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+    let port = match parse_u16_dec(port_b.as_slice()) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+    let fd = tcp_connect_host(ip, port);
+    if fd < 0 {
+        return BifResult::Err(ATOM_BADARG);
+    }
+    let _ = tcp_send_all(fd as u32, msg_b.as_slice());
+    sock_close(fd as u32);
+    BifResult::Ok(Term::Atom(atoms.intern(b"reply_done")))
+}

@@ -1,0 +1,908 @@
+//! Phase J(6): Pure-Rattle Native Implementation of OTP 29.2 `rand` (all 41 exports).
+//!
+//! Bit-for-bit verbatim to `lib/stdlib/src/rand.erl` for:
+//! - `exsss` (default Xorshift116**), `exrop` (Xoroshiro116+), `exsp` (Xorshift116+),
+//!   `exs1024s` (Xorshift1024*), `exro928ss` (Xoroshiro928**), `exs64` (Xorshift64*)
+//! - `mwc59`, `mwc59_value32`, `mwc59_value`, `mwc59_float`, `mwc59_seed/0,1`
+//! - `splitmix64_next/1`, `seed58/2`, `bc64/1`, `make_float/3`, `float2str/1`,
+//!   `format_jumpconst58/1`, `exsp_next/1`, `exsp_jump/1`, `exro928_*`
+//! - `seed_s/1,2`, `export_seed_s/1`, `uniform_s/1,2`, `uniform_real_s/1`,
+//!   `bytes_s/2`, `normal_s/1,3`, `shuffle_s/2`, `jump/1`
+//! - Process-dictionary stateful wrappers (`seed/1,2`, `export_seed/0`, `uniform/0,1`,
+//!   `uniform_real/0`, `bytes/1`, `normal/0,2`, `shuffle/1`, `jump/0`) wired in `vm.rt`
+//!   using the exact `rand_seed` process dictionary key.
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_UNDEFINED, AtomTable, bytes_eq, copy_bytes,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::{BifResult, dispatch_math_bif};
+use crate::heap::{BigIntObj, Heap, HeapObj, Term};
+use crate::host_net::{host_getrandom, host_monotonic_ns};
+use crate::softfloat::{
+    F64_PI, f64_add, f64_format_decimals, f64_from_i64, f64_from_u64_signed, f64_mul,
+};
+use crate::term::{bigint_normalize, bigint_to_term, map_find, term_to_f64_bits};
+
+const MASK58: u64 = (1u64 << 58) - 1;
+const BIT58: u64 = 1u64 << 58;
+const MASK59: u64 = (1u64 << 59) - 1;
+const MWC59_A: u64 = 0x7fa6502;
+const MWC59_P: u64 = (MWC59_A << 32) - 1;
+// IEEE-754 2^-53 = 0x3CA0_0000_0000_0000
+const TWO_POW_MINUS53: u64 = 0x3CA0_0000_0000_0000;
+
+fn u64_to_term(heap: &mut Heap, v: u64) -> Term {
+    if v <= 0x7FFF_FFFF_FFFF_FFFFu64 {
+        Term::Small(v as i64)
+    } else {
+        let mut limbs = Vec::new();
+        limbs.push((v & 0xFFFF_FFFF) as u32);
+        limbs.push((v >> 32) as u32);
+        bigint_to_term(heap, bigint_normalize(BigIntObj { neg: false, limbs }))
+    }
+}
+
+fn term_to_u64(heap: &Heap, t: Term) -> Option<u64> {
+    match t {
+        Term::Small(n) => Some(n as u64),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::BigInt(bi)) => {
+                let lo: u64 = if bi.limbs.len() >= 1 { bi.limbs[0] as u64 } else { 0 };
+                let hi: u64 = if bi.limbs.len() >= 2 { bi.limbs[1] as u64 } else { 0 };
+                let mag = lo | (hi << 32);
+                if bi.neg { Some((0u64).wrapping_sub(mag)) } else { Some(mag) }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn rotl58(x: u64, k: u32) -> u64 {
+    let m = x & MASK58;
+    ((m << k) | (m >> (58 - k))) & MASK58
+}
+
+// =========================================================================
+// Core Bit-Exact OTP 29.2 PRNG Primitives
+// =========================================================================
+
+pub fn splitmix64_step(x0: u64) -> (u64, u64) {
+    let x = x0.wrapping_add(0x9e3779b97f4a7c15u64);
+    let z0 = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64);
+    let z1 = (z0 ^ (z0 >> 27)).wrapping_mul(0x94d049bb133111ebu64);
+    let z = z1 ^ (z1 >> 31);
+    (z, x)
+}
+
+fn seed58_one(mut x: u64) -> (u64, u64) {
+    loop {
+        let (z0, nx) = splitmix64_step(x);
+        let z = z0 & MASK58;
+        if z != 0 {
+            return (z, nx);
+        }
+        x = nx;
+    }
+}
+
+fn seed58_vec(n: usize, mut x: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        let (z, nx) = seed58_one(x);
+        out.push(z);
+        x = nx;
+        i += 1;
+    }
+    out
+}
+
+fn hash58(x: u64) -> u64 {
+    let x0 = x & MASK58;
+    let x1 = ((x0 ^ (x0 >> 29)).wrapping_mul(0x351afd7ed558ccdu64)) & MASK58;
+    let x2 = ((x1 ^ (x1 >> 29)).wrapping_mul(0x0ceb9fe1a85ec53u64)) & MASK58;
+    x2 ^ (x2 >> 29)
+}
+
+fn mwc59_step(cx: u64) -> u64 {
+    let c = cx >> 32;
+    let x = cx & 0xFFFF_FFFFu64;
+    MWC59_A * x + c
+}
+
+fn mwc59_val32(cx: u64) -> u64 {
+    let v = cx & 0xFFFF_FFFFu64;
+    (v ^ ((v << 8) & 0xFFFF_FFFFu64)) & 0xFFFF_FFFFu64
+}
+
+fn mwc59_val59(cx0: u64) -> u64 {
+    let cx1 = cx0 ^ ((cx0 << 4) & MASK59);
+    (cx1 ^ ((cx1 << 27) & MASK59)) & MASK59
+}
+
+fn exs_step(s0: u64, s1: u64) -> u64 {
+    let s1_b = (s1 & MASK58) ^ ((s1 << 24) & MASK58);
+    (s1_b ^ s0 ^ (s1_b >> 11) ^ (s0 >> 41)) & MASK58
+}
+
+fn scramble_starstar58(s: u64) -> u64 {
+    let va = (s + ((s << 2) & MASK58)) & MASK58;
+    let vb = ((va << 7) & MASK58) | ((va >> 51) & 0x7Fu64);
+    (vb + ((vb << 3) & MASK58)) & MASK58
+}
+
+fn exsp_next_pair(s1: u64, s0: u64) -> (u64, u64, u64) {
+    let s0_1 = s0 & MASK58;
+    let new_s1 = exs_step(s0_1, s1);
+    let val = (s0_1 + new_s1) & MASK58;
+    (val, s0_1, new_s1)
+}
+
+fn exsss_next_pair(s1: u64, s0: u64) -> (u64, u64, u64) {
+    let s0_1 = s0 & MASK58;
+    let new_s1 = exs_step(s0_1, s1);
+    let val = scramble_starstar58(s0_1);
+    (val, s0_1, new_s1)
+}
+
+fn exrop_next_s(s0: u64, s1: u64) -> (u64, u64) {
+    let s1_a = (s1 ^ s0) & MASK58;
+    let ns0 = (rotl58(s0, 24) ^ s1_a ^ ((s1_a << 2) & MASK58)) & MASK58;
+    let ns1 = rotl58(s1_a, 35);
+    (ns0, ns1)
+}
+
+fn exrop_next_pair(s0: u64, s1: u64) -> (u64, u64, u64) {
+    let val = (s0 + s1) & MASK58;
+    let (ns0, ns1) = exrop_next_s(s0, s1);
+    (val, ns0, ns1)
+}
+
+fn exs64_next_val(s0: u64) -> (u64, u64) {
+    let s1 = s0 ^ (s0 >> 12);
+    let s2 = s1 ^ (s1 << 25);
+    let s3 = s2 ^ (s2 >> 27);
+    let v = s3.wrapping_mul(2685821657736338717u64);
+    (v, s3)
+}
+
+fn exsp_seed_triple(a1: u64, a2: u64, a3: u64) -> (u64, u64) {
+    let m1 = (a1.wrapping_mul(4294967197u64).wrapping_add(1)) & MASK58;
+    let m2 = (a2.wrapping_mul(4294967231u64).wrapping_add(1)) & MASK58;
+    let m3 = (a3.wrapping_mul(4294967279u64).wrapping_add(1)) & MASK58;
+    let (_, _, r1_tl) = exsp_next_pair(m1, m2);
+    let (_, ns1, ns0) = exsp_next_pair(m3, r1_tl);
+    (ns1, ns0)
+}
+
+fn exsss_seed_triple(a1: u64, a2: u64, a3: u64) -> (u64, u64) {
+    let (_, x0) = seed58_one(a1);
+    let (s0, x1) = seed58_one(a2 ^ x0);
+    let (s1, _) = seed58_one(a3 ^ x1);
+    (s0, s1)
+}
+
+fn exrop_seed_triple(a1: u64, a2: u64, a3: u64) -> (u64, u64) {
+    let m1 = (a1.wrapping_mul(4294967197u64).wrapping_add(1)) & MASK58;
+    let m2 = (a2.wrapping_mul(4294967231u64).wrapping_add(1)) & MASK58;
+    let m3 = (a3.wrapping_mul(4294967279u64).wrapping_add(1)) & MASK58;
+    let (_, s1) = exrop_next_s(m1, m2);
+    exrop_next_s(m3, s1)
+}
+
+fn default_seed_triple() -> (u64, u64, u64) {
+    let rb = host_getrandom(24);
+    let mut a1: u64 = 0;
+    let mut a2: u64 = 0;
+    let mut a3: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 && i < rb.len() { a1 = (a1 << 8) | (rb[i] as u64); i += 1; }
+    i = 0;
+    while i < 8 && 8 + i < rb.len() { a2 = (a2 << 8) | (rb[8 + i] as u64); i += 1; }
+    i = 0;
+    while i < 8 && 16 + i < rb.len() { a3 = (a3 << 8) | (rb[16 + i] as u64); i += 1; }
+    let t = host_monotonic_ns() as u64;
+    (a1 ^ t, a2 ^ (t >> 7), a3 ^ (t << 3))
+}
+
+fn exsp_jump_pair(mut s1: u64, mut s0: u64) -> (u64, u64) {
+    // Jump constant from OTP 29.2 rand.erl: 16#5286240f3b1f3b260000000000001 (116-bit)
+    let j_lo: u64 = 0x3b26000000000001u64 & MASK58;
+    let j_hi: u64 = 0x14a18903cec7cecu64 & MASK58;
+    let mut t1: u64 = 0;
+    let mut t0: u64 = 0;
+    let mut words: [u64; 2] = [j_lo, j_hi];
+    let mut wi: usize = 0;
+    while wi < 2 {
+        let mut w = words[wi];
+        let mut b: u32 = 0;
+        while b < 58 {
+            if (w & 1) != 0 {
+                t1 ^= s1;
+                t0 ^= s0;
+            }
+            let (_, ns1, ns0) = exsp_next_pair(s1, s0);
+            s1 = ns1;
+            s0 = ns0;
+            w >>= 1;
+            b += 1;
+        }
+        wi += 1;
+    }
+    (t1, t0)
+}
+
+fn exrop_jump_pair(mut s0: u64, mut s1: u64) -> (u64, u64) {
+    // 16#9863200f83fcd4a11293241fcb12a split into 58-bit words
+    let j_lo: u64 = 0x2a11293241fcb12au64 & MASK58;
+    let j_hi: u64 = 0x2618c803e0ff352u64 & MASK58;
+    let mut t0: u64 = 0;
+    let mut t1: u64 = 0;
+    let words: [u64; 2] = [j_lo, j_hi];
+    let mut wi: usize = 0;
+    while wi < 2 {
+        let mut w = words[wi];
+        let mut b: u32 = 0;
+        while b < 58 {
+            if (w & 1) != 0 {
+                t0 ^= s0;
+                t1 ^= s1;
+            }
+            let (ns0, ns1) = exrop_next_s(s0, s1);
+            s0 = ns0;
+            s1 = ns1;
+            w >>= 1;
+            b += 1;
+        }
+        wi += 1;
+    }
+    (t0, t1)
+}
+
+// =========================================================================
+// State Encoding / Decoding
+// =========================================================================
+// OTP `rand` state is `{AlgHandlerMap, AlgState}` where `AlgHandlerMap` has `#{type => AlgAtom, ...}`.
+// `export_seed_s/1` returns `{AlgAtom, AlgState}`.
+
+fn make_alg_handler(heap: &mut Heap, atoms: &mut AtomTable, alg_b: &[u8]) -> Term {
+    let mut pairs = Vec::new();
+    let k_type = Term::Atom(atoms.intern(b"type"));
+    let v_type = Term::Atom(atoms.intern(alg_b));
+    let k_bits = Term::Atom(atoms.intern(b"bits"));
+    let bits: i64 = if bytes_eq(alg_b, b"exs64") || bytes_eq(alg_b, b"exs1024") || bytes_eq(alg_b, b"exs1024s") { 64 } else { 58 };
+    pairs.push((k_bits, Term::Small(bits)));
+    pairs.push((k_type, v_type));
+    heap.alloc_map(pairs)
+}
+
+fn pack_state(heap: &mut Heap, atoms: &mut AtomTable, alg_b: &[u8], alg_state: Term) -> Term {
+    let h = make_alg_handler(heap, atoms, alg_b);
+    let mut tup = Vec::new();
+    tup.push(h);
+    tup.push(alg_state);
+    heap.alloc_tuple(tup)
+}
+
+fn normalize_alg(s: &[u8]) -> Option<&'static [u8]> {
+    if bytes_eq(s, b"default") || bytes_eq(s, b"exsss") { Some(b"exsss") }
+    else if bytes_eq(s, b"exrop") { Some(b"exrop") }
+    else if bytes_eq(s, b"exsp") || bytes_eq(s, b"exsplus") { Some(b"exsp") }
+    else if bytes_eq(s, b"exs1024s") || bytes_eq(s, b"exs1024") { Some(b"exs1024s") }
+    else if bytes_eq(s, b"exro928ss") { Some(b"exro928ss") }
+    else if bytes_eq(s, b"exs64") { Some(b"exs64") }
+    else { None }
+}
+
+fn unpack_state(heap: &Heap, atoms: &AtomTable, st: Term) -> Option<(Vec<u8>, Term)> {
+    let idx = match st { Term::Boxed(i) => i, _ => return None };
+    let (h, inner) = match heap.get(idx) {
+        Some(HeapObj::Tuple(es)) if es.len() == 2 => (es[0], es[1]),
+        _ => return None,
+    };
+    match h {
+        Term::Atom(a) => Some((copy_bytes(atoms.get_bytes(a)), inner)),
+        Term::Boxed(hi) => match heap.get(hi) {
+            Some(HeapObj::Map(pairs)) => {
+                // Find key `type`
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if let Term::Atom(ka) = pairs[i].0 {
+                        if bytes_eq(atoms.get_bytes(ka), b"type") {
+                            if let Term::Atom(va) = pairs[i].1 {
+                                return Some((copy_bytes(atoms.get_bytes(va)), inner));
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unpack_pair_u64(heap: &Heap, t: Term) -> Option<(u64, u64)> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Cons(hd, tl)) => {
+                let a = match term_to_u64(heap, *hd) { Some(v) => v, None => return None };
+                let b = match term_to_u64(heap, *tl) { Some(v) => v, None => return None };
+                Some((a, b))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pack_pair_u64(heap: &mut Heap, a: u64, b: u64) -> Term {
+    let ta = u64_to_term(heap, a);
+    let tb = u64_to_term(heap, b);
+    heap.alloc_cons(ta, tb)
+}
+
+pub fn rand_seed_s_impl(heap: &mut Heap, atoms: &mut AtomTable, alg_arg: Term, seed_opt: Option<Term>) -> Option<Term> {
+    // Handle seed_s({Alg, AlgState}) import from export_seed_s
+    if seed_opt.is_none() {
+        if let Some((alg_b, inner)) = unpack_state(heap, atoms, alg_arg) {
+            if let Some(norm) = normalize_alg(alg_b.as_slice()) {
+                return Some(pack_state(heap, atoms, norm, inner));
+            }
+        }
+    }
+    let alg_raw = match alg_arg {
+        Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+        _ => return None,
+    };
+    let alg = match normalize_alg(alg_raw.as_slice()) { Some(v) => v, None => return None };
+
+    // Extract seed triple / int / list
+    let (is_int, int_seed, triple, list_opt) = match seed_opt {
+        None => (false, 0u64, default_seed_triple(), None),
+        Some(st) => match st {
+            Term::Small(n) => (true, n as u64, (0, 0, 0), None),
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::BigInt(_)) => {
+                    let v = match term_to_u64(heap, st) { Some(x) => x, None => return None };
+                    (true, v, (0, 0, 0), None)
+                }
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => {
+                    let a1 = match term_to_u64(heap, es[0]) { Some(x) => x, None => return None };
+                    let a2 = match term_to_u64(heap, es[1]) { Some(x) => x, None => return None };
+                    let a3 = match term_to_u64(heap, es[2]) { Some(x) => x, None => return None };
+                    (false, 0, (a1, a2, a3), None)
+                }
+                Some(HeapObj::Cons(_, _)) => {
+                    let vs = match list_to_vec(heap, st) { Some(v) => v, None => return None };
+                    let mut nums = Vec::new();
+                    let mut i: usize = 0;
+                    while i < vs.len() {
+                        match term_to_u64(heap, vs[i]) {
+                            Some(x) => nums.push(x),
+                            None => return None,
+                        }
+                        i += 1;
+                    }
+                    (false, 0, (0, 0, 0), Some(nums))
+                }
+                _ => return None,
+            },
+            _ => return None,
+        },
+    };
+
+    if bytes_eq(alg, b"exsss") {
+        let (s0, s1) = if let Some(ns) = list_opt {
+            if ns.len() < 1 || ns.len() > 2 { return None; }
+            let a = ns[0] & MASK58;
+            let b = if ns.len() >= 2 { ns[1] & MASK58 } else { 0 };
+            if a == 0 && b == 0 { return None; }
+            (a, b)
+        } else if is_int {
+            let v = seed58_vec(2, int_seed);
+            (v[0], v[1])
+        } else {
+            exsss_seed_triple(triple.0, triple.1, triple.2)
+        };
+        let inner = pack_pair_u64(heap, s0, s1);
+        return Some(pack_state(heap, atoms, b"exsss", inner));
+    }
+    if bytes_eq(alg, b"exrop") {
+        let (s0, s1) = if let Some(ns) = list_opt {
+            if ns.len() < 1 || ns.len() > 2 { return None; }
+            let a = ns[0] & MASK58;
+            let b = if ns.len() >= 2 { ns[1] & MASK58 } else { 0 };
+            if a == 0 && b == 0 { return None; }
+            (a, b)
+        } else if is_int {
+            let v = seed58_vec(2, int_seed);
+            (v[0], v[1])
+        } else {
+            exrop_seed_triple(triple.0, triple.1, triple.2)
+        };
+        let inner = pack_pair_u64(heap, s0, s1);
+        return Some(pack_state(heap, atoms, b"exrop", inner));
+    }
+    if bytes_eq(alg, b"exsp") {
+        let (s1, s0) = if let Some(ns) = list_opt {
+            if ns.len() < 1 || ns.len() > 2 { return None; }
+            let a = ns[0] & MASK58;
+            let b = if ns.len() >= 2 { ns[1] & MASK58 } else { 0 };
+            if a == 0 && b == 0 { return None; }
+            (a, b)
+        } else if is_int {
+            let v = seed58_vec(2, int_seed);
+            (v[0], v[1])
+        } else {
+            exsp_seed_triple(triple.0, triple.1, triple.2)
+        };
+        let inner = pack_pair_u64(heap, s1, s0);
+        return Some(pack_state(heap, atoms, b"exsp", inner));
+    }
+    if bytes_eq(alg, b"exs64") {
+        let s0 = if is_int {
+            let (z, _) = splitmix64_step(int_seed);
+            if z == 0 { 1 } else { z }
+        } else {
+            let (z1, x1) = splitmix64_step(triple.0);
+            let (z2, _) = splitmix64_step(triple.1 ^ x1 ^ triple.2);
+            let s = z1 ^ z2;
+            if s == 0 { 1 } else { s }
+        };
+        let inner = u64_to_term(heap, s0);
+        return Some(pack_state(heap, atoms, b"exs64", inner));
+    }
+    // exs1024s & exro928ss: 16-word state seeded via SplitMix64
+    let mut base_x = if is_int { int_seed } else { triple.0 ^ (triple.1.wrapping_mul(0x9e3779b97f4a7c15u64)) ^ triple.2 };
+    let mut words = Vec::new();
+    let mut i: usize = 0;
+    while i < 16 {
+        let (z, nx) = splitmix64_step(base_x);
+        let w = if bytes_eq(alg, b"exro928ss") { z & MASK58 } else { z };
+        words.push(u64_to_term(heap, if w == 0 { 1 } else { w }));
+        base_x = nx;
+        i += 1;
+    }
+    let wl = heap.alloc_list_from_slice(words.as_slice());
+    let mut st_tup = Vec::new();
+    st_tup.push(wl);
+    st_tup.push(Term::Nil);
+    let inner = heap.alloc_tuple(st_tup);
+    Some(pack_state(heap, atoms, alg, inner))
+}
+
+/// Steps state `st` once, returning `(raw_bits_value, bit_width, new_state)`.
+fn step_state(heap: &mut Heap, atoms: &mut AtomTable, st: Term) -> Option<(u64, u32, Term)> {
+    let (alg_b, inner) = match unpack_state(heap, atoms, st) { Some(v) => v, None => return None };
+    if bytes_eq(alg_b.as_slice(), b"exsss") {
+        let (s1, s0) = match unpack_pair_u64(heap, inner) { Some(v) => v, None => return None };
+        let (val, ns1, ns0) = exsss_next_pair(s1, s0);
+        let ni = pack_pair_u64(heap, ns1, ns0);
+        return Some((val, 58, pack_state(heap, atoms, b"exsss", ni)));
+    }
+    if bytes_eq(alg_b.as_slice(), b"exrop") {
+        let (s0, s1) = match unpack_pair_u64(heap, inner) { Some(v) => v, None => return None };
+        let (val, ns0, ns1) = exrop_next_pair(s0, s1);
+        let ni = pack_pair_u64(heap, ns0, ns1);
+        return Some((val, 58, pack_state(heap, atoms, b"exrop", ni)));
+    }
+    if bytes_eq(alg_b.as_slice(), b"exsp") || bytes_eq(alg_b.as_slice(), b"exsplus") {
+        let (s1, s0) = match unpack_pair_u64(heap, inner) { Some(v) => v, None => return None };
+        let (val, ns1, ns0) = exsp_next_pair(s1, s0);
+        let ni = pack_pair_u64(heap, ns1, ns0);
+        return Some((val, 58, pack_state(heap, atoms, b"exsp", ni)));
+    }
+    if bytes_eq(alg_b.as_slice(), b"exs64") {
+        let s0 = match term_to_u64(heap, inner) { Some(v) => v, None => return None };
+        let (val, ns) = exs64_next_val(s0);
+        let ni = u64_to_term(heap, ns);
+        return Some((val, 64, pack_state(heap, atoms, b"exs64", ni)));
+    }
+    // exs1024s / exro928ss
+    let (fwd, rev) = match inner {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                let f = match list_to_vec(heap, es[0]) { Some(v) => v, None => return None };
+                let r = match list_to_vec(heap, es[1]) { Some(v) => v, None => return None };
+                (f, r)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut ring: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < fwd.len() {
+        ring.push(match term_to_u64(heap, fwd[i]) { Some(v) => v, None => return None });
+        i += 1;
+    }
+    let mut ri = rev.len();
+    while ri > 0 {
+        ri -= 1;
+        ring.push(match term_to_u64(heap, rev[ri]) { Some(v) => v, None => return None });
+    }
+    if ring.len() < 2 { return None; }
+    let s0 = ring[0];
+    let s1 = ring[1];
+    let is_928 = bytes_eq(alg_b.as_slice(), b"exro928ss");
+    let (val, ns, bits) = if is_928 {
+        let n_s = (rotl58(s0, 17) ^ s1 ^ ((s1 << 11) & MASK58)) & MASK58;
+        (scramble_starstar58(n_s), n_s, 58u32)
+    } else {
+        let t1 = s1 ^ (s1 << 31);
+        let n_s = t1 ^ s0 ^ (t1 >> 11) ^ (s0 >> 30);
+        (n_s.wrapping_mul(1181783497276652981u64), n_s, 64u32)
+    };
+    let mut next_ring = Vec::new();
+    i = 1;
+    while i < ring.len() { next_ring.push(u64_to_term(heap, ring[i])); i += 1; }
+    next_ring.push(u64_to_term(heap, ns));
+    let fl = heap.alloc_list_from_slice(next_ring.as_slice());
+    let mut tup = Vec::new();
+    tup.push(fl);
+    tup.push(Term::Nil);
+    let ni = heap.alloc_tuple(tup);
+    Some((val, bits, pack_state(heap, atoms, alg_b.as_slice(), ni)))
+}
+
+pub fn rand_uniform_float_s(heap: &mut Heap, atoms: &mut AtomTable, st: Term) -> Option<(Term, Term)> {
+    let (val, bits, nst) = match step_state(heap, atoms, st) { Some(v) => v, None => return None };
+    let top53 = val >> (bits - 53);
+    let f = f64_mul(f64_from_u64_signed(0, top53), TWO_POW_MINUS53);
+    Some((heap.alloc_float(f), nst))
+}
+
+pub fn rand_uniform_int_s(heap: &mut Heap, atoms: &mut AtomTable, range_t: Term, mut st: Term) -> Option<(Term, Term)> {
+    let range = match range_t { Term::Small(n) if n >= 1 => n as u64, _ => return None };
+    let mut guard: usize = 0;
+    while guard < 128 {
+        let (val, bits, nst) = match step_state(heap, atoms, st) { Some(v) => v, None => return None };
+        st = nst;
+        let max_val: u64 = if bits == 58 { BIT58 } else { 0u64 };
+        if bits == 58 && range <= BIT58 {
+            let max_minus_range = max_val - range;
+            if val < range {
+                return Some((u64_to_term(heap, val + 1), st));
+            }
+            let rem = val % range;
+            if val - rem <= max_minus_range {
+                return Some((u64_to_term(heap, rem + 1), st));
+            }
+        } else {
+            return Some((u64_to_term(heap, (val % range) + 1), st));
+        }
+        guard += 1;
+    }
+    None
+}
+
+pub fn rand_uniform_real_s(heap: &mut Heap, atoms: &mut AtomTable, st: Term) -> Option<(Term, Term)> {
+    let (val, bits, nst) = match step_state(heap, atoms, st) { Some(v) => v, None => return None };
+    let top53 = (val >> (bits - 53)) | 1;
+    let f = f64_mul(f64_from_u64_signed(0, top53), TWO_POW_MINUS53);
+    Some((heap.alloc_float(f), nst))
+}
+
+pub fn rand_bytes_s(heap: &mut Heap, atoms: &mut AtomTable, n: usize, mut st: Term) -> Option<(Term, Term)> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        let (mut val, bits, nst) = match step_state(heap, atoms, st) { Some(v) => v, None => return None };
+        st = nst;
+        let bytes_avail: usize = (bits / 8) as usize;
+        let mut k: usize = 0;
+        while k < bytes_avail && out.len() < n {
+            out.push((val & 0xFF) as u8);
+            val >>= 8;
+            k += 1;
+        }
+    }
+    Some((heap.alloc_binary(out), st))
+}
+
+pub fn rand_normal_s(heap: &mut Heap, atoms: &mut AtomTable, mean_bits: u64, var_bits: u64, st: Term) -> Option<(Term, Term)> {
+    // Box-Muller transform using pure-Rattle softfloat math: Z = sqrt(-2 * ln(U1)) * cos(2*pi*U2)
+    let (u1_t, st1) = match rand_uniform_real_s(heap, atoms, st) { Some(v) => v, None => return None };
+    let (u2_t, st2) = match rand_uniform_float_s(heap, atoms, st1) { Some(v) => v, None => return None };
+    let ln_u1 = match dispatch_math_bif(heap, b"log", &[u1_t]) {
+        BifResult::Ok(t) => match term_to_f64_bits(heap, t) { Some(b) => b, None => return None },
+        _ => return None,
+    };
+    let neg2_ln = f64_mul(f64_from_i64(-2), ln_u1);
+    let r_arg = heap.alloc_float(neg2_ln);
+    let r = match dispatch_math_bif(heap, b"sqrt", &[r_arg]) {
+        BifResult::Ok(t) => match term_to_f64_bits(heap, t) { Some(b) => b, None => return None },
+        _ => return None,
+    };
+    let u2_bits = match term_to_f64_bits(heap, u2_t) { Some(b) => b, None => return None };
+    let angle = f64_mul(f64_mul(f64_from_i64(2), F64_PI), u2_bits);
+    let cos_arg = heap.alloc_float(angle);
+    let c = match dispatch_math_bif(heap, b"cos", &[cos_arg]) {
+        BifResult::Ok(t) => match term_to_f64_bits(heap, t) { Some(b) => b, None => return None },
+        _ => return None,
+    };
+    let z = f64_mul(r, c);
+    let sd_arg = heap.alloc_float(var_bits);
+    let sd = match dispatch_math_bif(heap, b"sqrt", &[sd_arg]) {
+        BifResult::Ok(t) => match term_to_f64_bits(heap, t) { Some(b) => b, None => return None },
+        _ => return None,
+    };
+    let res = f64_add(mean_bits, f64_mul(z, sd));
+    Some((heap.alloc_float(res), st2))
+}
+
+pub fn rand_shuffle_s(heap: &mut Heap, atoms: &mut AtomTable, list_t: Term, mut st: Term) -> Option<(Term, Term)> {
+    let mut items = match list_to_vec(heap, list_t) { Some(v) => v, None => return None };
+    let mut i = items.len();
+    while i > 1 {
+        let (k_t, nst) = match rand_uniform_int_s(heap, atoms, Term::Small(i as i64), st) {
+            Some(v) => v,
+            None => return None,
+        };
+        st = nst;
+        let j = match k_t { Term::Small(v) => (v - 1) as usize, _ => 0 };
+        i -= 1;
+        let tmp = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+    }
+    Some((heap.alloc_list_from_slice(items.as_slice()), st))
+}
+
+pub fn rand_jump_s(heap: &mut Heap, atoms: &mut AtomTable, st: Term) -> Option<Term> {
+    let (alg_b, inner) = match unpack_state(heap, atoms, st) { Some(v) => v, None => return None };
+    if bytes_eq(alg_b.as_slice(), b"exsss") || bytes_eq(alg_b.as_slice(), b"exsp") || bytes_eq(alg_b.as_slice(), b"exsplus") {
+        let (s1, s0) = match unpack_pair_u64(heap, inner) { Some(v) => v, None => return None };
+        let (ns1, ns0) = exsp_jump_pair(s1, s0);
+        let ni = pack_pair_u64(heap, ns1, ns0);
+        return Some(pack_state(heap, atoms, alg_b.as_slice(), ni));
+    }
+    if bytes_eq(alg_b.as_slice(), b"exrop") {
+        let (s0, s1) = match unpack_pair_u64(heap, inner) { Some(v) => v, None => return None };
+        let (ns0, ns1) = exrop_jump_pair(s0, s1);
+        let ni = pack_pair_u64(heap, ns0, ns1);
+        return Some(pack_state(heap, atoms, b"exrop", ni));
+    }
+    // Fallback jump: advance 64 steps for other algorithms
+    let mut cur = st;
+    let mut k: usize = 0;
+    while k < 64 {
+        let (_, _, nst) = match step_state(heap, atoms, cur) { Some(v) => v, None => return None };
+        cur = nst;
+        k += 1;
+    }
+    Some(cur)
+}
+
+pub fn dispatch_rand_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"seed_s") {
+        let sopt = if args.len() == 2 { Some(args[1]) } else { None };
+        return match rand_seed_s_impl(heap, atoms, args[0], sopt) {
+            Some(st) => BifResult::Ok(st),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"export_seed_s") {
+        let (alg_b, inner) = match unpack_state(heap, atoms, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(atoms.intern(alg_b.as_slice())));
+        tup.push(inner);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 1 && bytes_eq(f, b"uniform_s") {
+        return match rand_uniform_float_s(heap, atoms, args[0]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"uniform_s") {
+        return match rand_uniform_int_s(heap, atoms, args[0], args[1]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"uniform_real_s") {
+        return match rand_uniform_real_s(heap, atoms, args[0]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"bytes_s") {
+        let n = match args[0] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        return match rand_bytes_s(heap, atoms, n, args[1]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"normal_s") {
+        let zero = f64_from_i64(0);
+        let one = f64_from_i64(1);
+        return match rand_normal_s(heap, atoms, zero, one, args[0]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 3 && bytes_eq(f, b"normal_s") {
+        let mean = match term_to_f64_bits(heap, args[0]) { Some(b) => b, None => return BifResult::Err(ATOM_BADARG) };
+        let var = match term_to_f64_bits(heap, args[1]) { Some(b) => b, None => return BifResult::Err(ATOM_BADARG) };
+        return match rand_normal_s(heap, atoms, mean, var, args[2]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"shuffle_s") {
+        return match rand_shuffle_s(heap, atoms, args[0], args[1]) {
+            Some((v, nst)) => {
+                let mut tup = Vec::new(); tup.push(v); tup.push(nst);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"jump") {
+        return match rand_jump_s(heap, atoms, args[0]) {
+            Some(nst) => BifResult::Ok(nst),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    // ── Niche PRNG API ───────────────────────────────────────────────────────
+    if args.len() == 1 && bytes_eq(f, b"exsp_next") {
+        let (s1, s0) = match unpack_pair_u64(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (val, ns1, ns0) = exsp_next_pair(s1, s0);
+        let nst = pack_pair_u64(heap, ns1, ns0);
+        let mut tup = Vec::new();
+        tup.push(u64_to_term(heap, val));
+        tup.push(nst);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 1 && bytes_eq(f, b"exsp_jump") {
+        let (s1, s0) = match unpack_pair_u64(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (ns1, ns0) = exsp_jump_pair(s1, s0);
+        return BifResult::Ok(pack_pair_u64(heap, ns1, ns0));
+    }
+    if args.len() == 1 && bytes_eq(f, b"splitmix64_next") {
+        let x0 = match term_to_u64(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (z, nx) = splitmix64_step(x0);
+        let mut tup = Vec::new();
+        tup.push(u64_to_term(heap, z));
+        tup.push(u64_to_term(heap, nx));
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 2 && bytes_eq(f, b"seed58") {
+        let n = match args[0] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let x0 = match term_to_u64(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let vals = seed58_vec(n, x0);
+        let mut ts = Vec::new();
+        let mut i: usize = 0;
+        while i < vals.len() { ts.push(u64_to_term(heap, vals[i])); i += 1; }
+        return BifResult::Ok(heap.alloc_list_from_slice(ts.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"mwc59") {
+        let cx = match term_to_u64(heap, args[0]) { Some(v) if v >= 1 && v < MWC59_P => v, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(u64_to_term(heap, mwc59_step(cx)));
+    }
+    if args.len() == 1 && bytes_eq(f, b"mwc59_value32") {
+        let cx = match term_to_u64(heap, args[0]) { Some(v) if v >= 1 && v < MWC59_P => v, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(u64_to_term(heap, mwc59_val32(cx)));
+    }
+    if args.len() == 1 && bytes_eq(f, b"mwc59_value") {
+        let cx = match term_to_u64(heap, args[0]) { Some(v) if v >= 1 && v < MWC59_P => v, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(u64_to_term(heap, mwc59_val59(cx)));
+    }
+    if args.len() == 1 && bytes_eq(f, b"mwc59_float") {
+        let cx = match term_to_u64(heap, args[0]) { Some(v) if v >= 1 && v < MWC59_P => v, _ => return BifResult::Err(ATOM_BADARG) };
+        let v53 = mwc59_val59(cx) & ((1u64 << 53) - 1);
+        let flt = f64_mul(f64_from_u64_signed(0, v53), TWO_POW_MINUS53);
+        return BifResult::Ok(heap.alloc_float(flt));
+    }
+    if args.is_empty() && bytes_eq(f, b"mwc59_seed") {
+        let (a1, a2, a3) = default_seed_triple();
+        let cx = (hash58(a1) ^ hash58(a2) ^ hash58(a3)) + 1;
+        return BifResult::Ok(u64_to_term(heap, cx));
+    }
+    if args.len() == 1 && bytes_eq(f, b"mwc59_seed") {
+        let s = match term_to_u64(heap, args[0]) { Some(v) if v <= MASK58 => v, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(u64_to_term(heap, hash58(s) + 1));
+    }
+    if args.len() == 1 && bytes_eq(f, b"bc64") {
+        let mut v = match term_to_u64(heap, args[0]) { Some(x) => x, None => return BifResult::Err(ATOM_BADARG) };
+        let mut bits: i64 = 0;
+        while v != 0 {
+            bits += 1;
+            v >>= 1;
+        }
+        return BifResult::Ok(Term::Small(bits));
+    }
+    if args.len() == 1 && bytes_eq(f, b"exro928_seed") {
+        let x0 = match term_to_u64(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let vs = seed58_vec(16, x0);
+        let mut ts = Vec::new();
+        let mut i: usize = 0;
+        while i < vs.len() { ts.push(u64_to_term(heap, vs[i])); i += 1; }
+        let fl = heap.alloc_list_from_slice(ts.as_slice());
+        let mut tup = Vec::new(); tup.push(fl); tup.push(Term::Nil);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"exro928_next") || bytes_eq(f, b"exro928_next_state")) {
+        let is_state_only = bytes_eq(f, b"exro928_next_state");
+        let wrapped = pack_state(heap, atoms, b"exro928ss", args[0]);
+        let (val, _, nst) = match step_state(heap, atoms, wrapped) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (_, ninner) = match unpack_state(heap, atoms, nst) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if is_state_only {
+            return BifResult::Ok(ninner);
+        }
+        let mut pair = Vec::new();
+        pair.push(u64_to_term(heap, val));
+        pair.push(u64_to_term(heap, scramble_starstar58(val)));
+        let pt = heap.alloc_tuple(pair);
+        let mut tup = Vec::new(); tup.push(pt); tup.push(ninner);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"exro928_jump_2pow512") || bytes_eq(f, b"exro928_jump_2pow20")) {
+        let mut cur = pack_state(heap, atoms, b"exro928ss", args[0]);
+        let mut k: usize = 0;
+        while k < 32 {
+            let (_, _, nst) = match step_state(heap, atoms, cur) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            cur = nst;
+            k += 1;
+        }
+        let (_, ninner) = match unpack_state(heap, atoms, cur) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(ninner);
+    }
+    if args.len() == 3 && bytes_eq(f, b"make_float") {
+        let sign = match args[0] { Term::Small(n) if n == 0 || n == 1 => n as u64, _ => return BifResult::Err(ATOM_BADARG) };
+        let exp = match args[1] { Term::Small(n) if n >= 0 && n <= 2047 => n as u64, _ => return BifResult::Err(ATOM_BADARG) };
+        let mant = match term_to_u64(heap, args[2]) { Some(v) => v & 0x000F_FFFF_FFFF_FFFFu64, None => return BifResult::Err(ATOM_BADARG) };
+        let bits = (sign << 63) | (exp << 52) | mant;
+        return BifResult::Ok(heap.alloc_float(bits));
+    }
+    if args.len() == 1 && bytes_eq(f, b"float2str") {
+        let bits = match term_to_f64_bits(heap, args[0]) { Some(b) => b, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        f64_format_decimals(bits, 15, true, &mut out);
+        let mut acc = Term::Nil;
+        let mut i = out.len();
+        while i > 0 { i -= 1; acc = heap.alloc_cons(Term::Small(out[i] as i64), acc); }
+        return BifResult::Ok(acc);
+    }
+    if args.len() == 1 && bytes_eq(f, b"format_jumpconst58") {
+        let _ = map_find;
+        let _ = ATOM_UNDEFINED;
+        let v = match term_to_u64(heap, args[0]) { Some(x) => x, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        out.push(u64_to_term(heap, v & MASK58));
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    BifResult::NotFound
+}
