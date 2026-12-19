@@ -87,6 +87,8 @@ pub struct Process {
     pub current_mfa: StackTraceEntry,
     pub group_leader: u64,
     pub seq_trace_token: Term,
+    pub beh_state: Vec<Term>,
+    pub trap_state: Vec<Term>,
 }
 
 impl Process {
@@ -130,6 +132,8 @@ impl Process {
             current_mfa: StackTraceEntry { mod_atom: 0, fun_atom: 0, arity: 0 },
             group_leader: 1,
             seq_trace_token: Term::Nil,
+            beh_state: Vec::new(),
+            trap_state: Vec::new(),
         }
     }
 
@@ -228,6 +232,8 @@ impl Process {
         let y_count = self.y_stack.len();
         let m_count = self.mailbox.messages.len();
         let d_count = self.dict.len();
+        let b_count = self.beh_state.len();
+        let t_count = self.trap_state.len();
 
         let mut i: usize = 0;
         while i < x_count { roots.push(self.x_regs[i]); i += 1; }
@@ -241,6 +247,10 @@ impl Process {
             roots.push(self.dict[i].1);
             i += 1;
         }
+        i = 0;
+        while i < b_count { roots.push(self.beh_state[i]); i += 1; }
+        i = 0;
+        while i < t_count { roots.push(self.trap_state[i]); i += 1; }
         roots.push(self.exit_reason);
         roots.push(self.exc_reason);
         roots.push(self.seq_trace_token);
@@ -261,6 +271,10 @@ impl Process {
             self.dict[i].1 = roots[k]; k += 1;
             i += 1;
         }
+        i = 0;
+        while i < b_count { self.beh_state[i] = roots[k]; k += 1; i += 1; }
+        i = 0;
+        while i < t_count { self.trap_state[i] = roots[k]; k += 1; i += 1; }
         self.exit_reason = roots[k]; k += 1;
         self.exc_reason = roots[k]; k += 1;
         self.seq_trace_token = roots[k];

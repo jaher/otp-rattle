@@ -8,6 +8,7 @@
 #![targets("x86_64-linux")]
 
 mod atom;
+mod beh_w5d1;
 mod bifs_data;
 mod bifs_extra;
 mod bifs_math;
@@ -57,6 +58,7 @@ mod stdlib_w5a;
 mod stdlib_w5b;
 mod stdlib_w5c1;
 mod stdlib_w5c2;
+mod stdlib_w5d1;
 mod stdlib_w5e;
 mod sys_bifs;
 mod term;
