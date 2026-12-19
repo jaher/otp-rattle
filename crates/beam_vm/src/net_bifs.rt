@@ -26,8 +26,18 @@ use crate::atom::{
 use crate::bifs_data::{collect_iolist, list_to_vec};
 use crate::bifs_math::BifResult;
 use crate::heap::{Heap, HeapObj, Term};
-use crate::host_io::{HostIo, LoopTcpListener, LoopTcpStream, LoopUdpPacket, LoopUdpSock};
+use crate::host_io::{HostIo, LoopTcpListener, LoopTcpStream, LoopUdpSock};
+use crate::host_net::{
+    AF_INET, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_STREAM, errno_to_atom_bytes, make_sockaddr_in,
+    set_nonblocking, set_reuseaddr, set_tcp_nodelay, sock_getsockname,
+};
 use crate::term::map_put_sorted;
+
+#[derive(Drop)]
+pub struct LoopUdpPacket {
+    pub src_port: u16,
+    pub data: Vec<u8>,
+}
 
 fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
     let mut acc = Term::Nil;
@@ -670,25 +680,33 @@ impl NetIo {
             return BifResult::Ok(Term::Atom(ATOM_TRUE));
         }
         if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"open") {
-            // prim_inet:open(Protocol, Family, Type [, Opts])
+            // prim_inet:open(Protocol, Family, Type [, Opts]) -> real host Linux BSD socket!
             let is_udp = match args[0] {
                 Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"udp"),
                 _ => false,
             };
+            let stype = if is_udp { SOCK_DGRAM } else { SOCK_STREAM };
+            let fd = linux::socket(AF_INET, stype | SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                return BifResult::Ok(err_tuple(heap, atoms, errno_to_atom_bytes(fd)));
+            }
+            let ufd = fd as u32;
+            set_reuseaddr(ufd);
             let id = host_io.next_id;
             host_io.next_id += 1;
             if is_udp {
+                let _ = set_nonblocking(ufd, true);
                 host_io.udp_socks.push(LoopUdpSock {
                     id,
+                    fd: ufd,
                     alive: true,
                     port: 0,
                     binary_mode: true,
-                    rx_queue: Vec::new(),
                 });
             } else {
                 host_io.tcp_streams.push(LoopTcpStream {
                     id,
-                    peer_id: 0,
+                    fd: ufd,
                     alive: true,
                     local_port: 0,
                     binary_mode: true,
@@ -700,15 +718,15 @@ impl NetIo {
         if args.len() == 3 && bytes_eq(f, b"bind") {
             // prim_inet:bind(S, IP, Port)
             let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
-            let req = match args[2] { Term::Small(p) if p >= 0 => p as u16, _ => 0 };
-            let port = if req != 0 { req } else {
-                let p = host_io.next_ephemeral_port;
-                host_io.next_ephemeral_port = if p >= 60000 { 40000 } else { p + 1 };
-                p
-            };
+            let req = match args[2] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => 0 };
+            let sa = make_sockaddr_in([127, 0, 0, 1], req);
             let mut i: usize = 0;
             while i < host_io.udp_socks.len() {
                 if host_io.udp_socks[i].alive && host_io.udp_socks[i].id == id {
+                    let fd = host_io.udp_socks[i].fd;
+                    let brc = linux::bind(fd, Some(&sa), 16);
+                    if brc < 0 { return BifResult::Ok(err_tuple(heap, atoms, errno_to_atom_bytes(brc))); }
+                    let port = match sock_getsockname(fd) { Some((_, p)) => p, None => req };
                     host_io.udp_socks[i].port = port;
                     return BifResult::Ok(ok_tuple(heap, Term::Small(port as i64)));
                 }
@@ -717,6 +735,10 @@ impl NetIo {
             i = 0;
             while i < host_io.tcp_streams.len() {
                 if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
+                    let fd = host_io.tcp_streams[i].fd;
+                    let brc = linux::bind(fd, Some(&sa), 16);
+                    if brc < 0 { return BifResult::Ok(err_tuple(heap, atoms, errno_to_atom_bytes(brc))); }
+                    let port = match sock_getsockname(fd) { Some((_, p)) => p, None => req };
                     host_io.tcp_streams[i].local_port = port;
                     return BifResult::Ok(ok_tuple(heap, Term::Small(port as i64)));
                 }
@@ -726,11 +748,13 @@ impl NetIo {
         }
         if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"listen") {
             let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
+            let mut found_fd: Option<u32> = None;
             let mut port: u16 = 0;
             let mut bin_mode = true;
             let mut i: usize = 0;
             while i < host_io.tcp_streams.len() {
                 if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
+                    found_fd = Some(host_io.tcp_streams[i].fd);
                     port = host_io.tcp_streams[i].local_port;
                     bin_mode = host_io.tcp_streams[i].binary_mode;
                     host_io.tcp_streams[i].alive = false;
@@ -738,38 +762,28 @@ impl NetIo {
                 }
                 i += 1;
             }
-            if port == 0 {
-                port = host_io.next_ephemeral_port;
-                host_io.next_ephemeral_port = if port >= 60000 { 40000 } else { port + 1 };
+            let fd = match found_fd { Some(v) => v, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let lrc = linux::listen(fd, 64);
+            if lrc < 0 {
+                return BifResult::Ok(err_tuple(heap, atoms, errno_to_atom_bytes(lrc)));
             }
+            let _ = set_nonblocking(fd, true);
+            let actual_port = match sock_getsockname(fd) { Some((_, p)) => p, None => port };
             host_io.tcp_listeners.push(LoopTcpListener {
                 id,
+                fd,
                 alive: true,
-                port,
+                port: actual_port,
                 binary_mode: bin_mode,
-                pending_accepts: Vec::new(),
             });
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"connect") {
             // prim_inet:connect(S, IP, Port [, Timeout])
             let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
-            let target_port = match args[2] { Term::Small(p) if p >= 0 => p as u16, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
-            let mut li: Option<usize> = None;
-            let mut i: usize = 0;
-            while i < host_io.tcp_listeners.len() {
-                if host_io.tcp_listeners[i].alive && host_io.tcp_listeners[i].port == target_port {
-                    li = Some(i);
-                    break;
-                }
-                i += 1;
-            }
-            let lidx = match li { Some(idx) => idx, None => return BifResult::Ok(err_tuple(heap, atoms, b"econnrefused")) };
-            let sid = host_io.next_id;
-            host_io.next_id += 1;
-            let lbin = host_io.tcp_listeners[lidx].binary_mode;
+            let target_port = match args[2] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => return BifResult::Ok(err_tuple(heap, atoms, b"einval")) };
             let mut ci: Option<usize> = None;
-            i = 0;
+            let mut i: usize = 0;
             while i < host_io.tcp_streams.len() {
                 if host_io.tcp_streams[i].alive && host_io.tcp_streams[i].id == id {
                     ci = Some(i);
@@ -777,18 +791,18 @@ impl NetIo {
                 }
                 i += 1;
             }
-            if let Some(cidx) = ci {
-                host_io.tcp_streams[cidx].peer_id = sid;
+            let cidx = match ci { Some(v) => v, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
+            let fd = host_io.tcp_streams[cidx].fd;
+            let sa = make_sockaddr_in([127, 0, 0, 1], target_port);
+            let crc = linux::connect(fd, Some(&sa), 16);
+            if crc < 0 {
+                return BifResult::Ok(err_tuple(heap, atoms, errno_to_atom_bytes(crc)));
             }
-            host_io.tcp_streams.push(LoopTcpStream {
-                id: sid,
-                peer_id: id,
-                alive: true,
-                local_port: target_port,
-                binary_mode: lbin,
-                rx_buf: Vec::new(),
-            });
-            host_io.tcp_listeners[lidx].pending_accepts.push(sid);
+            set_tcp_nodelay(fd);
+            let _ = set_nonblocking(fd, true);
+            if let Some((_, lp)) = sock_getsockname(fd) {
+                host_io.tcp_streams[cidx].local_port = lp;
+            }
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"accept") {

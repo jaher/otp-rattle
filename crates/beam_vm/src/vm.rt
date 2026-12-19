@@ -33,10 +33,14 @@ use crate::bifs_math::{
 use crate::bs::slice_binary_bits;
 use crate::code_server::CodeServer;
 use crate::crypto_hash::{hmac_digest, md5_digest, sha1_digest, sha256_digest};
-use crate::etf::{decode_etf, encode_etf};
+use crate::dist_tcp::DistTcp;
+use crate::etf::{decode_etf, decode_etf_with_node, encode_etf, encode_etf_with_node};
 use crate::ets::{EtsManager, EtsType, run_ms_on_list_r};
 use crate::heap::{FunObj, HeapObj, Term};
 use crate::host_io::HostIo;
+use crate::host_net::{
+    host_getpid, host_getrandom, host_monotonic_ns, host_realtime_ns, host_sleep_ms,
+};
 use crate::loader::{BeamModule, Operand};
 use crate::net_bifs::{NetIo, dispatch_prim_net};
 use crate::process::{
@@ -89,6 +93,25 @@ pub struct TimerItem {
     pub active: bool,
 }
 
+#[derive(Copy, Clone)]
+pub struct OutgoingRemoteMon {
+    pub mon_ref: u64,
+    pub watcher_pid: u64,
+    pub target_node: AtomId,
+    pub target_is_reg: bool,
+    pub target_pid: u64,
+    pub target_reg: AtomId,
+    pub tag: Term,
+}
+
+#[derive(Copy, Clone)]
+pub struct IncomingRemoteMon {
+    pub mon_ref: u64,
+    pub req_pid: u64,
+    pub from_node: AtomId,
+    pub target_pid: u64,
+}
+
 #[derive(Drop)]
 pub struct BeamVm {
     pub atoms: AtomTable,
@@ -96,6 +119,8 @@ pub struct BeamVm {
     pub procs: Vec<Process>,
     pub run_queue: Vec<usize>,
     pub monitors: Vec<MonitorLink>,
+    pub out_remote_mons: Vec<OutgoingRemoteMon>,
+    pub in_remote_mons: Vec<IncomingRemoteMon>,
     pub registry: Vec<RegEntry>,
     pub ets: EtsManager,
     pub timers: Vec<TimerItem>,
@@ -104,6 +129,7 @@ pub struct BeamVm {
     pub pt_entries: Vec<(Term, Term)>,
     pub pt_heap: crate::heap::Heap,
     pub host_io: HostIo,
+    pub dist_tcp: DistTcp,
     pub zlib_mgr: ZlibManager,
     pub zstd: ZstdTable,
     pub trace_store: TraceStore,
@@ -119,6 +145,8 @@ pub struct BeamVm {
     pub next_pid: u64,
     pub next_ref: u64,
     pub ticks: u64,
+    pub real_clock_start_ms: i64,
+    pub logical_jump_ms: i64,
     pub unique_seq: i64,
     pub total_steps: u64,
     pub last_unhandled_op: u8,
@@ -137,12 +165,15 @@ impl BeamVm {
         let a_code_names = atoms.intern(b"code_names");
         let _ = ets.create_table(a_code_names, true, 0, EtsType::Set, 1);
         let a_nocookie = atoms.intern(b"nocookie");
+        let start_ms = host_monotonic_ns() / 1_000_000;
         BeamVm {
             atoms,
             code: CodeServer::new(),
             procs: Vec::new(),
             run_queue: Vec::new(),
             monitors: Vec::new(),
+            out_remote_mons: Vec::new(),
+            in_remote_mons: Vec::new(),
             registry: Vec::new(),
             ets,
             timers: Vec::new(),
@@ -151,6 +182,7 @@ impl BeamVm {
             pt_entries: Vec::new(),
             pt_heap: crate::heap::Heap::new(),
             host_io: HostIo::new(),
+            dist_tcp: DistTcp::new(),
             zlib_mgr: ZlibManager::new(),
             zstd: ZstdTable::new(),
             trace_store: TraceStore::new(),
@@ -166,6 +198,8 @@ impl BeamVm {
             next_pid: 1,
             next_ref: 1,
             ticks: 0,
+            real_clock_start_ms: start_ms,
+            logical_jump_ms: 0,
             unique_seq: 1,
             total_steps: 0,
             last_unhandled_op: 0,
@@ -173,6 +207,99 @@ impl BeamVm {
             last_unhandled_bif_fun: 0,
             last_unhandled_bif_arity: 0,
         }
+    }
+
+    pub fn init_distribution(&mut self, node_bytes: &[u8], cookie_bytes: Option<&[u8]>, port: u16) {
+        let mut full = crate::atom::copy_bytes(node_bytes);
+        let mut has_at = false;
+        let mut i: usize = 0;
+        while i < full.len() {
+            if full[i] == b'@' { has_at = true; break; }
+            i += 1;
+        }
+        if !has_at {
+            full.push(b'@');
+            let host = crate::net_bifs::read_host_hostname();
+            let mut j: usize = 0;
+            while j < host.len() { full.push(host[j]); j += 1; }
+        }
+        self.node_name = self.atoms.intern(full.as_slice());
+        if let Some(ck) = cookie_bytes {
+            self.cookie = self.atoms.intern(ck);
+        }
+        let ck_copy = crate::atom::copy_bytes(self.atoms.get_bytes(self.cookie));
+        let _ = self.dist_tcp.start_listener(full.as_slice(), port, ck_copy.as_slice());
+        let _ = self.net_io.ensure_vnode(self.node_name, self.cookie);
+        self.real_clock_start_ms = host_monotonic_ns() / 1_000_000;
+        self.ticks = 0;
+    }
+
+    fn sync_real_clock(&mut self) {
+        if self.dist_tcp.active {
+            let elapsed = host_monotonic_ns() / 1_000_000 - self.real_clock_start_ms;
+            if elapsed > 0 && (elapsed as u64) > self.ticks {
+                self.ticks = elapsed as u64;
+            }
+        }
+    }
+
+    fn vm_monotonic_ns(&self) -> i64 {
+        host_monotonic_ns() + self.logical_jump_ms * 1_000_000
+    }
+
+    fn all_connected_nodes(&mut self) -> Vec<AtomId> {
+        let mut out = self.net_io.connected_nodes(self.node_name);
+        let tcp_ns = self.dist_tcp.connected_nodes();
+        let mut i: usize = 0;
+        while i < tcp_ns.len() {
+            let aid = self.atoms.intern(tcp_ns[i].as_slice());
+            if aid != self.node_name {
+                let mut seen = false;
+                let mut j: usize = 0;
+                while j < out.len() {
+                    if out[j] == aid { seen = true; break; }
+                    j += 1;
+                }
+                if !seen { out.push(aid); }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn unit_from_ns(&self, ns: i64, unit_term: Option<Term>) -> i64 {
+        match unit_term {
+            None => ns,
+            Some(Term::Atom(a)) => {
+                let s = self.atoms.get_bytes(a);
+                if bytes_eq(s, b"second") || bytes_eq(s, b"seconds") { ns / 1_000_000_000 }
+                else if bytes_eq(s, b"millisecond") || bytes_eq(s, b"milli_seconds") { ns / 1_000_000 }
+                else if bytes_eq(s, b"microsecond") || bytes_eq(s, b"micro_seconds") { ns / 1_000 }
+                else { ns }
+            }
+            Some(Term::Small(hz)) if hz > 0 => (ns / 1_000_000) * hz / 1_000,
+            _ => ns,
+        }
+    }
+
+    fn civil_from_unix_secs(unix_secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+        let days = if unix_secs >= 0 { unix_secs / 86400 } else { (unix_secs - 86399) / 86400 };
+        let rem = unix_secs - days * 86400;
+        let hour = rem / 3600;
+        let min = (rem % 3600) / 60;
+        let sec = rem % 60;
+        // Howard Hinnant civil-from-days algorithm (exact UTC Gregorian date).
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        (year, m, d, hour, min, sec)
     }
 
     pub fn find_proc_idx(&self, pid: u64) -> Option<usize> {
@@ -271,20 +398,48 @@ impl BeamVm {
     }
 
     /// Runs the preemptive reduction-budget round-robin scheduler until `root_idx` exits
-    /// or `max_steps` instructions have executed. Returns `(completed, result_or_exit_reason)`.
+    /// or `max_steps` instructions have executed. Returns `true` if `root_idx` exited.
     pub fn run_until_proc_exits(&mut self, root_idx: usize, max_steps: u64) -> bool {
         let mut steps: u64 = 0;
+        let mut sched_iters: u64 = 0;
+        let mut idle_sleeps: u64 = 0;
         while steps < max_steps {
             match self.procs[root_idx].status {
                 ProcStatus::Exited => return true,
                 _ => {}
             }
+            sched_iters += 1;
+            if self.dist_tcp.active && (sched_iters & 15) == 0 {
+                self.sync_real_clock();
+                let _ = self.pump_dist_events();
+                let _ = self.wake_due_waiting();
+            }
             if self.run_queue.is_empty() {
-                // Advance logical clock to wake any waiting process with a deadline.
-                if !self.wake_next_waiting() {
-                    return false;
+                if self.dist_tcp.active {
+                    self.sync_real_clock();
+                    let woke_net = self.pump_dist_events();
+                    let woke_time = self.wake_due_waiting();
+                    if !woke_net && !woke_time && self.run_queue.is_empty() {
+                        idle_sleeps += 1;
+                        if idle_sleeps > 150000 {
+                            return false;
+                        }
+                        host_sleep_ms(2);
+                        self.sync_real_clock();
+                        continue;
+                    }
+                    idle_sleeps = 0;
+                } else {
+                    // Single-VM logical clock: jump directly to next waiting deadline.
+                    if !self.wake_next_waiting() {
+                        return false;
+                    }
                 }
             }
+            if self.run_queue.is_empty() {
+                continue;
+            }
+            idle_sleeps = 0;
             let pidx = self.run_queue.remove(0);
             match self.procs[pidx].status {
                 ProcStatus::Runnable => {}
@@ -309,6 +464,330 @@ impl BeamVm {
             }
         }
         false
+    }
+
+    fn wake_due_waiting(&mut self) -> bool {
+        let mut woke = self.fire_ready_timers();
+        let mut j: usize = 0;
+        while j < self.procs.len() {
+            match self.procs[j].status {
+                ProcStatus::Waiting => {
+                    if let Some(dl) = self.procs[j].wait_deadline {
+                        if dl <= self.ticks {
+                            self.procs[j].wait_deadline = None;
+                            if let Some(tpc) = self.procs[j].wait_timeout_pc {
+                                self.procs[j].pc = tpc;
+                                self.procs[j].wait_timeout_pc = None;
+                            }
+                            self.procs[j].status = ProcStatus::Runnable;
+                            self.run_queue.push(j);
+                            woke = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        woke
+    }
+
+    fn notify_node_up(&mut self, node_atom: AtomId) {
+        let mut i: usize = 0;
+        while i < self.node_monitors.len() {
+            let (wpid, target) = self.node_monitors[i];
+            if target == 0 || target == node_atom {
+                if let Some(wi) = self.find_proc_idx(wpid) {
+                    let alive = match self.procs[wi].status { ProcStatus::Exited => false, _ => true };
+                    if alive {
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(self.atoms.intern(b"nodeup")));
+                        tup.push(Term::Atom(node_atom));
+                        let msg = self.procs[wi].heap.alloc_tuple(tup);
+                        self.procs[wi].mailbox.enqueue(msg);
+                        if let ProcStatus::Waiting = self.procs[wi].status {
+                            self.procs[wi].status = ProcStatus::Runnable;
+                            self.procs[wi].wait_deadline = None;
+                            self.run_queue.push(wi);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn notify_node_down(&mut self, node_atom: AtomId) {
+        // 1. Fire {nodedown, Node} to monitor_node / monitor_nodes watchers.
+        let mut i: usize = 0;
+        while i < self.node_monitors.len() {
+            let (wpid, target) = self.node_monitors[i];
+            if target == 0 || target == node_atom {
+                if let Some(wi) = self.find_proc_idx(wpid) {
+                    let alive = match self.procs[wi].status { ProcStatus::Exited => false, _ => true };
+                    if alive {
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(self.atoms.intern(b"nodedown")));
+                        tup.push(Term::Atom(node_atom));
+                        let msg = self.procs[wi].heap.alloc_tuple(tup);
+                        self.procs[wi].mailbox.enqueue(msg);
+                        if let ProcStatus::Waiting = self.procs[wi].status {
+                            self.procs[wi].status = ProcStatus::Runnable;
+                            self.procs[wi].wait_deadline = None;
+                            self.run_queue.push(wi);
+                        }
+                    }
+                }
+                if target == node_atom {
+                    let _ = self.node_monitors.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        // 2. Fire {'DOWN', Ref, process, Target, noconnection} for all outgoing monitors on `node_atom`.
+        let a_noconn = self.atoms.intern(b"noconnection");
+        let mut mi: usize = 0;
+        while mi < self.out_remote_mons.len() {
+            if self.out_remote_mons[mi].target_node == node_atom {
+                let m = self.out_remote_mons.remove(mi);
+                if let Some(wi) = self.find_proc_idx(m.watcher_pid) {
+                    let alive = match self.procs[wi].status { ProcStatus::Exited => false, _ => true };
+                    if alive {
+                        let target_t = if m.target_is_reg {
+                            let mut pt = Vec::new();
+                            pt.push(Term::Atom(m.target_reg));
+                            pt.push(Term::Atom(m.target_node));
+                            self.procs[wi].heap.alloc_tuple(pt)
+                        } else {
+                            Term::Pid(m.target_pid)
+                        };
+                        let mut tup = Vec::new();
+                        tup.push(m.tag);
+                        tup.push(Term::Ref(m.mon_ref));
+                        tup.push(Term::Atom(ATOM_PROCESS));
+                        tup.push(target_t);
+                        tup.push(Term::Atom(a_noconn));
+                        let down = self.procs[wi].heap.alloc_tuple(tup);
+                        self.procs[wi].mailbox.enqueue(down);
+                        if let ProcStatus::Waiting = self.procs[wi].status {
+                            self.procs[wi].status = ProcStatus::Runnable;
+                            self.procs[wi].wait_deadline = None;
+                            self.run_queue.push(wi);
+                        }
+                    }
+                }
+            } else {
+                mi += 1;
+            }
+        }
+    }
+
+    fn pump_dist_events(&mut self) -> bool {
+        if !self.dist_tcp.active {
+            return false;
+        }
+        let events = self.dist_tcp.poll_events();
+        if events.is_empty() {
+            return false;
+        }
+        let mut woke = false;
+        let mut ei: usize = 0;
+        while ei < events.len() {
+            let kind = events[ei].kind;
+            if kind == 1 {
+                // NodeUp
+                let na = self.atoms.intern(events[ei].from_node.as_slice());
+                self.notify_node_up(na);
+                woke = true;
+            } else if kind == 2 {
+                // NodeDown
+                let na = self.atoms.intern(events[ei].from_node.as_slice());
+                self.notify_node_down(na);
+                woke = true;
+            } else if kind == 3 {
+                // RegSend
+                let rname = self.atoms.intern(events[ei].reg_name.as_slice());
+                let mut found_pid: Option<u64> = None;
+                let mut ri: usize = 0;
+                while ri < self.registry.len() {
+                    if self.registry[ri].name == rname { found_pid = Some(self.registry[ri].pid); break; }
+                    ri += 1;
+                }
+                if let Some(dp) = found_pid {
+                    if let Some(di) = self.find_proc_idx(dp) {
+                        let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                        if alive {
+                            if let Some(dec) = decode_etf_with_node(
+                                events[ei].payload.as_slice(),
+                                &mut self.procs[di].heap,
+                                &mut self.atoms,
+                                self.node_name,
+                            ) {
+                                self.procs[di].mailbox.enqueue(dec);
+                                if let ProcStatus::Waiting = self.procs[di].status {
+                                    self.procs[di].status = ProcStatus::Runnable;
+                                    self.procs[di].wait_deadline = None;
+                                    self.run_queue.push(di);
+                                    woke = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if kind == 4 {
+                // PidSend
+                let dp = events[ei].target_pid & 0xFFFF_FFFF;
+                if let Some(di) = self.find_proc_idx(dp) {
+                    let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                    if alive {
+                        if let Some(dec) = decode_etf_with_node(
+                            events[ei].payload.as_slice(),
+                            &mut self.procs[di].heap,
+                            &mut self.atoms,
+                            self.node_name,
+                        ) {
+                            self.procs[di].mailbox.enqueue(dec);
+                            if let ProcStatus::Waiting = self.procs[di].status {
+                                self.procs[di].status = ProcStatus::Runnable;
+                                self.procs[di].wait_deadline = None;
+                                self.run_queue.push(di);
+                                woke = true;
+                            }
+                        }
+                    }
+                }
+            } else if kind == 5 {
+                // MonitorReq from remote node
+                let target_pid = if events[ei].target_is_reg {
+                    let rname = self.atoms.intern(events[ei].reg_name.as_slice());
+                    let mut fp: Option<u64> = None;
+                    let mut ri: usize = 0;
+                    while ri < self.registry.len() {
+                        if self.registry[ri].name == rname { fp = Some(self.registry[ri].pid); break; }
+                        ri += 1;
+                    }
+                    fp
+                } else {
+                    Some(events[ei].target_pid & 0xFFFF_FFFF)
+                };
+                let alive_pid = match target_pid {
+                    Some(tp) => match self.find_proc_idx(tp) {
+                        Some(ti) => match self.procs[ti].status {
+                            ProcStatus::Exited => None,
+                            _ => Some(tp),
+                        },
+                        None => None,
+                    },
+                    None => None,
+                };
+                let from_atom = self.atoms.intern(events[ei].from_node.as_slice());
+                match alive_pid {
+                    Some(tp) => {
+                        self.in_remote_mons.push(IncomingRemoteMon {
+                            mon_ref: events[ei].mon_ref,
+                            req_pid: events[ei].req_pid,
+                            from_node: from_atom,
+                            target_pid: tp,
+                        });
+                    }
+                    None => {
+                        let empty_heap = crate::heap::Heap::new();
+                        let reason_wire = encode_etf_with_node(
+                            Term::Atom(ATOM_NOPROC),
+                            &empty_heap,
+                            &self.atoms,
+                            self.node_name,
+                        );
+                        let _ = self.dist_tcp.send_down_notify(
+                            events[ei].from_node.as_slice(),
+                            events[ei].mon_ref,
+                            events[ei].req_pid,
+                            reason_wire.as_slice(),
+                        );
+                    }
+                }
+            } else if kind == 6 {
+                // DownNotify from remote node
+                let mref = events[ei].mon_ref;
+                let mut mi: usize = 0;
+                while mi < self.out_remote_mons.len() {
+                    if self.out_remote_mons[mi].mon_ref == mref {
+                        let m = self.out_remote_mons.remove(mi);
+                        if let Some(wi) = self.find_proc_idx(m.watcher_pid) {
+                            let alive = match self.procs[wi].status { ProcStatus::Exited => false, _ => true };
+                            if alive {
+                                let reason_t = match decode_etf_with_node(
+                                    events[ei].payload.as_slice(),
+                                    &mut self.procs[wi].heap,
+                                    &mut self.atoms,
+                                    self.node_name,
+                                ) {
+                                    Some(t) => t,
+                                    None => Term::Atom(ATOM_NOPROC),
+                                };
+                                let target_t = if m.target_is_reg {
+                                    let mut pt = Vec::new();
+                                    pt.push(Term::Atom(m.target_reg));
+                                    pt.push(Term::Atom(m.target_node));
+                                    self.procs[wi].heap.alloc_tuple(pt)
+                                } else {
+                                    Term::Pid(m.target_pid)
+                                };
+                                let mut tup = Vec::new();
+                                tup.push(m.tag);
+                                tup.push(Term::Ref(m.mon_ref));
+                                tup.push(Term::Atom(ATOM_PROCESS));
+                                tup.push(target_t);
+                                tup.push(reason_t);
+                                let down = self.procs[wi].heap.alloc_tuple(tup);
+                                self.procs[wi].mailbox.enqueue(down);
+                                if let ProcStatus::Waiting = self.procs[wi].status {
+                                    self.procs[wi].status = ProcStatus::Runnable;
+                                    self.procs[wi].wait_deadline = None;
+                                    self.run_queue.push(wi);
+                                    woke = true;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    mi += 1;
+                }
+            } else if kind == 7 {
+                // AliasSend from remote node (enables cross-VM gen_server/gen_statem replies!)
+                let aref = events[ei].mon_ref & 0xFFFF_FFFF;
+                let mut owner_pid: Option<u64> = None;
+                let mut ai: usize = 0;
+                while ai < self.aliases.len() {
+                    if self.aliases[ai].0 == aref { owner_pid = Some(self.aliases[ai].1); break; }
+                    ai += 1;
+                }
+                if let Some(dp) = owner_pid {
+                    if let Some(di) = self.find_proc_idx(dp) {
+                        let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                        if alive {
+                            if let Some(dec) = decode_etf_with_node(
+                                events[ei].payload.as_slice(),
+                                &mut self.procs[di].heap,
+                                &mut self.atoms,
+                                self.node_name,
+                            ) {
+                                self.procs[di].mailbox.enqueue(dec);
+                                if let ProcStatus::Waiting = self.procs[di].status {
+                                    self.procs[di].status = ProcStatus::Runnable;
+                                    self.procs[di].wait_deadline = None;
+                                    self.run_queue.push(di);
+                                    woke = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ei += 1;
+        }
+        woke
     }
 
     fn fire_ready_timers(&mut self) -> bool {
@@ -380,6 +859,7 @@ impl BeamVm {
         }
         let target = match best { Some(t) => t, None => return false };
         if target > self.ticks {
+            self.logical_jump_ms += (target - self.ticks) as i64;
             self.ticks = target;
         }
         let mut woke = self.fire_ready_timers();
@@ -486,6 +966,29 @@ impl BeamVm {
                 }
             } else {
                 mi += 1;
+            }
+        }
+
+        // Fire all incoming remote monitors watching `pid`.
+        let mut rmi: usize = 0;
+        while rmi < self.in_remote_mons.len() {
+            if self.in_remote_mons[rmi].target_pid == pid {
+                let rm = self.in_remote_mons.remove(rmi);
+                let reason_wire = encode_etf_with_node(
+                    prop_reason,
+                    &self.procs[pidx].heap,
+                    &self.atoms,
+                    self.node_name,
+                );
+                let peer_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(rm.from_node));
+                let _ = self.dist_tcp.send_down_notify(
+                    peer_bytes.as_slice(),
+                    rm.mon_ref,
+                    rm.req_pid,
+                    reason_wire.as_slice(),
+                );
+            } else {
+                rmi += 1;
             }
         }
 
@@ -1037,18 +1540,15 @@ impl BeamVm {
         if bytes_eq(m, b"crypto") {
             if args.len() == 1 && bytes_eq(f, b"strong_rand_range") {
                 let n = match args[0] { Term::Small(v) if v > 0 => v as u64, _ => return BifResult::Err(ATOM_BADARG) };
-                self.rand_seed = self.rand_seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
-                return BifResult::Ok(Term::Small(((self.rand_seed >> 16) % n) as i64));
+                let rb = host_getrandom(8);
+                let mut v: u64 = 0;
+                let mut k: usize = 0;
+                while k < rb.len() && k < 8 { v = (v << 8) | (rb[k] as u64); k += 1; }
+                return BifResult::Ok(Term::Small((v % n) as i64));
             }
             if args.len() == 1 && bytes_eq(f, b"strong_rand_bytes") {
                 let n = match args[0] { Term::Small(v) if v >= 0 => v as usize, _ => return BifResult::Err(ATOM_BADARG) };
-                let mut bs = Vec::new();
-                let mut k: usize = 0;
-                while k < n {
-                    self.rand_seed = self.rand_seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
-                    bs.push(((self.rand_seed >> 24) & 0xFF) as u8);
-                    k += 1;
-                }
+                let bs = host_getrandom(n);
                 return BifResult::Ok(self.procs[pidx].heap.alloc_binary(bs));
             }
             if args.len() == 2 && bytes_eq(f, b"hash") {
@@ -1227,10 +1727,25 @@ impl BeamVm {
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
             }
             if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"monitor_nodes") {
+                let me = self.procs[pidx].pid;
+                if let Term::Atom(flag) = args[0] {
+                    if flag == ATOM_TRUE {
+                        self.node_monitors.push((me, 0));
+                    } else if flag == ATOM_FALSE {
+                        let mut i: usize = 0;
+                        while i < self.node_monitors.len() {
+                            if self.node_monitors[i].0 == me && self.node_monitors[i].1 == 0 {
+                                let _ = self.node_monitors.remove(i);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
                 return BifResult::Ok(Term::Atom(ATOM_OK));
             }
             if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"start") {
-                // net_kernel:start(Name, Opts) or start([Name | _]) -> sets in-VM node_name
+                // net_kernel:start(Name, Opts) or start([Name | _]) -> sets node_name & starts TCP dist listener
                 let name_atom = match args[0] {
                     Term::Atom(a) => Some(a),
                     Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
@@ -1244,18 +1759,24 @@ impl BeamVm {
                     let mut has_at = false;
                     let mut k: usize = 0;
                     while k < nb.len() { if nb[k] == b'@' { has_at = true; break; } k += 1; }
-                    let full_atom = if has_at {
-                        na
+                    let full_bytes = if has_at {
+                        nb
                     } else {
                         let mut full = nb;
                         full.push(b'@');
                         let host = crate::net_bifs::read_host_hostname();
                         let mut j: usize = 0;
                         while j < host.len() { full.push(host[j]); j += 1; }
-                        self.atoms.intern(full.as_slice())
+                        full
                     };
+                    let full_atom = self.atoms.intern(full_bytes.as_slice());
                     self.node_name = full_atom;
                     let _ = self.net_io.ensure_vnode(full_atom, self.cookie);
+                    if !self.dist_tcp.has_listener {
+                        let ck = crate::atom::copy_bytes(self.atoms.get_bytes(self.cookie));
+                        let _ = self.dist_tcp.start_listener(full_bytes.as_slice(), 0, ck.as_slice());
+                        self.real_clock_start_ms = host_monotonic_ns() / 1_000_000;
+                    }
                     let mut tup = Vec::new();
                     tup.push(Term::Atom(ATOM_OK));
                     tup.push(Term::Pid(self.procs[pidx].pid));
@@ -1264,12 +1785,16 @@ impl BeamVm {
             }
             if args.is_empty() && bytes_eq(f, b"stop") {
                 self.node_name = ATOM_NONODE;
+                self.dist_tcp.active = false;
                 return BifResult::Ok(Term::Atom(ATOM_OK));
             }
             if args.len() == 1 && bytes_eq(f, b"connect_node") {
                 if let Term::Atom(peer) = args[0] {
                     if self.node_name == ATOM_NONODE {
                         return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+                    }
+                    if peer == self.node_name {
+                        return BifResult::Ok(Term::Atom(ATOM_TRUE));
                     }
                     let mut found = false;
                     let mut i: usize = 0;
@@ -1280,11 +1805,43 @@ impl BeamVm {
                         }
                         i += 1;
                     }
-                    return BifResult::Ok(Term::Atom(if found || peer == self.node_name { ATOM_TRUE } else { ATOM_FALSE }));
+                    if !found && self.dist_tcp.active {
+                        let pb = crate::atom::copy_bytes(self.atoms.get_bytes(peer));
+                        found = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
+                    }
+                    return BifResult::Ok(Term::Atom(if found { ATOM_TRUE } else { ATOM_FALSE }));
                 }
             }
             if args.is_empty() && bytes_eq(f, b"get_net_ticktime") {
                 return BifResult::Ok(Term::Small(60));
+            }
+        }
+        if bytes_eq(m, b"net_adm") {
+            if args.len() == 1 && bytes_eq(f, b"ping") {
+                if let Term::Atom(peer) = args[0] {
+                    if self.node_name == ATOM_NONODE {
+                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"pang")));
+                    }
+                    if peer == self.node_name {
+                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"pong")));
+                    }
+                    let mut ok = false;
+                    let mut i: usize = 0;
+                    while i < self.net_io.vnodes.len() {
+                        if self.net_io.vnodes[i].alive && self.net_io.vnodes[i].name == peer {
+                            ok = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !ok && self.dist_tcp.active {
+                        let pb = crate::atom::copy_bytes(self.atoms.get_bytes(peer));
+                        ok = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
+                    }
+                    let ans = if ok { self.atoms.intern(b"pong") } else { self.atoms.intern(b"pang") };
+                    return BifResult::Ok(Term::Atom(ans));
+                }
+                return BifResult::Err(ATOM_BADARG);
             }
         }
         if bytes_eq(m, b"otp_rattle_dist") {
@@ -1343,38 +1900,38 @@ impl BeamVm {
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
             }
             if args.is_empty() && bytes_eq(f, b"getpid") {
+                let p = host_getpid();
+                let mut digits = Vec::new();
+                let mut n = if p > 0 { p } else { 1 };
+                while n > 0 {
+                    digits.push((b'0' + (n % 10) as u8) as i64);
+                    n /= 10;
+                }
                 let mut cs = Vec::new();
-                cs.push(Term::Small(b'1' as i64));
-                cs.push(Term::Small(b'0' as i64));
-                cs.push(Term::Small(b'0' as i64));
-                cs.push(Term::Small(b'0' as i64));
+                let mut k = digits.len();
+                while k > 0 { k -= 1; cs.push(Term::Small(digits[k])); }
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(cs.as_slice()));
             }
             if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"system_time") {
-                let base_sec: i64 = 1766000000 + (self.ticks as i64 / 1000);
-                let val = if args.len() == 1 {
-                    match args[0] {
-                        Term::Atom(a) => {
-                            let s = self.atoms.get_bytes(a);
-                            if bytes_eq(s, b"second") || bytes_eq(s, b"seconds") { base_sec }
-                            else if bytes_eq(s, b"millisecond") || bytes_eq(s, b"milli_seconds") { base_sec * 1000 }
-                            else if bytes_eq(s, b"microsecond") || bytes_eq(s, b"micro_seconds") { base_sec * 1000000 }
-                            else { base_sec * 1000000000 }
-                        }
-                        _ => base_sec,
-                    }
-                } else { base_sec * 1000000000 };
+                let ns = host_realtime_ns();
+                let unit = if args.len() == 1 { Some(args[0]) } else { None };
+                let val = self.unit_from_ns(ns, unit);
                 return BifResult::Ok(Term::Small(val));
             }
             if args.is_empty() && bytes_eq(f, b"timestamp") {
+                let ns = host_realtime_ns();
+                let secs = ns / 1_000_000_000;
+                let us = (ns % 1_000_000_000) / 1_000;
                 let mut tup = Vec::new();
-                tup.push(Term::Small(1766));
-                tup.push(Term::Small(0));
-                tup.push(Term::Small((self.ticks % 1000000) as i64));
+                tup.push(Term::Small(secs / 1_000_000));
+                tup.push(Term::Small(secs % 1_000_000));
+                tup.push(Term::Small(us));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
             }
             if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"perf_counter") {
-                return BifResult::Ok(Term::Small((self.ticks as i64) * 1000 + 1));
+                let ns = self.vm_monotonic_ns();
+                let unit = if args.len() == 1 { Some(args[0]) } else { None };
+                return BifResult::Ok(Term::Small(self.unit_from_ns(ns, unit)));
             }
             if args.len() == 2 && bytes_eq(f, b"set_signal") {
                 return BifResult::Ok(Term::Atom(ATOM_OK));
@@ -1555,7 +2112,7 @@ impl BeamVm {
             if bytes_eq(f, b"is_alive") { return BifResult::Ok(bool_term(self.node_name != ATOM_NONODE)); }
             if bytes_eq(f, b"get_cookie") { return BifResult::Ok(Term::Atom(self.cookie)); }
             if bytes_eq(f, b"nodes") {
-                let ns = self.net_io.connected_nodes(self.node_name);
+                let ns = self.all_connected_nodes();
                 let mut ts = Vec::new();
                 let mut i: usize = 0;
                 while i < ns.len() { ts.push(Term::Atom(ns[i])); i += 1; }
@@ -1564,6 +2121,16 @@ impl BeamVm {
             if bytes_eq(f, b"garbage_collect") {
                 self.procs[pidx].run_gc();
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            if bytes_eq(f, b"hibernate") {
+                self.procs[pidx].run_gc();
+                self.procs[pidx].mailbox.save_pos = 0;
+                if self.procs[pidx].mailbox.is_empty() {
+                    self.procs[pidx].status = ProcStatus::Waiting;
+                    self.procs[pidx].wait_deadline = None;
+                    self.procs[pidx].wait_timeout_pc = None;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_OK));
             }
             if bytes_eq(f, b"memory") {
                 let total = (self.procs[pidx].heap.objects.len() * 64 + 65536) as i64;
@@ -1585,32 +2152,42 @@ impl BeamVm {
                 return BifResult::Ok(Term::Ref(r));
             }
             if bytes_eq(f, b"localtime") || bytes_eq(f, b"universaltime") {
+                let secs = host_realtime_ns() / 1_000_000_000;
+                let (yr, mo, dy, hr, mi, sc) = Self::civil_from_unix_secs(secs);
                 let mut d = Vec::new();
-                d.push(Term::Small(2026)); d.push(Term::Small(12)); d.push(Term::Small(18));
+                d.push(Term::Small(yr)); d.push(Term::Small(mo)); d.push(Term::Small(dy));
                 let dt = self.procs[pidx].heap.alloc_tuple(d);
                 let mut t = Vec::new();
-                t.push(Term::Small(20)); t.push(Term::Small(0)); t.push(Term::Small(0));
+                t.push(Term::Small(hr)); t.push(Term::Small(mi)); t.push(Term::Small(sc));
                 let tt = self.procs[pidx].heap.alloc_tuple(t);
                 let mut pair = Vec::new();
                 pair.push(dt); pair.push(tt);
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(pair));
             }
             if bytes_eq(f, b"date") {
+                let secs = host_realtime_ns() / 1_000_000_000;
+                let (yr, mo, dy, _, _, _) = Self::civil_from_unix_secs(secs);
                 let mut d = Vec::new();
-                d.push(Term::Small(2026)); d.push(Term::Small(12)); d.push(Term::Small(18));
+                d.push(Term::Small(yr)); d.push(Term::Small(mo)); d.push(Term::Small(dy));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(d));
             }
             if bytes_eq(f, b"time") {
+                let secs = host_realtime_ns() / 1_000_000_000;
+                let (_, _, _, hr, mi, sc) = Self::civil_from_unix_secs(secs);
                 let mut t = Vec::new();
-                t.push(Term::Small(20)); t.push(Term::Small(0)); t.push(Term::Small(0));
+                t.push(Term::Small(hr)); t.push(Term::Small(mi)); t.push(Term::Small(sc));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(t));
             }
             if bytes_eq(f, b"timestamp") {
+                let ns = host_realtime_ns();
+                let secs = ns / 1_000_000_000;
+                let us = (ns % 1_000_000_000) / 1_000;
                 let mut t = Vec::new();
-                t.push(Term::Small(1766)); t.push(Term::Small(0)); t.push(Term::Small((self.ticks % 1000000) as i64));
+                t.push(Term::Small(secs / 1_000_000)); t.push(Term::Small(secs % 1_000_000)); t.push(Term::Small(us));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(t));
             }
-            if bytes_eq(f, b"monotonic_time") { return BifResult::Ok(Term::Small(self.ticks as i64)); }
+            if bytes_eq(f, b"monotonic_time") { return BifResult::Ok(Term::Small(self.vm_monotonic_ns())); }
+            if bytes_eq(f, b"system_time") { return BifResult::Ok(Term::Small(host_realtime_ns())); }
             if bytes_eq(f, b"time_offset") { return BifResult::Ok(Term::Small(0)); }
             if bytes_eq(f, b"unique_integer") {
                 let u = self.unique_seq;
@@ -1698,7 +2275,37 @@ impl BeamVm {
                 self.raise_exception(pidx, ATOM_EXIT, args[0]);
                 return BifResult::Err(u32::MAX);
             }
-            if bytes_eq(f, b"node") { return BifResult::Ok(Term::Atom(self.node_name)); }
+            if bytes_eq(f, b"display") {
+                let mut out = Vec::new();
+                crate::term::format_term(&self.procs[pidx].heap, &self.atoms, args[0], &mut out);
+                out.push(b'\n');
+                let _ = std::io::write(1, out.as_slice());
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            if bytes_eq(f, b"display_string") {
+                let mut out = Vec::new();
+                if crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut out) {
+                    let _ = std::io::write(1, out.as_slice());
+                    return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                }
+                return BifResult::Err(ATOM_BADARG);
+            }
+            if bytes_eq(f, b"node") {
+                match args[0] {
+                    Term::Pid(p) => {
+                        let hi = ((p >> 32) & 0xFFFF_FFFF) as u32;
+                        if hi != 0 { return BifResult::Ok(Term::Atom(hi)); }
+                        return BifResult::Ok(Term::Atom(self.node_name));
+                    }
+                    Term::Ref(r) => {
+                        let hi = ((r >> 32) & 0xFFFF_FFFF) as u32;
+                        if hi != 0 { return BifResult::Ok(Term::Atom(hi)); }
+                        return BifResult::Ok(Term::Atom(self.node_name));
+                    }
+                    Term::Port(_) => return BifResult::Ok(Term::Atom(self.node_name)),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+            }
             if bytes_eq(f, b"port_get_data") {
                 let id = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
                 let mut i: usize = 0;
@@ -1738,7 +2345,7 @@ impl BeamVm {
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(pairs.as_slice()));
             }
             if bytes_eq(f, b"nodes") {
-                let ns = self.net_io.connected_nodes(self.node_name);
+                let ns = self.all_connected_nodes();
                 let mut ts = Vec::new();
                 let mut i: usize = 0;
                 while i < ns.len() { ts.push(Term::Atom(ns[i])); i += 1; }
@@ -1748,6 +2355,7 @@ impl BeamVm {
             if bytes_eq(f, b"set_cookie") {
                 if let Term::Atom(c) = args[0] {
                     self.cookie = c;
+                    self.dist_tcp.cookie = crate::atom::copy_bytes(self.atoms.get_bytes(c));
                     return BifResult::Ok(Term::Atom(ATOM_TRUE));
                 }
                 return BifResult::Err(ATOM_BADARG);
@@ -1783,32 +2391,46 @@ impl BeamVm {
                 return BifResult::Ok(Term::Atom(ATOM_FALSE));
             }
             if bytes_eq(f, b"localtime") || bytes_eq(f, b"universaltime") {
+                let secs = host_realtime_ns() / 1_000_000_000;
+                let (yr, mo, dy, hr, mi, sc) = Self::civil_from_unix_secs(secs);
                 let mut d = Vec::new();
-                d.push(Term::Small(2026)); d.push(Term::Small(12)); d.push(Term::Small(18));
+                d.push(Term::Small(yr)); d.push(Term::Small(mo)); d.push(Term::Small(dy));
                 let dt = self.procs[pidx].heap.alloc_tuple(d);
                 let mut t = Vec::new();
-                t.push(Term::Small(20)); t.push(Term::Small(0)); t.push(Term::Small(0));
+                t.push(Term::Small(hr)); t.push(Term::Small(mi)); t.push(Term::Small(sc));
                 let tt = self.procs[pidx].heap.alloc_tuple(t);
                 let mut pair = Vec::new();
                 pair.push(dt); pair.push(tt);
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(pair));
             }
             if bytes_eq(f, b"date") {
+                let secs = host_realtime_ns() / 1_000_000_000;
+                let (yr, mo, dy, _, _, _) = Self::civil_from_unix_secs(secs);
                 let mut d = Vec::new();
-                d.push(Term::Small(2026)); d.push(Term::Small(12)); d.push(Term::Small(18));
+                d.push(Term::Small(yr)); d.push(Term::Small(mo)); d.push(Term::Small(dy));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(d));
             }
             if bytes_eq(f, b"time") {
+                let secs = host_realtime_ns() / 1_000_000_000;
+                let (_, _, _, hr, mi, sc) = Self::civil_from_unix_secs(secs);
                 let mut t = Vec::new();
-                t.push(Term::Small(20)); t.push(Term::Small(0)); t.push(Term::Small(0));
+                t.push(Term::Small(hr)); t.push(Term::Small(mi)); t.push(Term::Small(sc));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(t));
             }
             if bytes_eq(f, b"timestamp") {
+                let ns = host_realtime_ns();
+                let secs = ns / 1_000_000_000;
+                let us = (ns % 1_000_000_000) / 1_000;
                 let mut t = Vec::new();
-                t.push(Term::Small(1766)); t.push(Term::Small(0)); t.push(Term::Small((self.ticks % 1000000) as i64));
+                t.push(Term::Small(secs / 1_000_000)); t.push(Term::Small(secs % 1_000_000)); t.push(Term::Small(us));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(t));
             }
-            if bytes_eq(f, b"monotonic_time") { return BifResult::Ok(Term::Small(self.ticks as i64)); }
+            if bytes_eq(f, b"monotonic_time") {
+                return BifResult::Ok(Term::Small(self.unit_from_ns(self.vm_monotonic_ns(), Some(args[0]))));
+            }
+            if bytes_eq(f, b"system_time") {
+                return BifResult::Ok(Term::Small(self.unit_from_ns(host_realtime_ns(), Some(args[0]))));
+            }
             if bytes_eq(f, b"time_offset") { return BifResult::Ok(Term::Small(0)); }
             if bytes_eq(f, b"unique_integer") {
                 let u = self.unique_seq;
@@ -1906,6 +2528,14 @@ impl BeamVm {
                     }
                     i += 1;
                 }
+                let mut ri: usize = 0;
+                while ri < self.out_remote_mons.len() {
+                    if self.out_remote_mons[ri].mon_ref == r {
+                        let _ = self.out_remote_mons.remove(ri);
+                        break;
+                    }
+                    ri += 1;
+                }
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
             }
             if bytes_eq(f, b"module_loaded") {
@@ -1990,9 +2620,15 @@ impl BeamVm {
                 return BifResult::Ok(Term::Small(0));
             }
             if bytes_eq(f, b"disconnect_node") {
-                let nb = self.atoms.get_bytes(self.node_name);
-                if bytes_eq(nb, b"nonode@nohost") {
+                if self.node_name == ATOM_NONODE {
                     return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+                }
+                if let Term::Atom(peer) = args[0] {
+                    let pb = crate::atom::copy_bytes(self.atoms.get_bytes(peer));
+                    if self.dist_tcp.disconnect_peer(pb.as_slice()) {
+                        self.notify_node_down(peer);
+                        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                    }
                 }
                 return BifResult::Ok(Term::Atom(ATOM_FALSE));
             }
@@ -2247,6 +2883,92 @@ impl BeamVm {
             return BifResult::Ok(Term::Atom(ATOM_TRUE));
         }
         if bytes_eq(f, b"monitor") {
+            let mref = self.next_ref;
+            self.next_ref += 1;
+            let watcher = self.procs[pidx].pid;
+            // Remote PID monitor: Term::Pid with non-zero high 32 bits != self.node_name
+            if let Term::Pid(p) = b {
+                let hi = ((p >> 32) & 0xFFFF_FFFF) as u32;
+                if hi != 0 && hi != self.node_name {
+                    let node_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(hi));
+                    let sent = self.dist_tcp.active && self.dist_tcp.send_monitor_req(
+                        node_bytes.as_slice(),
+                        mref,
+                        watcher,
+                        false,
+                        b"",
+                        p & 0xFFFF_FFFF,
+                    );
+                    if sent {
+                        self.out_remote_mons.push(OutgoingRemoteMon {
+                            mon_ref: mref,
+                            watcher_pid: watcher,
+                            target_node: hi,
+                            target_is_reg: false,
+                            target_pid: p,
+                            target_reg: 0,
+                            tag: Term::Atom(ATOM_DOWN_SIG),
+                        });
+                    } else {
+                        let a_noconn = self.atoms.intern(b"noconnection");
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(ATOM_DOWN_SIG));
+                        tup.push(Term::Ref(mref));
+                        tup.push(Term::Atom(ATOM_PROCESS));
+                        tup.push(b);
+                        tup.push(Term::Atom(a_noconn));
+                        let down = self.procs[pidx].heap.alloc_tuple(tup);
+                        self.procs[pidx].mailbox.enqueue(down);
+                    }
+                    return BifResult::Ok(Term::Ref(mref));
+                }
+            }
+            // Remote {RegName, Node} monitor over TCP distribution
+            if let Term::Boxed(idx) = b {
+                let rpair = match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                        (Term::Atom(rname), Term::Atom(node)) => Some((rname, node)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((rname, node)) = rpair {
+                    if node != self.node_name && node != ATOM_NONODE && self.net_io.vnode_whereis(node, rname).is_none() && self.dist_tcp.active {
+                        let node_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(node));
+                        let reg_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(rname));
+                        let sent = self.dist_tcp.send_monitor_req(
+                            node_bytes.as_slice(),
+                            mref,
+                            watcher,
+                            true,
+                            reg_bytes.as_slice(),
+                            0,
+                        );
+                        if sent {
+                            self.out_remote_mons.push(OutgoingRemoteMon {
+                                mon_ref: mref,
+                                watcher_pid: watcher,
+                                target_node: node,
+                                target_is_reg: true,
+                                target_pid: 0,
+                                target_reg: rname,
+                                tag: Term::Atom(ATOM_DOWN_SIG),
+                            });
+                        } else {
+                            let a_noconn = self.atoms.intern(b"noconnection");
+                            let mut tup = Vec::new();
+                            tup.push(Term::Atom(ATOM_DOWN_SIG));
+                            tup.push(Term::Ref(mref));
+                            tup.push(Term::Atom(ATOM_PROCESS));
+                            tup.push(b);
+                            tup.push(Term::Atom(a_noconn));
+                            let down = self.procs[pidx].heap.alloc_tuple(tup);
+                            self.procs[pidx].mailbox.enqueue(down);
+                        }
+                        return BifResult::Ok(Term::Ref(mref));
+                    }
+                }
+            }
             let target_pid = match b {
                 Term::Pid(p) => Some(p),
                 Term::Atom(name) => {
@@ -2285,9 +3007,6 @@ impl BeamVm {
                 }
                 _ => return BifResult::Err(ATOM_BADARG),
             };
-            let mref = self.next_ref;
-            self.next_ref += 1;
-            let watcher = self.procs[pidx].pid;
             let alive = match target_pid {
                 Some(tp) => match self.find_proc_idx(tp) {
                     Some(ti) => match self.procs[ti].status { ProcStatus::Exited => false, _ => true },
@@ -2318,6 +3037,14 @@ impl BeamVm {
                     break;
                 }
                 i += 1;
+            }
+            let mut ri: usize = 0;
+            while ri < self.out_remote_mons.len() {
+                if self.out_remote_mons[ri].mon_ref == r {
+                    let _ = self.out_remote_mons.remove(ri);
+                    break;
+                }
+                ri += 1;
             }
             // Also remove alias if bound to monitor ref
             let mut ai: usize = 0;
@@ -2411,9 +3138,25 @@ impl BeamVm {
             }
             return BifResult::Ok(Term::Atom(ATOM_TRUE));
         }
+        if bytes_eq(f, b"display_string") {
+            let fd: u32 = match a {
+                Term::Atom(aid) => {
+                    let s = self.atoms.get_bytes(aid);
+                    if bytes_eq(s, b"stderr") { 2 } else { 1 }
+                }
+                _ => 1,
+            };
+            let mut out = Vec::new();
+            if crate::bifs_data::collect_iolist(&self.procs[pidx].heap, b, &mut out) {
+                let _ = std::io::write(fd, out.as_slice());
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
         if bytes_eq(f, b"set_cookie") {
             if let Term::Atom(c) = b {
                 self.cookie = c;
+                self.dist_tcp.cookie = crate::atom::copy_bytes(self.atoms.get_bytes(c));
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
             }
             return BifResult::Err(ATOM_BADARG);
@@ -2459,7 +3202,7 @@ impl BeamVm {
             return BifResult::Ok(Term::Atom(ATOM_TRUE));
         }
         if bytes_eq(f, b"nodes") {
-            let ns = self.net_io.connected_nodes(self.node_name);
+            let ns = self.all_connected_nodes();
             let mut ts = Vec::new();
             let mut i: usize = 0;
             while i < ns.len() {
@@ -2607,12 +3350,41 @@ impl BeamVm {
         }
         if bytes_eq(f, b"send") || bytes_eq(f, b"!") {
             let dst_pid = match a {
-                Term::Pid(p) => Some(p),
+                Term::Pid(p) => {
+                    let hi = ((p >> 32) & 0xFFFF_FFFF) as u32;
+                    if hi != 0 && hi != self.node_name {
+                        if self.dist_tcp.active {
+                            let node_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(hi));
+                            let wire = encode_etf_with_node(b, &self.procs[pidx].heap, &self.atoms, self.node_name);
+                            let _ = self.dist_tcp.send_pid_msg(
+                                node_bytes.as_slice(),
+                                p & 0xFFFF_FFFF,
+                                wire.as_slice(),
+                            );
+                        }
+                        return BifResult::Ok(b);
+                    }
+                    Some(p & 0xFFFF_FFFF)
+                }
                 Term::Ref(r) => {
+                    let hi = ((r >> 32) & 0xFFFF_FFFF) as u32;
+                    if hi != 0 && hi != self.node_name {
+                        if self.dist_tcp.active {
+                            let node_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(hi));
+                            let wire = encode_etf_with_node(b, &self.procs[pidx].heap, &self.atoms, self.node_name);
+                            let _ = self.dist_tcp.send_alias_msg(
+                                node_bytes.as_slice(),
+                                r & 0xFFFF_FFFF,
+                                wire.as_slice(),
+                            );
+                        }
+                        return BifResult::Ok(b);
+                    }
+                    let local_r = r & 0xFFFF_FFFF;
                     let mut found: Option<u64> = None;
                     let mut i: usize = 0;
                     while i < self.aliases.len() {
-                        if self.aliases[i].0 == r { found = Some(self.aliases[i].1); break; }
+                        if self.aliases[i].0 == local_r { found = Some(self.aliases[i].1); break; }
                         i += 1;
                     }
                     // Sending to an inactive/expired alias silently succeeds in OTP!
@@ -2651,14 +3423,14 @@ impl BeamVm {
                                 found
                             } else if let Some(vpid) = self.net_io.vnode_whereis(node, rname) {
                                 // Real ETF encode -> decode wire roundtrip across virtual loopback nodes!
-                                let wire = encode_etf(b, &self.procs[pidx].heap, &self.atoms);
+                                let wire = encode_etf_with_node(b, &self.procs[pidx].heap, &self.atoms, self.node_name);
                                 if let Some(dst_idx) = self.find_proc_idx(vpid) {
                                     let is_exited = match self.procs[dst_idx].status {
                                         ProcStatus::Exited => true,
                                         _ => false,
                                     };
                                     if !is_exited {
-                                        if let Some(dec) = decode_etf(wire.as_slice(), &mut self.procs[dst_idx].heap, &mut self.atoms) {
+                                        if let Some(dec) = decode_etf_with_node(wire.as_slice(), &mut self.procs[dst_idx].heap, &mut self.atoms, self.node_name) {
                                             self.procs[dst_idx].mailbox.enqueue(dec);
                                             if let ProcStatus::Waiting = self.procs[dst_idx].status {
                                                 self.procs[dst_idx].status = ProcStatus::Runnable;
@@ -2668,6 +3440,17 @@ impl BeamVm {
                                         }
                                     }
                                 }
+                                return BifResult::Ok(b);
+                            } else if self.dist_tcp.active {
+                                // Real multi-VM TCP distribution send to `{RegName, Node}`!
+                                let node_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(node));
+                                let reg_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(rname));
+                                let wire = encode_etf_with_node(b, &self.procs[pidx].heap, &self.atoms, self.node_name);
+                                let _ = self.dist_tcp.send_reg_msg(
+                                    node_bytes.as_slice(),
+                                    reg_bytes.as_slice(),
+                                    wire.as_slice(),
+                                );
                                 return BifResult::Ok(b);
                             } else {
                                 // Remote send to unknown/disconnected node silently succeeds in Erlang
@@ -2761,7 +3544,51 @@ impl BeamVm {
             }
             return res;
         }
+        if bytes_eq(f, b"hibernate") {
+            let m = match a { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let fun = match b { Term::Atom(id) => id, _ => return BifResult::Err(ATOM_BADARG) };
+            let arg_vec = match list_to_vec(&self.procs[pidx].heap, c) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mod_id = match self.code.ensure_loaded(m, &mut self.atoms) {
+                Some(id) => id,
+                None => return BifResult::Err(ATOM_UNDEF),
+            };
+            let ip = match self.code.get_mod(mod_id) {
+                Some(bm) => match bm.find_export(fun, arg_vec.len()) {
+                    Some(entry) => entry,
+                    None => return BifResult::Err(ATOM_UNDEF),
+                },
+                None => return BifResult::Err(ATOM_UNDEF),
+            };
+            self.procs[pidx].y_stack.clear();
+            self.procs[pidx].frames.clear();
+            self.procs[pidx].catches.clear();
+            self.procs[pidx].cp = None;
+            let mut xi: usize = 0;
+            while xi < self.procs[pidx].x_regs.len() {
+                self.procs[pidx].x_regs[xi] = Term::None;
+                xi += 1;
+            }
+            let mut ai: usize = 0;
+            while ai < arg_vec.len() && ai < self.procs[pidx].x_regs.len() {
+                self.procs[pidx].x_regs[ai] = arg_vec[ai];
+                ai += 1;
+            }
+            self.procs[pidx].pc = CodePos { mod_id, ip };
+            self.procs[pidx].current_mfa = StackTraceEntry { mod_atom: m, fun_atom: fun, arity: arg_vec.len() };
+            self.procs[pidx].mailbox.save_pos = 0;
+            self.procs[pidx].run_gc();
+            if self.procs[pidx].mailbox.is_empty() {
+                self.procs[pidx].status = ProcStatus::Waiting;
+                self.procs[pidx].wait_deadline = None;
+                self.procs[pidx].wait_timeout_pc = None;
+            }
+            return BifResult::Err(u32::MAX);
+        }
         if bytes_eq(f, b"start_timer") || bytes_eq(f, b"send_after") {
+            self.sync_real_clock();
             let ms = match a { Term::Small(n) if n >= 0 => n as u64, _ => return BifResult::Err(ATOM_BADARG) };
             let dest_pid = match b {
                 Term::Pid(p) => p,
@@ -6107,6 +6934,7 @@ impl BeamVm {
                     self.procs[pidx].pc.ip += 1;
                 }
                 Term::Small(ms) if ms > 0 => {
+                    self.sync_real_clock();
                     let lbl = match &self.code.modules[pos.mod_id].module.code[pos.ip].args[0] { Operand::Label(l) => *l, _ => 0 };
                     if let Some(ip) = self.code.modules[pos.mod_id].module.label_ip(lbl) {
                         self.procs[pidx].pc = CodePos { mod_id: pos.mod_id, ip };

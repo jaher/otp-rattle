@@ -1,0 +1,641 @@
+//! Phase J(4): Pure-Rattle Multi-VM Erlang Distribution over Real Host Linux TCP Sockets.
+//!
+//! Enables multiple independent `beam_vm.x86_64` OS processes to discover each other,
+//! authenticate with cookies, send `{RegName, Node} ! Msg` and `RemotePid ! Msg`
+//! (with full ETF v131 encoding and transparent remote `Term::Pid` round-tripping),
+//! monitor remote processes/names, and detect real OS process crashes (`noconnection` / `nodedown`).
+
+use std::env;
+use std::fs;
+use std::vec::Vec;
+use crate::atom::{bytes_eq, copy_bytes};
+use crate::host_net::{
+    host_mkdir, sock_close, sock_getsockname, tcp_accept_nonblock, tcp_connect_host,
+    tcp_listen_host, tcp_recv_nonblock, tcp_send_all,
+};
+
+pub const FRAME_HELLO: u8 = 1;
+pub const FRAME_REG_SEND: u8 = 2;
+pub const FRAME_PID_SEND: u8 = 3;
+pub const FRAME_MONITOR_REQ: u8 = 4;
+pub const FRAME_DOWN_NOTIFY: u8 = 5;
+pub const FRAME_PING: u8 = 6;
+pub const FRAME_PONG: u8 = 7;
+pub const FRAME_ALIAS_SEND: u8 = 8;
+
+#[derive(Drop)]
+pub struct PeerHint {
+    pub node_name: Vec<u8>,
+    pub ip4: [u8; 4],
+    pub port: u16,
+}
+
+#[derive(Drop)]
+pub struct TcpPeer {
+    pub node_name: Vec<u8>,
+    pub fd: u32,
+    pub alive: bool,
+    pub rx_buf: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct DistEvent {
+    /// 1=NodeUp, 2=NodeDown, 3=RegSend, 4=PidSend, 5=MonitorReq, 6=DownNotify
+    pub kind: u8,
+    pub from_node: Vec<u8>,
+    pub reg_name: Vec<u8>,
+    pub target_pid: u64,
+    pub req_pid: u64,
+    pub mon_ref: u64,
+    /// For MonitorReq: 0 = by PID, 1 = by reg_name
+    pub target_is_reg: bool,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct DistTcp {
+    pub active: bool,
+    pub local_node: Vec<u8>,
+    pub cookie: Vec<u8>,
+    pub epmd_dir: Vec<u8>,
+    pub listen_fd: u32,
+    pub listen_port: u16,
+    pub has_listener: bool,
+    pub hints: Vec<PeerHint>,
+    pub peers: Vec<TcpPeer>,
+}
+
+fn push_u16_be(out: &mut Vec<u8>, v: u16) {
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+fn push_u32_be(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+fn push_u64_be(out: &mut Vec<u8>, v: u64) {
+    push_u32_be(out, ((v >> 32) & 0xFFFF_FFFF) as u32);
+    push_u32_be(out, (v & 0xFFFF_FFFF) as u32);
+}
+
+fn read_u16_be(buf: &[u8], off: usize) -> u16 {
+    ((buf[off] as u16) << 8) | (buf[off + 1] as u16)
+}
+
+fn read_u32_be(buf: &[u8], off: usize) -> u32 {
+    ((buf[off] as u32) << 24)
+        | ((buf[off + 1] as u32) << 16)
+        | ((buf[off + 2] as u32) << 8)
+        | (buf[off + 3] as u32)
+}
+
+fn read_u64_be(buf: &[u8], off: usize) -> u64 {
+    ((read_u32_be(buf, off) as u64) << 32) | (read_u32_be(buf, off + 4) as u64)
+}
+
+fn format_u16_dec(mut v: u16) -> Vec<u8> {
+    if v == 0 {
+        let mut r = Vec::new(); r.push(b'0'); return r;
+    }
+    let mut rev = Vec::new();
+    while v > 0 { rev.push(b'0' + ((v % 10) as u8)); v /= 10; }
+    let mut out = Vec::new();
+    let mut i = rev.len();
+    while i > 0 { i -= 1; out.push(rev[i]); }
+    out
+}
+
+fn parse_u16_dec(bs: &[u8]) -> Option<u16> {
+    let mut v: u32 = 0;
+    let mut any = false;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        if c >= b'0' && c <= b'9' {
+            v = v * 10 + ((c - b'0') as u32);
+            any = true;
+        } else if c == b'\n' || c == b'\r' || c == b' ' {
+            if any { break; }
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if any && v <= 65535 { Some(v as u16) } else { None }
+}
+
+fn bytes_to_str_lossy(bs: &[u8]) -> std::string::String {
+    let mut s = std::string::String::new();
+    let mut i: usize = 0;
+    while i < bs.len() {
+        s.push(bs[i] as char);
+        i += 1;
+    }
+    s
+}
+
+fn build_framed(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::new();
+    push_u32_be(&mut frame, payload.len() as u32);
+    let mut i: usize = 0;
+    while i < payload.len() { frame.push(payload[i]); i += 1; }
+    frame
+}
+
+impl DistTcp {
+    pub fn new() -> DistTcp {
+        let dir = match env::var_bytes(b"OTP_RATTLE_EPMD_DIR") {
+            Some(v) if !v.is_empty() => copy_bytes(v),
+            _ => copy_bytes(b"/tmp/otp_rattle_epmd"),
+        };
+        DistTcp {
+            active: false,
+            local_node: copy_bytes(b"nonode@nohost"),
+            cookie: copy_bytes(b"nocookie"),
+            epmd_dir: dir,
+            listen_fd: 0,
+            listen_port: 0,
+            has_listener: false,
+            hints: Vec::new(),
+            peers: Vec::new(),
+        }
+    }
+
+    pub fn add_hint(&mut self, node_name: &[u8], ip4: [u8; 4], port: u16) {
+        let mut i: usize = 0;
+        while i < self.hints.len() {
+            if bytes_eq(self.hints[i].node_name.as_slice(), node_name) {
+                self.hints[i].ip4 = ip4;
+                self.hints[i].port = port;
+                return;
+            }
+            i += 1;
+        }
+        self.hints.push(PeerHint {
+            node_name: copy_bytes(node_name),
+            ip4,
+            port,
+        });
+    }
+
+    pub fn start_listener(&mut self, node_name: &[u8], port: u16, cookie: &[u8]) -> bool {
+        if self.has_listener {
+            sock_close(self.listen_fd);
+            self.has_listener = false;
+        }
+        let fd = tcp_listen_host([127, 0, 0, 1], port, 64);
+        if fd < 0 {
+            return false;
+        }
+        let ufd = fd as u32;
+        let bound_port = match sock_getsockname(ufd) {
+            Some((_, p)) => p,
+            None => port,
+        };
+        self.active = true;
+        self.local_node = copy_bytes(node_name);
+        self.cookie = copy_bytes(cookie);
+        self.listen_fd = ufd;
+        self.listen_port = bound_port;
+        self.has_listener = true;
+
+        // Publish our TCP listen port into local EPMD directory for auto-discovery.
+        let _ = host_mkdir(self.epmd_dir.as_slice(), 0o755);
+        let mut reg_path = copy_bytes(self.epmd_dir.as_slice());
+        reg_path.push(b'/');
+        let mut i: usize = 0;
+        while i < node_name.len() { reg_path.push(node_name[i]); i += 1; }
+        let mut port_txt = format_u16_dec(bound_port);
+        port_txt.push(b'\n');
+        let pstr = bytes_to_str_lossy(reg_path.as_slice());
+        let _ = fs::write(pstr, port_txt);
+        true
+    }
+
+    fn resolve_peer(&self, peer_node: &[u8]) -> Option<([u8; 4], u16)> {
+        let mut i: usize = 0;
+        while i < self.hints.len() {
+            if bytes_eq(self.hints[i].node_name.as_slice(), peer_node) {
+                return Some((self.hints[i].ip4, self.hints[i].port));
+            }
+            i += 1;
+        }
+        // Check local EPMD registry file `<epmd_dir>/<peer_node>`
+        let mut path = copy_bytes(self.epmd_dir.as_slice());
+        path.push(b'/');
+        let mut j: usize = 0;
+        while j < peer_node.len() { path.push(peer_node[j]); j += 1; }
+        let pstr = bytes_to_str_lossy(path.as_slice());
+        match fs::read(pstr) {
+            Ok(data) => match parse_u16_dec(data.as_slice()) {
+                Some(p) if p > 0 => Some(([127, 0, 0, 1], p)),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    }
+
+    fn find_alive_peer(&self, peer_node: &[u8]) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.peers.len() {
+            if self.peers[i].alive && bytes_eq(self.peers[i].node_name.as_slice(), peer_node) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn send_hello(&self, fd: u32) -> bool {
+        let mut pay = Vec::new();
+        pay.push(FRAME_HELLO);
+        push_u16_be(&mut pay, self.local_node.len() as u16);
+        let mut i: usize = 0;
+        while i < self.local_node.len() { pay.push(self.local_node[i]); i += 1; }
+        push_u16_be(&mut pay, self.cookie.len() as u16);
+        let mut j: usize = 0;
+        while j < self.cookie.len() { pay.push(self.cookie[j]); j += 1; }
+        let frame = build_framed(pay.as_slice());
+        tcp_send_all(fd, frame.as_slice()) > 0
+    }
+
+    pub fn ensure_connected(&mut self, peer_node: &[u8]) -> Option<usize> {
+        if let Some(idx) = self.find_alive_peer(peer_node) {
+            return Some(idx);
+        }
+        let (ip4, port) = self.resolve_peer(peer_node)?;
+        let fd = tcp_connect_host(ip4, port);
+        if fd < 0 {
+            return None;
+        }
+        let ufd = fd as u32;
+        if !self.send_hello(ufd) {
+            sock_close(ufd);
+            return None;
+        }
+        let idx = self.peers.len();
+        self.peers.push(TcpPeer {
+            node_name: copy_bytes(peer_node),
+            fd: ufd,
+            alive: true,
+            rx_buf: Vec::new(),
+        });
+        Some(idx)
+    }
+
+    fn send_payload_to(&mut self, peer_node: &[u8], payload: &[u8]) -> bool {
+        let idx = match self.ensure_connected(peer_node) {
+            Some(i) => i,
+            None => return false,
+        };
+        let frame = build_framed(payload);
+        let rc = tcp_send_all(self.peers[idx].fd, frame.as_slice());
+        if rc <= 0 {
+            sock_close(self.peers[idx].fd);
+            self.peers[idx].alive = false;
+            return false;
+        }
+        true
+    }
+
+    pub fn send_reg_msg(&mut self, peer_node: &[u8], reg_name: &[u8], etf_payload: &[u8]) -> bool {
+        let mut pay = Vec::new();
+        pay.push(FRAME_REG_SEND);
+        push_u16_be(&mut pay, reg_name.len() as u16);
+        let mut i: usize = 0;
+        while i < reg_name.len() { pay.push(reg_name[i]); i += 1; }
+        let mut j: usize = 0;
+        while j < etf_payload.len() { pay.push(etf_payload[j]); j += 1; }
+        self.send_payload_to(peer_node, pay.as_slice())
+    }
+
+    pub fn send_pid_msg(&mut self, peer_node: &[u8], target_pid: u64, etf_payload: &[u8]) -> bool {
+        let mut pay = Vec::new();
+        pay.push(FRAME_PID_SEND);
+        push_u64_be(&mut pay, target_pid);
+        let mut j: usize = 0;
+        while j < etf_payload.len() { pay.push(etf_payload[j]); j += 1; }
+        self.send_payload_to(peer_node, pay.as_slice())
+    }
+
+    pub fn send_alias_msg(&mut self, peer_node: &[u8], alias_ref: u64, etf_payload: &[u8]) -> bool {
+        let mut pay = Vec::new();
+        pay.push(FRAME_ALIAS_SEND);
+        push_u64_be(&mut pay, alias_ref);
+        let mut j: usize = 0;
+        while j < etf_payload.len() { pay.push(etf_payload[j]); j += 1; }
+        self.send_payload_to(peer_node, pay.as_slice())
+    }
+
+    pub fn send_monitor_req(
+        &mut self,
+        peer_node: &[u8],
+        mon_ref: u64,
+        req_pid: u64,
+        target_is_reg: bool,
+        reg_name: &[u8],
+        target_pid: u64,
+    ) -> bool {
+        let mut pay = Vec::new();
+        pay.push(FRAME_MONITOR_REQ);
+        push_u64_be(&mut pay, mon_ref);
+        push_u64_be(&mut pay, req_pid);
+        if target_is_reg {
+            pay.push(1u8);
+            push_u16_be(&mut pay, reg_name.len() as u16);
+            let mut i: usize = 0;
+            while i < reg_name.len() { pay.push(reg_name[i]); i += 1; }
+        } else {
+            pay.push(0u8);
+            push_u64_be(&mut pay, target_pid);
+        }
+        self.send_payload_to(peer_node, pay.as_slice())
+    }
+
+    pub fn send_down_notify(
+        &mut self,
+        peer_node: &[u8],
+        mon_ref: u64,
+        req_pid: u64,
+        reason_etf: &[u8],
+    ) -> bool {
+        let mut pay = Vec::new();
+        pay.push(FRAME_DOWN_NOTIFY);
+        push_u64_be(&mut pay, mon_ref);
+        push_u64_be(&mut pay, req_pid);
+        let mut i: usize = 0;
+        while i < reason_etf.len() { pay.push(reason_etf[i]); i += 1; }
+        self.send_payload_to(peer_node, pay.as_slice())
+    }
+
+    pub fn disconnect_peer(&mut self, peer_node: &[u8]) -> bool {
+        let mut any = false;
+        let mut i: usize = 0;
+        while i < self.peers.len() {
+            if self.peers[i].alive && bytes_eq(self.peers[i].node_name.as_slice(), peer_node) {
+                sock_close(self.peers[i].fd);
+                self.peers[i].alive = false;
+                any = true;
+            }
+            i += 1;
+        }
+        any
+    }
+
+    pub fn connected_nodes(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.peers.len() {
+            if self.peers[i].alive && !self.peers[i].node_name.is_empty() {
+                let mut seen = false;
+                let mut j: usize = 0;
+                while j < out.len() {
+                    if bytes_eq(out[j].as_slice(), self.peers[i].node_name.as_slice()) {
+                        seen = true; break;
+                    }
+                    j += 1;
+                }
+                if !seen { out.push(copy_bytes(self.peers[i].node_name.as_slice())); }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    pub fn poll_events(&mut self) -> Vec<DistEvent> {
+        let mut events: Vec<DistEvent> = Vec::new();
+        if !self.active {
+            return events;
+        }
+        // 1. Accept any incoming TCP connections non-blocking.
+        if self.has_listener {
+            let mut acc_guard: usize = 0;
+            while acc_guard < 32 {
+                acc_guard += 1;
+                let cfd = tcp_accept_nonblock(self.listen_fd);
+                if cfd < 0 { break; }
+                let ufd = cfd as u32;
+                let _ = self.send_hello(ufd);
+                self.peers.push(TcpPeer {
+                    node_name: Vec::new(),
+                    fd: ufd,
+                    alive: true,
+                    rx_buf: Vec::new(),
+                });
+            }
+        }
+        // 2. Drain available bytes from all alive peer sockets and parse complete frames.
+        let mut pi: usize = 0;
+        while pi < self.peers.len() {
+            if !self.peers[pi].alive {
+                pi += 1;
+                continue;
+            }
+            let fd = self.peers[pi].fd;
+            let mut closed = false;
+            let mut read_guard: usize = 0;
+            while read_guard < 32 {
+                read_guard += 1;
+                let (rc, chunk) = tcp_recv_nonblock(fd, 65536);
+                if rc > 0 {
+                    let mut k: usize = 0;
+                    while k < chunk.len() { self.peers[pi].rx_buf.push(chunk[k]); k += 1; }
+                } else if rc == 0 {
+                    closed = true;
+                    break;
+                } else if rc == -11 || rc == -4 {
+                    // EAGAIN / EINTR
+                    break;
+                } else {
+                    closed = true;
+                    break;
+                }
+            }
+            // Extract complete length-prefixed frames from rx_buf
+            let mut off: usize = 0;
+            while off + 4 <= self.peers[pi].rx_buf.len() {
+                let flen = read_u32_be(self.peers[pi].rx_buf.as_slice(), off) as usize;
+                if off + 4 + flen > self.peers[pi].rx_buf.len() {
+                    break;
+                }
+                let start = off + 4;
+                if flen >= 1 {
+                    let tag = self.peers[pi].rx_buf[start];
+                    if tag == FRAME_HELLO && flen >= 5 {
+                        let nlen = read_u16_be(self.peers[pi].rx_buf.as_slice(), start + 1) as usize;
+                        if 3 + nlen + 2 <= flen {
+                            let mut nbytes = Vec::new();
+                            let mut k: usize = 0;
+                            while k < nlen { nbytes.push(self.peers[pi].rx_buf[start + 3 + k]); k += 1; }
+                            let clen = read_u16_be(self.peers[pi].rx_buf.as_slice(), start + 3 + nlen) as usize;
+                            let mut cbytes = Vec::new();
+                            let mut c: usize = 0;
+                            while c < clen && start + 5 + nlen + c < start + flen {
+                                cbytes.push(self.peers[pi].rx_buf[start + 5 + nlen + c]);
+                                c += 1;
+                            }
+                            let cookie_ok = self.cookie.is_empty()
+                                || bytes_eq(self.cookie.as_slice(), b"nocookie")
+                                || bytes_eq(self.cookie.as_slice(), cbytes.as_slice());
+                            if cookie_ok {
+                                let was_empty = self.peers[pi].node_name.is_empty();
+                                self.peers[pi].node_name = copy_bytes(nbytes.as_slice());
+                                if was_empty {
+                                    events.push(DistEvent {
+                                        kind: 1,
+                                        from_node: nbytes,
+                                        reg_name: Vec::new(),
+                                        target_pid: 0,
+                                        req_pid: 0,
+                                        mon_ref: 0,
+                                        target_is_reg: false,
+                                        payload: Vec::new(),
+                                    });
+                                }
+                            } else {
+                                closed = true;
+                            }
+                        }
+                    } else if tag == FRAME_REG_SEND && flen >= 3 {
+                        let rlen = read_u16_be(self.peers[pi].rx_buf.as_slice(), start + 1) as usize;
+                        if 3 + rlen <= flen {
+                            let mut rname = Vec::new();
+                            let mut k: usize = 0;
+                            while k < rlen { rname.push(self.peers[pi].rx_buf[start + 3 + k]); k += 1; }
+                            let mut pay = Vec::new();
+                            let mut p = start + 3 + rlen;
+                            while p < start + flen { pay.push(self.peers[pi].rx_buf[p]); p += 1; }
+                            events.push(DistEvent {
+                                kind: 3,
+                                from_node: copy_bytes(self.peers[pi].node_name.as_slice()),
+                                reg_name: rname,
+                                target_pid: 0,
+                                req_pid: 0,
+                                mon_ref: 0,
+                                target_is_reg: true,
+                                payload: pay,
+                            });
+                        }
+                    } else if tag == FRAME_PID_SEND && flen >= 9 {
+                        let tpid = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 1);
+                        let mut pay = Vec::new();
+                        let mut p = start + 9;
+                        while p < start + flen { pay.push(self.peers[pi].rx_buf[p]); p += 1; }
+                        events.push(DistEvent {
+                            kind: 4,
+                            from_node: copy_bytes(self.peers[pi].node_name.as_slice()),
+                            reg_name: Vec::new(),
+                            target_pid: tpid,
+                            req_pid: 0,
+                            mon_ref: 0,
+                            target_is_reg: false,
+                            payload: pay,
+                        });
+                    } else if tag == FRAME_ALIAS_SEND && flen >= 9 {
+                        let aref = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 1);
+                        let mut pay = Vec::new();
+                        let mut p = start + 9;
+                        while p < start + flen { pay.push(self.peers[pi].rx_buf[p]); p += 1; }
+                        events.push(DistEvent {
+                            kind: 7,
+                            from_node: copy_bytes(self.peers[pi].node_name.as_slice()),
+                            reg_name: Vec::new(),
+                            target_pid: 0,
+                            req_pid: 0,
+                            mon_ref: aref,
+                            target_is_reg: false,
+                            payload: pay,
+                        });
+                    } else if tag == FRAME_MONITOR_REQ && flen >= 18 {
+                        let mref = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 1);
+                        let rpid = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 9);
+                        let tk = self.peers[pi].rx_buf[start + 17];
+                        if tk == 1 && flen >= 20 {
+                            let rlen = read_u16_be(self.peers[pi].rx_buf.as_slice(), start + 18) as usize;
+                            if 20 + rlen <= flen {
+                                let mut rname = Vec::new();
+                                let mut k: usize = 0;
+                                while k < rlen { rname.push(self.peers[pi].rx_buf[start + 20 + k]); k += 1; }
+                                events.push(DistEvent {
+                                    kind: 5,
+                                    from_node: copy_bytes(self.peers[pi].node_name.as_slice()),
+                                    reg_name: rname,
+                                    target_pid: 0,
+                                    req_pid: rpid,
+                                    mon_ref: mref,
+                                    target_is_reg: true,
+                                    payload: Vec::new(),
+                                });
+                            }
+                        } else if tk == 0 && flen >= 26 {
+                            let tpid = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 18);
+                            events.push(DistEvent {
+                                kind: 5,
+                                from_node: copy_bytes(self.peers[pi].node_name.as_slice()),
+                                reg_name: Vec::new(),
+                                target_pid: tpid,
+                                req_pid: rpid,
+                                mon_ref: mref,
+                                target_is_reg: false,
+                                payload: Vec::new(),
+                            });
+                        }
+                    } else if tag == FRAME_DOWN_NOTIFY && flen >= 17 {
+                        let mref = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 1);
+                        let rpid = read_u64_be(self.peers[pi].rx_buf.as_slice(), start + 9);
+                        let mut pay = Vec::new();
+                        let mut p = start + 17;
+                        while p < start + flen { pay.push(self.peers[pi].rx_buf[p]); p += 1; }
+                        events.push(DistEvent {
+                            kind: 6,
+                            from_node: copy_bytes(self.peers[pi].node_name.as_slice()),
+                            reg_name: Vec::new(),
+                            target_pid: 0,
+                            req_pid: rpid,
+                            mon_ref: mref,
+                            target_is_reg: false,
+                            payload: pay,
+                        });
+                    } else if tag == FRAME_PING {
+                        let pong: [u8; 1] = [FRAME_PONG];
+                        let frame = build_framed(&pong);
+                        let _ = tcp_send_all(fd, frame.as_slice());
+                    }
+                }
+                off += 4 + flen;
+            }
+            if off > 0 {
+                let mut rem = Vec::new();
+                let mut k = off;
+                while k < self.peers[pi].rx_buf.len() { rem.push(self.peers[pi].rx_buf[k]); k += 1; }
+                self.peers[pi].rx_buf = rem;
+            }
+            if closed {
+                sock_close(fd);
+                self.peers[pi].alive = false;
+                if !self.peers[pi].node_name.is_empty() {
+                    let pname = copy_bytes(self.peers[pi].node_name.as_slice());
+                    // Only emit NodeDown if no other alive connection to the same node remains
+                    if self.find_alive_peer(pname.as_slice()).is_none() {
+                        events.push(DistEvent {
+                            kind: 2,
+                            from_node: pname,
+                            reg_name: Vec::new(),
+                            target_pid: 0,
+                            req_pid: 0,
+                            mon_ref: 0,
+                            target_is_reg: false,
+                            payload: Vec::new(),
+                        });
+                    }
+                }
+            }
+            pi += 1;
+        }
+        events
+    }
+}

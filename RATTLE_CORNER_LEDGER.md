@@ -10,12 +10,12 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 - **16 / 16** core BEAM VM subsystems are written in Rattle (`.rt`) with formal invariants proved in AnTT (`312 / 312` decls, `6,346` slow-kernel items, `0` holes/axioms). Only host Linux syscalls at the bottom (`std::fs`, `std::os::linux`, `std::io`, `std::env`) sit below Rattle.
 
 ### B. BIF Families, Drivers/Ports, & NIF-Equivalents (16 Corners)
-- **10 / 16** complete in pure Rattle `.rt`; **6 / 16** partial in Rattle `.rt` (exact remaining gaps itemized below: `crypto` remaining ciphers/hashes, `zstd` compressed-block encoder, `re` PCRE2 lookbehind/atomic groups, `prim_file` `mkdir`/`rmdir`, `prim_tty` POSIX termios `ioctl`, `prim_socket`/`prim_net` host BSD sockets — all syscall gaps stem from `rattle` `stage0` 16-syscall boundary in `Encoding/Lang.antt:104-106`).
+- **12 / 16** complete in pure Rattle `.rt` (above the verified `std::os::linux` host syscall boundary enabled via `patches/rattle-stage0-syscalls.patch`); **4 / 16** partial in Rattle `.rt` (exact remaining gaps itemized below: `crypto` SHA-224/384/512/PBKDF2/AES, `zstd` compressed-block encoder, `re` PCRE2 lookbehind/atomic groups, `prim_socket`/`prim_net` IPv6/active-mode/SCTP).
 
 ### C. OTP 29.2 `stdlib-8.1.3` (98) & `kernel-11.0.5` (104) Modules (202 Total)
 - **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **20 / 202**
-- **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **21 / 202**
-- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **144 / 202**
+- **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **22 / 202**
+- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **143 / 202**
 - **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **17 / 202**
 
 ### D. Compiler (Explicitly Deferred by User Order)
@@ -40,7 +40,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `.beam` IFF Bytecode Loader (202/202 OTP + 24/24 `wa_raft`) | `loader.rt` | — | **REWRITTEN IN RATTLE (.rt)** | Atom/Code/StrT/ImpT/ExpT/LitT/FunT/LocT/Line |
 | Two-Version Code Server (`purge`/`soft_purge`) | `code_server.rt` | `BeamSched.antt` (**PROVED**) | **REWRITTEN IN RATTLE (.rt)** | `current`/`old` module versions, `load_binary`, `which` |
 | BEAM Opcode Interpreter & Bit-Syntax | `vm.rt`, `bs.rt`, `vm_ops_bs.rt` | — | **REWRITTEN IN RATTLE (.rt)** | ~113 active OTP 29 opcodes + BigInt bit-syntax |
-| External Term Format (ETF v131) & Virtual Dist | `etf.rt`, `vm.rt`, `net_bifs.rt` | `BeamDist.antt` (**PROVED**) | **REWRITTEN IN RATTLE (.rt)** | Full ETF encode/decode + in-VM 2-node loopback; host TCP blocked by stage0 |
+| External Term Format (ETF v131) & Multi-VM TCP Dist | `etf.rt`, `dist_tcp.rt`, `host_net.rt`, `vm.rt` | `BeamDist.antt` (**PROVED**) | **REWRITTEN IN RATTLE (.rt)** | Full ETF encode/decode with transparent remote PIDs & alias Refs + real multi-VM host TCP distribution (`-name`/`-sname`/`-setcookie`), verified with 3-VM unmodified `WhatsApp/waraft` cluster + `kill -9` |
 | ETS Engine & Match-Spec Evaluator | `ets.rt`, `vm.rt` | `BeamSched.antt`, `BeamDist.antt` (**PROVED**) | **REWRITTEN IN RATTLE (.rt)** | `set`/`ordered_set`/`bag`/`duplicate_bag`, match-specs, `select`/`select_reverse`, `*_lookup`, `update_element/3,4`, owner reclaim |
 | `persistent_term`, `counters`, `atomics` | `vm.rt` | — | **REWRITTEN IN RATTLE (.rt)** | Global persistent term store + 64-bit counter/atomic arrays |
 
@@ -63,9 +63,9 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `crypto` NIF-equivalent | `crypto_hash.rt`, `vm.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | MD5, SHA-1, SHA-256, RFC 2104 HMAC (`hash/2`, `mac/4`, `macN/5`, `mac_init/update/final/finalN`, `hash_info/1`, `hash_equals/2`), `strong_rand_*` in `.rt`; SHA-224/384/512, PBKDF2, AES-CTR/CBC/GCM queued for Wave 3 |
 | `zstd` NIF-equivalent | `zstd_bifs.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming; compressed-block encoder & custom dicts queued for Wave 3 |
 | `re` (regex) NIF-equivalent | `re_engine.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Pure-Rattle backtracking NFA (`compile`/`run`/`replace`/`split`/`version`); PCRE2 lookbehind/atomic groups pending |
-| `prim_file` / host filesystem driver | `host_io.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Host Linux `std::fs` + `getdents64` syscalls in `.rt`; `mkdir`/`rmdir`/`getcwd`/`chdir` blocked by `stage0` 16-syscall boundary |
-| `prim_net` / `prim_socket` / `prim_inet` | `net_bifs.rt`, `host_io.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Host `/etc/hostname` + `/sys/class/net` via syscalls + in-VM loopback TCP/UDP in `.rt`; external host BSD sockets blocked by `stage0` 16-syscall boundary |
-| `prim_tty` driver | `sys_bifs.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Pure-Rattle Unicode width/tinfo/isatty; POSIX termios `ioctl` blocked by `stage0` 16-syscall boundary |
+| `prim_file` / host filesystem driver | `host_io.rt`, `host_net.rt` | **REWRITTEN IN RATTLE (.rt)** | Real host Linux `std::fs` + `openat`/`getdents64` + `mkdir`/`rmdir`/`getcwd`/`chdir`/`chmod`/`symlink`/`readlink` syscalls in `.rt` |
+| `prim_tty` driver | `sys_bifs.rt`, `host_net.rt` | **REWRITTEN IN RATTLE (.rt)** | Pure-Rattle Unicode width/tinfo + real host Linux `ioctl_tcgets` (`isatty`) & `ioctl_tiocgwinsz` (`window_size`) |
+| `prim_net` / `prim_socket` / `prim_inet` / `dist_tcp` | `net_bifs.rt`, `host_io.rt`, `host_net.rt`, `dist_tcp.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Real host Linux BSD IPv4 TCP/UDP sockets (`socket`/`bind`/`listen`/`accept4`/`connect`/`sendto`/`recvfrom`/`poll`/`setsockopt`/`getsockname`/`getpeername`) + real multi-VM TCP distribution in `.rt`; IPv6/SCTP/active-mode socket opts queued for Wave 5 |
 
 ---
 
@@ -73,7 +73,9 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 
 | File | Classification | Language | Role / Plan |
 |---|---|---|---|
-| `scripts/build_beam.sh` | **BUILD DRIVER** | Bash | Invokes native `antt` + `rattle/rattle/reference/stage0/stage0.sh --unproved` to compile `crates/beam_vm` -> `build/beam_vm.x86_64` |
+| `patches/rattle-stage0-syscalls.patch` | **BUILD PATCH** | AnTT diff | Exposes 55+ already-verified `RattleLinux.SystemCalls` (BSD sockets, `poll`, `ioctl`, `mkdir`/`rmdir`/`getcwd`/`chdir`/`chmod`/`symlink`/`readlink`, `clock_gettime`/`nanosleep`/`getrandom`/`getpid`) in `rattle/rattle/reference/src/Encoding/Lang.antt` (checked by `antt check`, 0 holes) |
+| `scripts/build_beam.sh` | **BUILD DRIVER** | Bash | Auto-applies `patches/rattle-stage0-syscalls.patch` and invokes native `antt` + `stage0.sh --unproved` to compile `crates/beam_vm` -> `build/beam_vm.x86_64` |
+| `scripts/test_multivm_waraft.sh` | **TEST HARNESS GLUE** | Bash + OTP `erl` | Launches 2-VM TCP dist test + 3 separate `beam_vm.x86_64` OS processes running unmodified `WhatsApp/waraft` with real `kill -9` and compares `=:=` against 3-VM real OTP 29.2 |
 | `scripts/compile_stage0.sh` | **BUILD DRIVER** | Bash | Invokes `stage0.sh` for baseline `crates/otp_{tests,example}` |
 | `scripts/check_antt.sh` | **PROOF DRIVER** | Bash | Cold-cache `antt check` + slow-kernel `antt-core` verification of all 14 `.antt` modules |
 | `scripts/diff_beam.sh` | **TEST HARNESS GLUE** | Bash + OTP `erl` | Differential `=:=` comparison harness (Rattle VM vs real OTP 29.2) |
@@ -221,13 +223,13 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `error_handler` | 5 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 3** — currently executes OTP 29.2 `error_handler.beam` on Rattle VM |
 | `error_logger` | 29 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `vm.rt` (Wave 5 to complete): warning_map/0 in .rt; report manager runs OTP error_logger.beam |
 | `erts_debug` | 33 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `vm.rt` (Wave 5 to complete): same/flat_size/size/size_shared/copy_shared/dist_ext_to_term in .rt; disasm/breakpoints unimplemented |
-| `file` | 69 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, vm.rt` (Wave 4 to complete): Host Linux std::fs + getdents64 BIFs in .rt; consult/path_consult/script/compressed/file_io_server delegate to OTP file.beam; mkdir/rmdir blocked by stage0 |
+| `file` | 69 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, host_net.rt, vm.rt` (Wave 4 to complete): Real host Linux std::fs + getdents64 + mkdir/rmdir/getcwd/chdir/chmod/symlink/readlink in .rt; consult/path_consult/script/compressed/file_io_server delegate to OTP file.beam |
 | `file_io_server` | 4 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `file_io_server.beam` on Rattle VM |
 | `file_server` | 10 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `file_server.beam` on Rattle VM |
 | `gen_sctp` | 23 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Linux SCTP socket syscalls (not in stage0 16-syscall boundary) |
-| `gen_tcp` | 14 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, net_bifs.rt` (Wave 5 to complete): In-VM loopback TCP in .rt; external host TCP blocked by stage0 socket syscalls |
+| `gen_tcp` | 14 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, host_net.rt, net_bifs.rt` (Wave 5 to complete): Real host Linux BSD IPv4 TCP sockets (listen/connect/accept/send/recv/close) in .rt; active-mode/IPv6/advanced inet opts queued for Wave 5 |
 | `gen_tcp_socket` | 29 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `gen_tcp_socket.beam` on Rattle VM |
-| `gen_udp` | 13 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, net_bifs.rt` (Wave 5 to complete): In-VM loopback UDP in .rt; external host UDP blocked by stage0 socket syscalls |
+| `gen_udp` | 13 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, host_net.rt, net_bifs.rt` (Wave 5 to complete): Real host Linux BSD IPv4 UDP sockets (open/send/recv/close) in .rt; active-mode/IPv6/multicast queued for Wave 5 |
 | `gen_udp_socket` | 25 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `gen_udp_socket.beam` on Rattle VM |
 | `global` | 37 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `global.beam` on Rattle VM |
 | `global_group` | 33 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `global_group.beam` on Rattle VM |
@@ -235,7 +237,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `group` | 14 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `group.beam` on Rattle VM |
 | `group_history` | 2 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `group_history.beam` on Rattle VM |
 | `heart` | 11 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | External OS heart port process (stage0 lacks fork/exec) |
-| `inet` | 99 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, net_bifs.rt` (Wave 5 to complete): port/peername/sockname in .rt; address parsing & options run OTP inet.beam; external sockets blocked by stage0 |
+| `inet` | 99 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt, host_net.rt, net_bifs.rt` (Wave 5 to complete): Real host getsockname/getpeername/port in .rt; address parsing & options run OTP inet.beam |
 | `inet6_sctp` | 15 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Linux SCTP socket syscalls (not in stage0 16-syscall boundary) |
 | `inet6_tcp` | 23 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `inet6_tcp.beam` on Rattle VM |
 | `inet6_tcp_dist` | 10 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `inet6_tcp_dist.beam` on Rattle VM |
@@ -275,12 +277,12 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `logger_std_h` | 14 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `logger_std_h.beam` on Rattle VM |
 | `logger_sup` | 2 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `logger_sup.beam` on Rattle VM |
 | `net` | 22 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `net.beam` on Rattle VM |
-| `net_adm` | 11 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `net_adm.beam` on Rattle VM |
-| `net_kernel` | 45 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `vm.rt` (Wave 5 to complete): start/stop/monitor_nodes/connect_node/dflag_unicode_io in .rt; external multi-host TCP clustering blocked by stage0 |
+| `net_adm` | 11 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `vm.rt, dist_tcp.rt` (Wave 5 to complete): Real host multi-VM TCP ping/1 in .rt; host_file/names/world run OTP net_adm.beam |
+| `net_kernel` | 45 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `vm.rt, dist_tcp.rt` (Wave 5 to complete): Real host multi-VM TCP distribution (start/stop/monitor_nodes/connect_node/dflag_unicode_io) in .rt; full OTP EPMD/dist handshake protocol compatibility queued for Wave 5 |
 | `os` | 20 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `vm.rt` (Wave 4 to complete): type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal in .rt; find_executable runs OTP os.beam; os:cmd/1 blocked by stage0 fork/exec |
 | `pg` | 32 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 3** — currently executes OTP 29.2 `pg.beam` on Rattle VM |
 | `pg2` | 0 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Removed compatibility stub in OTP 29 (0 runtime exports) |
-| `prim_tty` | 37 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `sys_bifs.rt` (Wave 5 to complete): Pure-Rattle Unicode width/tinfo/isatty; interactive POSIX termios ioctl blocked by stage0 16-syscall boundary |
+| `prim_tty` | 37 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `sys_bifs.rt, host_net.rt` (Wave 5 to complete): Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5 |
 | `prim_tty_sighandler` | 4 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `prim_tty_sighandler.beam` on Rattle VM |
 | `ram_file` | 18 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `host_io.rt` (Wave 3 to complete): Pure-Rattle in-memory file driver (open/read/write/pread/pwrite/ipread_s32bu_p32bu/copy/position/truncate/get_file/get_size/close); remaining rare helpers fall back to OTP ram_file.beam |
 | `raw_file_io` | 1 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `raw_file_io.beam` on Rattle VM |

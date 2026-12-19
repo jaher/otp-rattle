@@ -16,6 +16,7 @@ use crate::atom::{
 use crate::bifs_data::list_to_vec;
 use crate::bifs_math::BifResult;
 use crate::heap::{Heap, HeapObj, NativeRecordObj, Term};
+use crate::host_net::{host_isatty, host_tty_winsize};
 use crate::process::Process;
 use crate::term::map_put_sorted;
 
@@ -204,7 +205,37 @@ fn unicode_char_width(cp: i64) -> i64 {
 
 pub fn dispatch_prim_tty(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
     if args.len() == 1 && bytes_eq(f, b"isatty") {
-        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        let fd: u32 = match args[0] {
+            Term::Small(n) if n >= 0 => n as u32,
+            Term::Atom(a) => {
+                let s = atoms.get_bytes(a);
+                if bytes_eq(s, b"stdin") { 0 }
+                else if bytes_eq(s, b"stdout") { 1 }
+                else if bytes_eq(s, b"stderr") { 2 }
+                else { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+            }
+            _ => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+        };
+        return BifResult::Ok(Term::Atom(if host_isatty(fd) { ATOM_TRUE } else { ATOM_FALSE }));
+    }
+    if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"window_size") {
+        match host_tty_winsize(1) {
+            Some((cols, rows)) => {
+                let mut pair = Vec::new();
+                pair.push(Term::Small(cols as i64));
+                pair.push(Term::Small(rows as i64));
+                let mut ok = Vec::new();
+                ok.push(Term::Atom(ATOM_OK));
+                ok.push(heap.alloc_tuple(pair));
+                return BifResult::Ok(heap.alloc_tuple(ok));
+            }
+            None => {
+                let mut err = Vec::new();
+                err.push(Term::Atom(ATOM_ERROR));
+                err.push(Term::Atom(atoms.intern(b"enotsup")));
+                return BifResult::Ok(heap.alloc_tuple(err));
+            }
+        }
     }
     if args.is_empty() && bytes_eq(f, b"sizeof_wchar") {
         return BifResult::Ok(Term::Small(4));

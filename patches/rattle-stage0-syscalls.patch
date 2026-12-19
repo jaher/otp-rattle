@@ -1,0 +1,22 @@
+diff --git a/rattle/reference/src/Encoding/Lang.antt b/rattle/reference/src/Encoding/Lang.antt
+index ea90b5f94..7725ed2f5 100644
+--- a/rattle/reference/src/Encoding/Lang.antt
++++ b/rattle/reference/src/Encoding/Lang.antt
+@@ -103,7 +103,16 @@ intrinsics =
+     ++ map (λ row. (row.0, on_lanes row.1)) vector_intrinsics
+     ++ map (λ name. (name, of_mir (Mir.system_call name))) [ "read", "write", "open", "openat",
+         "exit_group", "close", "fstat", "newfstatat", "pwrite64", "renameat2", "unlinkat",
+-        "getdents64", "lseek", "pread64", "statx", "report" ]
++        "getdents64", "lseek", "pread64", "statx", "report",
++        "socket", "socketpair", "bind", "listen", "accept", "accept4", "accept4_no_address",
++        "connect", "sendto", "recvfrom", "recvfrom_no_address", "shutdown",
++        "getsockname", "getpeername", "setsockopt_reuseaddr", "setsockopt_reuseport",
++        "setsockopt_nodelay", "setsockopt_broadcast", "setsockopt_keepalive", "getsockopt_error",
++        "poll", "ppoll", "ioctl_fionbio", "ioctl_fionread", "ioctl_tcgets", "ioctl_tiocgwinsz",
++        "mkdir", "mkdirat", "rmdir", "getcwd", "chdir", "fchdir", "chmod", "fchmod",
++        "link", "symlink", "readlink", "ftruncate", "truncate", "fsync", "fdatasync",
++        "fadvise64", "fallocate", "stat", "lstat", "access", "pipe2", "dup2",
++        "clock_gettime", "gettimeofday", "nanosleep", "getrandom", "getpid", "getppid", "uname" ]
+ 
+ abbrev pub intrinsic_of : Item → Option Intrinsic
+ intrinsic_of it =

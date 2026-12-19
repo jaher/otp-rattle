@@ -15,10 +15,12 @@ mod bigint;
 mod bs;
 mod code_server;
 mod crypto_hash;
+mod dist_tcp;
 mod etf;
 mod ets;
 mod heap;
 mod host_io;
+mod host_net;
 mod loader;
 mod mailbox;
 mod net_bifs;
@@ -155,6 +157,63 @@ fn load_and_report_beam(path_bytes: &[u8], atoms: &mut AtomTable) -> bool {
     true
 }
 
+fn parse_u64_cli(s: &[u8]) -> Option<u64> {
+    if s.is_empty() { return None; }
+    let mut acc: u64 = 0;
+    let mut i: usize = 0;
+    while i < s.len() {
+        let b = s[i];
+        if b < b'0' || b > b'9' { return None; }
+        acc = acc * 10 + (b - b'0') as u64;
+        i += 1;
+    }
+    Some(acc)
+}
+
+fn parse_peer_spec(s: &[u8]) -> Option<(Vec<u8>, [u8; 4], u16)> {
+    // Format: <node_name>=<a.b.c.d>:<port>
+    let mut eq_pos: Option<usize> = None;
+    let mut col_pos: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < s.len() {
+        if s[i] == b'=' && eq_pos.is_none() { eq_pos = Some(i); }
+        else if s[i] == b':' { col_pos = Some(i); }
+        i += 1;
+    }
+    let eq = match eq_pos { Some(p) if p > 0 => p, _ => return None };
+    let col = match col_pos { Some(p) if p > eq + 1 && p + 1 < s.len() => p, _ => return None };
+    let node = copy_bytes(&s[0..eq]);
+    let port = match parse_u64_cli(&s[col + 1..s.len()]) {
+        Some(v) if v <= 65535 => v as u16,
+        _ => return None,
+    };
+    let ip_s = &s[eq + 1..col];
+    let mut ip: [u8; 4] = [127, 0, 0, 1];
+    let mut part: usize = 0;
+    let mut acc: u64 = 0;
+    let mut has_dig = false;
+    let mut k: usize = 0;
+    while k < ip_s.len() {
+        let b = ip_s[k];
+        if b == b'.' {
+            if !has_dig || part >= 3 || acc > 255 { return None; }
+            ip[part] = acc as u8;
+            part += 1;
+            acc = 0;
+            has_dig = false;
+        } else if b >= b'0' && b <= b'9' {
+            acc = acc * 10 + (b - b'0') as u64;
+            has_dig = true;
+        } else {
+            return None;
+        }
+        k += 1;
+    }
+    if !has_dig || part != 3 || acc > 255 { return None; }
+    ip[3] = acc as u8;
+    Some((node, ip, port))
+}
+
 fn main() -> u8 {
     let mut argv: Vec<Vec<u8>> = Vec::new();
     let mut args = env::args();
@@ -188,14 +247,40 @@ fn main() -> u8 {
         return 0;
     }
 
-    // Standard BEAM runner mode: [-pa <dir>]... -eval <mod> <fun>
+    // Standard BEAM runner mode:
+    //   [-pa <dir>]... [-name|-sname <node>] [-setcookie <cookie>]
+    //   [-dist-port <port>] [-peer <node>=<ip>:<port>]... [-max-steps <N>]
+    //   -eval <mod> <fun>
     let mut vm = BeamVm::new();
     let mut eval_mod: Option<Vec<u8>> = None;
     let mut eval_fun: Option<Vec<u8>> = None;
+    let mut dist_node: Option<Vec<u8>> = None;
+    let mut dist_cookie: Option<Vec<u8>> = None;
+    let mut dist_port: u16 = 0;
+    let mut max_steps: Option<u64> = None;
     let mut i: usize = 0;
     while i < argv.len() {
         if bytes_eq(argv[i].as_slice(), b"-pa") && i + 1 < argv.len() {
             vm.code.add_path(argv[i + 1].as_slice());
+            i += 2;
+        } else if (bytes_eq(argv[i].as_slice(), b"-name") || bytes_eq(argv[i].as_slice(), b"-sname")) && i + 1 < argv.len() {
+            dist_node = Some(copy_bytes(argv[i + 1].as_slice()));
+            i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-setcookie") && i + 1 < argv.len() {
+            dist_cookie = Some(copy_bytes(argv[i + 1].as_slice()));
+            i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-dist-port") && i + 1 < argv.len() {
+            if let Some(p) = parse_u64_cli(argv[i + 1].as_slice()) {
+                if p <= 65535 { dist_port = p as u16; }
+            }
+            i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-peer") && i + 1 < argv.len() {
+            if let Some((pn, ip4, port)) = parse_peer_spec(argv[i + 1].as_slice()) {
+                vm.dist_tcp.add_hint(pn.as_slice(), ip4, port);
+            }
+            i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-max-steps") && i + 1 < argv.len() {
+            max_steps = parse_u64_cli(argv[i + 1].as_slice());
             i += 2;
         } else if bytes_eq(argv[i].as_slice(), b"-eval") && i + 2 < argv.len() {
             eval_mod = Some(copy_bytes(argv[i + 1].as_slice()));
@@ -206,10 +291,20 @@ fn main() -> u8 {
         }
     }
 
+    if let Some(dn) = dist_node {
+        let ck_slice_opt = match &dist_cookie {
+            Some(c) => Some(c.as_slice()),
+            None => None,
+        };
+        vm.init_distribution(dn.as_slice(), ck_slice_opt, dist_port);
+    } else if let Some(ck) = dist_cookie {
+        vm.cookie = vm.atoms.intern(ck.as_slice());
+    }
+
     let (m_bytes, f_bytes) = match (eval_mod, eval_fun) {
         (Some(m), Some(f)) => (m, f),
         _ => {
-            println_bytes(b"Usage: beam_vm [-pa <dir>]... -eval <mod> <fun>");
+            println_bytes(b"Usage: beam_vm [-pa <dir>]... [-name <node>] [-setcookie <cookie>] -eval <mod> <fun>");
             return 2;
         }
     };
@@ -231,7 +326,11 @@ fn main() -> u8 {
         }
     };
 
-    let finished = vm.run_until_proc_exits(root_idx, 10_000_000);
+    let step_budget = match max_steps {
+        Some(n) => n,
+        None => if vm.dist_tcp.active { 200_000_000 } else { 10_000_000 },
+    };
+    let finished = vm.run_until_proc_exits(root_idx, step_budget);
     if !finished {
         println_bytes(b"[ERR] step limit or deadlock");
         return 4;

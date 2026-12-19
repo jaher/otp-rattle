@@ -227,7 +227,7 @@ i_three_member_quorum_and_handover() ->
     DbBase = "/tmp/wa_raft_phase_i/quorum",
     _ = file:delete(filename:join([DbBase, "qtest.1", "state"])),
     ok = application:set_env(quorum_app, raft_database, DbBase),
-    ok = application:set_env(quorum_app, raft_heartbeat_interval_ms, 25),
+    ok = application:set_env(quorum_app, raft_heartbeat_interval_ms, 200),
     ok = application:set_env(quorum_app, raft_election_timeout_ms, 5000),
     ok = application:set_env(quorum_app, raft_election_timeout_ms_max, 6000),
     ok = application:set_env(quorum_app, raft_election_weight, 5),

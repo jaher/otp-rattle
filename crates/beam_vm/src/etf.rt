@@ -4,7 +4,7 @@
 //! directly into a `Heap` + `AtomTable`.
 
 use std::vec::Vec;
-use crate::atom::{AtomTable, copy_bytes};
+use crate::atom::{ATOM_NONODE, AtomId, AtomTable, copy_bytes};
 use crate::heap::{BigIntObj, FunObj, Heap, HeapObj, Term};
 use crate::term::{bigint_to_term, map_put_sorted, read_bit};
 use crate::zlib::decompress_zlib;
@@ -33,6 +33,15 @@ fn read_u64_be(buf: &[u8], pos: &mut usize) -> Option<u64> {
 }
 
 pub fn decode_etf(buf: &[u8], heap: &mut Heap, atoms: &mut AtomTable) -> Option<Term> {
+    decode_etf_with_node(buf, heap, atoms, ATOM_NONODE)
+}
+
+pub fn decode_etf_with_node(
+    buf: &[u8],
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    local_node: AtomId,
+) -> Option<Term> {
     if buf.is_empty() || buf[0] != 131 {
         return None;
     }
@@ -46,12 +55,18 @@ pub fn decode_etf(buf: &[u8], heap: &mut Heap, atoms: &mut AtomTable) -> Option<
             None => return None,
         };
         let mut dpos: usize = 0;
-        return decode_tag(decomp.as_slice(), &mut dpos, heap, atoms);
+        return decode_tag(decomp.as_slice(), &mut dpos, heap, atoms, local_node);
     }
-    decode_tag(buf, &mut pos, heap, atoms)
+    decode_tag(buf, &mut pos, heap, atoms, local_node)
 }
 
-fn decode_tag(buf: &[u8], pos: &mut usize, heap: &mut Heap, atoms: &mut AtomTable) -> Option<Term> {
+fn decode_tag(
+    buf: &[u8],
+    pos: &mut usize,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    local_node: AtomId,
+) -> Option<Term> {
     if *pos >= buf.len() {
         return None;
     }
@@ -96,7 +111,7 @@ fn decode_tag(buf: &[u8], pos: &mut usize, heap: &mut Heap, atoms: &mut AtomTabl
         *pos += len;
         return Some(Term::Atom(id));
     }
-    decode_compound_tag(tag, buf, pos, heap, atoms)
+    decode_compound_tag(tag, buf, pos, heap, atoms, local_node)
 }
 
 fn decode_compound_tag(
@@ -105,6 +120,7 @@ fn decode_compound_tag(
     pos: &mut usize,
     heap: &mut Heap,
     atoms: &mut AtomTable,
+    local_node: AtomId,
 ) -> Option<Term> {
     if tag == 104 || tag == 105 {
         // SMALL_TUPLE_EXT / LARGE_TUPLE_EXT
@@ -119,7 +135,7 @@ fn decode_compound_tag(
         let mut elems: Vec<Term> = Vec::new();
         let mut i: usize = 0;
         while i < arity {
-            let e = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            let e = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
             elems.push(e);
             i += 1;
         }
@@ -139,11 +155,11 @@ fn decode_compound_tag(
         let mut elems: Vec<Term> = Vec::new();
         let mut i: usize = 0;
         while i < len {
-            let e = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            let e = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
             elems.push(e);
             i += 1;
         }
-        let mut acc = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let mut acc = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
         let mut j = elems.len();
         while j > 0 {
             j -= 1;
@@ -171,7 +187,7 @@ fn decode_compound_tag(
         let total_bits = if len == 0 { 0 } else { (len - 1) * 8 + last_bits };
         return Some(heap.alloc_bitstring(bytes, 0, total_bits));
     }
-    decode_ext_tag(tag, buf, pos, heap, atoms)
+    decode_ext_tag(tag, buf, pos, heap, atoms, local_node)
 }
 
 fn decode_ext_tag(
@@ -180,6 +196,7 @@ fn decode_ext_tag(
     pos: &mut usize,
     heap: &mut Heap,
     atoms: &mut AtomTable,
+    local_node: AtomId,
 ) -> Option<Term> {
     if tag == 110 || tag == 111 {
         // SMALL_BIG_EXT / LARGE_BIG_EXT
@@ -220,8 +237,8 @@ fn decode_ext_tag(
         let mut pairs: Vec<(Term, Term)> = Vec::new();
         let mut i: usize = 0;
         while i < arity {
-            let k = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
-            let v = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+            let k = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
+            let v = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
             map_put_sorted(heap, atoms, &mut pairs, k, v);
             i += 1;
         }
@@ -229,9 +246,9 @@ fn decode_ext_tag(
     }
     if tag == 113 {
         // EXPORT_EXT: Mod, Fun, Arity
-        let m = match decode_tag(buf, pos, heap, atoms) { Some(Term::Atom(a)) => a, _ => return None };
-        let f = match decode_tag(buf, pos, heap, atoms) { Some(Term::Atom(a)) => a, _ => return None };
-        let a = match decode_tag(buf, pos, heap, atoms) { Some(Term::Small(n)) => n as usize, _ => return None };
+        let m = match decode_tag(buf, pos, heap, atoms, local_node) { Some(Term::Atom(a)) => a, _ => return None };
+        let f = match decode_tag(buf, pos, heap, atoms, local_node) { Some(Term::Atom(a)) => a, _ => return None };
+        let a = match decode_tag(buf, pos, heap, atoms, local_node) { Some(Term::Small(n)) => n as usize, _ => return None };
         return Some(heap.alloc_fun(FunObj {
             is_export: true,
             mod_atom: m,
@@ -244,7 +261,7 @@ fn decode_ext_tag(
     }
     if tag == 88 || tag == 103 {
         // NEW_PID_EXT (88) / PID_EXT (103): node atom + id(4) + serial(4) + creation(4 or 1)
-        let _node = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let node_t = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
         let id = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
         let serial = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
         if tag == 88 {
@@ -253,11 +270,17 @@ fn decode_ext_tag(
             if *pos >= buf.len() { return None; }
             *pos += 1;
         }
+        if let Term::Atom(na) = node_t {
+            if local_node != ATOM_NONODE && na != local_node && na != ATOM_NONODE {
+                // Transparent remote PID: high 32 bits = remote node AtomId, low 32 bits = remote local PID
+                return Some(Term::Pid(((na as u64) << 32) | (id & 0xFFFF_FFFF)));
+            }
+        }
         return Some(Term::Pid((serial << 32) | id));
     }
     if tag == 120 {
         // V4_PORT_EXT (120): node atom + id(8) + creation(4)
-        let _node = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let _node = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
         let id = match read_u64_be(buf, pos) { Some(v) => v, None => return None };
         let _cre = match read_u32_be(buf, pos) { Some(v) => v, None => return None };
         return Some(Term::Port(id));
@@ -265,7 +288,7 @@ fn decode_ext_tag(
     if tag == 90 {
         // NEWER_REFERENCE_EXT (90): len(2) + node + creation(4) + len*u32
         let len = (match read_u16_be(buf, pos) { Some(v) => v, None => return None }) as usize;
-        let _node = match decode_tag(buf, pos, heap, atoms) { Some(t) => t, None => return None };
+        let node_t = match decode_tag(buf, pos, heap, atoms, local_node) { Some(t) => t, None => return None };
         let _cre = match read_u32_be(buf, pos) { Some(v) => v, None => return None };
         let mut r0: u64 = 0;
         let mut r1: u64 = 0;
@@ -274,6 +297,12 @@ fn decode_ext_tag(
             let w = match read_u32_be(buf, pos) { Some(v) => v as u64, None => return None };
             if i == 0 { r0 = w; } else if i == 1 { r1 = w; }
             i += 1;
+        }
+        if let Term::Atom(na) = node_t {
+            if local_node != ATOM_NONODE && na != local_node && na != ATOM_NONODE {
+                // Transparent remote Ref (enables cross-VM gen_server/gen_statem alias replies!)
+                return Some(Term::Ref(((na as u64) << 32) | (r0 & 0xFFFF_FFFF)));
+            }
         }
         return Some(Term::Ref((r1 << 32) | r0));
     }
@@ -300,13 +329,30 @@ fn push_u64_be(out: &mut Vec<u8>, v: u64) {
 /// Encodes an Erlang term to External Term Format (ETF v131).
 /// Maps to `erts/emulator/beam/external.c` (`term_to_binary`).
 pub fn encode_etf(term: Term, heap: &Heap, atoms: &AtomTable) -> Vec<u8> {
+    encode_etf_with_node(term, heap, atoms, ATOM_NONODE)
+}
+
+pub fn encode_etf_with_node(term: Term, heap: &Heap, atoms: &AtomTable, local_node: AtomId) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(131u8);
-    encode_term_into(term, heap, atoms, &mut out);
+    encode_term_into(term, heap, atoms, local_node, &mut out);
     out
 }
 
-fn encode_term_into(term: Term, heap: &Heap, atoms: &AtomTable, out: &mut Vec<u8>) {
+fn push_node_atom(atoms: &AtomTable, node_atom: AtomId, out: &mut Vec<u8>) {
+    let node = atoms.get_bytes(node_atom);
+    if node.len() <= 255 {
+        out.push(119u8);
+        out.push(node.len() as u8);
+    } else {
+        out.push(118u8);
+        push_u16_be(out, node.len() as u16);
+    }
+    let mut i: usize = 0;
+    while i < node.len() { out.push(node[i]); i += 1; }
+}
+
+fn encode_term_into(term: Term, heap: &Heap, atoms: &AtomTable, local_node: AtomId, out: &mut Vec<u8>) {
     match term {
         Term::Small(n) => {
             if n >= 0 && n <= 255 {
@@ -349,38 +395,35 @@ fn encode_term_into(term: Term, heap: &Heap, atoms: &AtomTable, out: &mut Vec<u8
         Term::Pid(p) => {
             // NEW_PID_EXT (88): node atom + id(4) + serial(4) + creation(4)
             out.push(88u8);
-            let node = b"nonode@nohost";
-            out.push(119u8);
-            out.push(node.len() as u8);
-            let mut i: usize = 0;
-            while i < node.len() { out.push(node[i]); i += 1; }
-            push_u32_be(out, (p & 0xFFFF_FFFF) as u32);
-            push_u32_be(out, ((p >> 32) & 0xFFFF_FFFF) as u32);
-            push_u32_be(out, 0u32);
+            let hi = ((p >> 32) & 0xFFFF_FFFF) as u32;
+            let lo = (p & 0xFFFF_FFFF) as u32;
+            let pid_node = if hi == 0 || local_node == ATOM_NONODE { local_node } else { hi };
+            let serial = if local_node == ATOM_NONODE { hi } else { 0u32 };
+            let creation = if pid_node == ATOM_NONODE { 0u32 } else { 1u32 };
+            push_node_atom(atoms, pid_node, out);
+            push_u32_be(out, lo);
+            push_u32_be(out, serial);
+            push_u32_be(out, creation);
         }
         Term::Port(p) => {
             // V4_PORT_EXT (120): node atom + id(8) + creation(4)
             out.push(120u8);
-            let node = b"nonode@nohost";
-            out.push(119u8);
-            out.push(node.len() as u8);
-            let mut i: usize = 0;
-            while i < node.len() { out.push(node[i]); i += 1; }
+            push_node_atom(atoms, local_node, out);
             push_u64_be(out, p);
-            push_u32_be(out, 0u32);
+            push_u32_be(out, if local_node == ATOM_NONODE { 0u32 } else { 1u32 });
         }
         Term::Ref(r) => {
             // NEWER_REFERENCE_EXT (90): len(2)=3 + node + creation(4) + 3*u32
             out.push(90u8);
             push_u16_be(out, 3u16);
-            let node = b"nonode@nohost";
-            out.push(119u8);
-            out.push(node.len() as u8);
-            let mut i: usize = 0;
-            while i < node.len() { out.push(node[i]); i += 1; }
-            push_u32_be(out, 0u32);
-            push_u32_be(out, (r & 0xFFFF_FFFF) as u32);
-            push_u32_be(out, ((r >> 32) & 0xFFFF_FFFF) as u32);
+            let hi = ((r >> 32) & 0xFFFF_FFFF) as u32;
+            let lo = (r & 0xFFFF_FFFF) as u32;
+            let ref_node = if hi == 0 || local_node == ATOM_NONODE { local_node } else { hi };
+            let r1 = if local_node == ATOM_NONODE { hi } else { 0u32 };
+            push_node_atom(atoms, ref_node, out);
+            push_u32_be(out, if ref_node == ATOM_NONODE { 0u32 } else { 1u32 });
+            push_u32_be(out, lo);
+            push_u32_be(out, r1);
             push_u32_be(out, 0u32);
         }
         Term::Boxed(idx) => {
@@ -425,7 +468,7 @@ fn encode_term_into(term: Term, heap: &Heap, atoms: &AtomTable, out: &mut Vec<u8
                     }
                     let mut i: usize = 0;
                     while i < es.len() {
-                        encode_term_into(es[i], heap, atoms, out);
+                        encode_term_into(es[i], heap, atoms, local_node, out);
                         i += 1;
                     }
                 }
@@ -464,10 +507,10 @@ fn encode_term_into(term: Term, heap: &Heap, atoms: &AtomTable, out: &mut Vec<u8
                         push_u32_be(out, elems.len() as u32);
                         let mut i: usize = 0;
                         while i < elems.len() {
-                            encode_term_into(elems[i], heap, atoms, out);
+                            encode_term_into(elems[i], heap, atoms, local_node, out);
                             i += 1;
                         }
-                        encode_term_into(cur, heap, atoms, out);
+                        encode_term_into(cur, heap, atoms, local_node, out);
                     }
                 }
                 HeapObj::Binary(bin) => {
@@ -518,16 +561,16 @@ fn encode_term_into(term: Term, heap: &Heap, atoms: &AtomTable, out: &mut Vec<u8
                     push_u32_be(out, pairs.len() as u32);
                     let mut i: usize = 0;
                     while i < pairs.len() {
-                        encode_term_into(pairs[i].0, heap, atoms, out);
-                        encode_term_into(pairs[i].1, heap, atoms, out);
+                        encode_term_into(pairs[i].0, heap, atoms, local_node, out);
+                        encode_term_into(pairs[i].1, heap, atoms, local_node, out);
                         i += 1;
                     }
                 }
                 HeapObj::Fun(f) if f.is_export => {
                     out.push(113u8); // EXPORT_EXT
-                    encode_term_into(Term::Atom(f.mod_atom), heap, atoms, out);
-                    encode_term_into(Term::Atom(f.fun_atom), heap, atoms, out);
-                    encode_term_into(Term::Small(f.arity as i64), heap, atoms, out);
+                    encode_term_into(Term::Atom(f.mod_atom), heap, atoms, local_node, out);
+                    encode_term_into(Term::Atom(f.fun_atom), heap, atoms, local_node, out);
+                    encode_term_into(Term::Small(f.arity as i64), heap, atoms, local_node, out);
                 }
                 _ => {
                     out.push(106u8);
