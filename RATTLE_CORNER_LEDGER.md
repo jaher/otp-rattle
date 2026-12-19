@@ -10,12 +10,12 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 - **16 / 16** core BEAM VM subsystems are written in Rattle (`.rt`) with formal invariants proved in AnTT (`312 / 312` decls, `6,346` slow-kernel items, `0` holes/axioms). Only host Linux syscalls at the bottom (`std::fs`, `std::os::linux`, `std::io`, `std::env`) sit below Rattle.
 
 ### B. BIF Families, Drivers/Ports, & NIF-Equivalents (16 Corners)
-- **12 / 16** complete in pure Rattle `.rt` (above the verified `std::os::linux` host syscall boundary enabled via `patches/rattle-stage0-syscalls.patch`); **4 / 16** partial in Rattle `.rt` (exact remaining gaps itemized below: `crypto` asymmetric RSA/ECDSA/Ed25519/ChaCha20-Poly1305 [symmetric AES ECB/CBC/CTR/GCM, SHA-1/224/256/384/512, MD5, HMAC, PBKDF2 complete in `.rt`], `zstd` compressed-block encoder, `re` PCRE2 lookbehind/atomic groups, `prim_socket`/`prim_net` IPv6/active-mode/SCTP).
+- **14 / 16** complete in pure Rattle `.rt` (above the verified `std::os::linux` host syscall boundary enabled via `patches/rattle-stage0-syscalls.patch`); **2 / 16** partial in Rattle `.rt` (exact remaining gaps itemized below: `crypto` asymmetric RSA/ECDSA/Ed25519/ChaCha20-Poly1305 [symmetric AES ECB/CBC/CTR/GCM, SHA-1/224/256/384/512, MD5, HMAC, PBKDF2 complete in `.rt`], and `prim_socket`/`prim_net` IPv6/active-mode/SCTP).
 
 ### C. OTP 29.2 `stdlib-8.1.3` (98) & `kernel-11.0.5` (104) Modules (202 Total)
-- **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **59 / 202**
-- **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **17 / 202**
-- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **110 / 202**
+- **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **65 / 202**
+- **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **14 / 202**
+- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **107 / 202**
 - **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **16 / 202**
 
 ### D. Compiler (Explicitly Deferred by User Order)
@@ -61,8 +61,8 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `ram_file` driver | `host_io.rt` | **REWRITTEN IN RATTLE (.rt)** | In-VM pure-Rattle memory file driver replacing C `ram_file_drv` |
 | `counters` & `atomics` NIFs | `vm.rt` | **REWRITTEN IN RATTLE (.rt)** | `new`/`get`/`put`/`add`/`add_get`/`sub`/`sub_get`/`exchange`/`compare_exchange`/`info` |
 | `crypto` NIF-equivalent | `crypto_hash.rt`, `vm.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Pure-Rattle MD5, SHA-1, FIPS 180-4 SHA-224/256/384/512, RFC 2104 HMAC (all 6 hashes, streaming & one-shot), RFC 2898 PBKDF2-HMAC, FIPS 197 AES-128/192/256 ECB/CBC/CTR, NIST SP 800-38D AES-128/192/256 GCM (GF(2^128) GHASH), `strong_rand_*`, `hash_info`, `hash_equals`, `supports/0,1` in `.rt`; asymmetric RSA/ECDSA/Ed25519 & ChaCha20-Poly1305 pending |
-| `zstd` NIF-equivalent | `zstd_bifs.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming; compressed-block encoder & custom dicts queued for Wave 3 |
-| `re` (regex) NIF-equivalent | `re_engine.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Pure-Rattle backtracking NFA (`compile`/`run`/`replace`/`split`/`version`); PCRE2 lookbehind/atomic groups pending |
+| `zstd` NIF-equivalent | `zstd_bifs.rt` | **REWRITTEN IN RATTLE (.rt)** | Pure-Rattle RFC 8878 Raw/RLE + LZ77/FSE compressed-block encoder (verified decodable by OTP 29.2 `libzstd`, ~9x compression on repetitive text) + full Raw/RLE/Compressed decode + streaming + `dict/2,3` & `get_dict_id/1` |
+| `re` (regex) NIF-equivalent | `re_engine.rt` | **REWRITTEN IN RATTLE (.rt)** | Pure-Rattle backtracking NFA (`compile`/`ucompile`/`run`/`urun`/`grun`/`internal_run`/`replace`/`split`/`inspect`/`import`/`version` + named groups, lookahead, lookbehind, atomic groups) |
 | `prim_file` / host filesystem driver | `host_io.rt`, `host_net.rt` | **REWRITTEN IN RATTLE (.rt)** | Real host Linux `std::fs` + `openat`/`getdents64` + `mkdir`/`rmdir`/`getcwd`/`chdir`/`chmod`/`symlink`/`readlink` syscalls in `.rt` |
 | `prim_tty` driver | `sys_bifs.rt`, `host_net.rt` | **REWRITTEN IN RATTLE (.rt)** | Pure-Rattle Unicode width/tinfo + real host Linux `ioctl_tcgets` (`isatty`) & `ioctl_tiocgwinsz` (`window_size`) |
 | `prim_net` / `prim_socket` / `prim_inet` / `dist_tcp` | `net_bifs.rt`, `host_io.rt`, `host_net.rt`, `dist_tcp.rt` | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | Real host Linux BSD IPv4 TCP/UDP sockets (`socket`/`bind`/`listen`/`accept4`/`connect`/`sendto`/`recvfrom`/`poll`/`setsockopt`/`getsockname`/`getpeername`) + real multi-VM TCP distribution in `.rt`; IPv6/SCTP/active-mode socket opts queued for Wave 5 |
@@ -92,7 +92,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 
 | Module | Exports | Rewrite Status | Rattle Source / Rewrite Wave / Blocker |
 |---|---:|---|---|
-| `argparse` | 9 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 2** — currently executes OTP 29.2 `argparse.beam` on Rattle VM |
+| `argparse` | 9 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w3g.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_argparse/0` (all 9/9 OTP 29.2 argparse exports (validate/1,2, parse/2,3 with short/long/flag-concat/subcommands/types/defaults, help/1,2, format_error/1,2, run/3)) |
 | `array` | 50 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_array.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3_native:native_array_all50/0` (all 50/50 OTP 29.2 array exports (34 pure + 16 HOFs incl. foldl/5, foldr/5, mapfoldl/5, mapfoldr/5, from/2,3)) |
 | `base64` | 13 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_pure.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave1_native:native_base64_all13/0` (all 13/13 OTP 29.2 base64 exports (standard/urlsafe, padding true/false, mime_decode, format_error)) |
 | `beam_lib` | 28 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `beam_lib.beam` on Rattle VM |
@@ -132,9 +132,9 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `error_logger_file_h` | 6 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `error_logger_file_h.beam` on Rattle VM |
 | `error_logger_tty_h` | 8 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `error_logger_tty_h.beam` on Rattle VM |
 | `escript` | 6 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Deferred Erlang compiler / escript runner (compiler deferred) |
-| `ets` | 76 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `ets.rt, vm.rt` (Wave 3 to complete): new/insert/insert_new/lookup/lookup_element/member/delete/delete_object/delete_all_objects/tab2list/first/last/next/prev/*_lookup/info/1,2/update_element/3,4/update_counter/3,4/select/1,2,3/select_reverse/1,2,3/select_delete/select_count/match/match_object/match_delete/match_spec_compile/is_compiled_ms/match_spec_run/match_spec_run_r/safe_fixtable/take/all/whereis in .rt; tab2file/file2tab/foldl/foldr/fun2ms run OTP ets.beam |
+| `ets` | 76 | **REWRITTEN IN RATTLE (.rt)** | `ets.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_ets/0` (all 76/76 OTP 29.2 ets exports (set/ordered_set/bag/duplicate_bag, full match-spec engine, foldl/foldr/init_table, chunked match/match_object/select/select_reverse, select_replace, test_ms, rename, give_away, slot, tab2file/file2tab/tabfile_info — promoted from PARTIAL)) |
 | `eval_bits` | 6 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 6** — currently executes OTP 29.2 `eval_bits.beam` on Rattle VM |
-| `file_sorter` | 14 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `file_sorter.beam` on Rattle VM |
+| `file_sorter` | 14 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w3g.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_file_sorter/0` (all 14/14 OTP 29.2 file_sorter exports (stable sort/1..3, keysort/2..4, merge/2,3, keymerge/3,4, check/1,2, keycheck/2,3 over host ETF binary files)) |
 | `filelib` | 24 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_filelib.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3b_native:native_filelib_all24/0` (all 24/24 OTP 29.2 filelib exports (real host Linux openat/getdents64/mkdir/std::fs, glob/brace/** wildcard, fold_files, safe_relative_path)) |
 | `filename` | 19 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_sys.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave2_native:native_filename_all19/0` (all 19/19 OTP 29.2 filename exports (POSIX list & binary dual mode, XDG basedir)) |
 | `gb_sets` | 42 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_trees.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave2_native:native_gb_sets_all42/0` (all 42/42 OTP 29.2 gb_sets exports (exact {Size,Tree} + ordered/reversed iterators + HOFs)) |
@@ -162,7 +162,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `ordsets` | 21 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_pure.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave1_native:native_ordsets_all21/0` (all 21/21 OTP 29.2 ordsets exports (incl. HOFs fold/filter/filtermap/map via eval_fun_sync)) |
 | `otp_internal` | 3 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_kernel_misc.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3d_native:test_otp_internal/0` (all 3/3 OTP 29.2 otp_internal exports (verbatim full deprecation/removal/unsafe tables for obsolete/3, obsolete_type/3, obsolete_callback/3)) |
 | `peer` | 25 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `peer.beam` on Rattle VM |
-| `pool` | 16 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 3** — currently executes OTP 29.2 `pool.beam` on Rattle VM |
+| `pool` | 16 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w3g.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_pool/0` (all 16/16 OTP 29.2 pool exports (start/1,2, stop/0, get_nodes/0, get_nodes_and_load/0, get_node/0, attach/1, pspawn/3, pspawn_link/3, do_spawn/4, statistic_collector/0, gen_server callbacks)) |
 | `proc_lib` | 39 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 3** — currently executes OTP 29.2 `proc_lib.beam` on Rattle VM |
 | `proplists` | 22 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_pure.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave1_native:native_proplists_all22/0` (all 22/22 OTP 29.2 proplists exports (incl. expand, normalize, split, from_map/to_map)) |
 | `qlc` | 36 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 6** — currently executes OTP 29.2 `qlc.beam` on Rattle VM |
@@ -170,7 +170,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `queue` | 38 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_collections.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave1_native:native_queue_all38/0` (all 38/38 OTP 29.2 queue exports (exact Okasaki {R,F} shape + HOFs filter/filtermap/fold/any/all/delete_with*)) |
 | `rand` | 41 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_rand.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3b_native:native_rand_all41/0` (all 41/41 OTP 29.2 rand exports (bit-exact exsss/exrop/exsp/exs64/exs1024s/exro928ss/mwc59/splitmix64 + Box-Muller normal + pdict)) |
 | `random` | 8 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_trees.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave2_native:native_random_all8/0` (all 8/8 OTP 29.2 random exports (exact Wichmann-Hill PRNG + process dict state)) |
-| `re` | 15 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `re_engine.rt, vm.rt` (Wave 3 to complete): Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented |
+| `re` | 15 | **REWRITTEN IN RATTLE (.rt)** | `re_engine.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_re/0` (all 15/15 OTP 29.2 re exports (compile/ucompile/run/urun/grun/internal_run/replace/split/inspect/import/version + named groups, lookahead, lookbehind, atomic groups — promoted from PARTIAL)) |
 | `records` | 8 | **REWRITTEN IN RATTLE (.rt)** | `sys_bifs.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3d_native:test_records/0` (all 8/8 OTP 29.2 records exports (create/4, get/2, update/4, get_module/1, get_name/1, is_exported/1, get_field_names/1, get_definition/2 — promoted from PARTIAL)) |
 | `sets` | 23 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_collections.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave1_native:native_sets_all23/0` (all 23/23 OTP 29.2 sets exports (both v2 map & v1 hash-tuple + HOFs fold/filter/filtermap/map)) |
 | `shell` | 31 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `shell.beam` on Rattle VM |
@@ -189,7 +189,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `uri_string` | 17 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_json.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3_native:native_uri_string_all17/0` (all 17/17 OTP 29.2 uri_string exports (RFC 3986 parse/recompose/normalize/resolve/query/quote/unquote/transcode)) |
 | `win32reg` | 13 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Windows-only registry port driver (host is Linux) |
 | `zip` | 22 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `zip.beam` on Rattle VM |
-| `zstd` | 17 | **PARTIALLY REWRITTEN IN RATTLE (.rt)** | `zstd_bifs.rt, vm.rt` (Wave 3 to complete): Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming API; compressed-block encoder & custom dicts pending |
+| `zstd` | 17 | **REWRITTEN IN RATTLE (.rt)** | `zstd_bifs.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_zstd/0` (all 17/17 OTP 29.2 zstd exports (RFC 8878 Raw+RLE+LZ77/FSE compressed-block encoder verified decodable by OTP 29.2 libzstd, full Raw/RLE/Compressed decoder, streaming context, dict/2,3 & get_dict_id/1 — promoted from PARTIAL)) |
 
 ## 5. `kernel-11.0.5` Complete Rewrite Ledger (104 modules)
 

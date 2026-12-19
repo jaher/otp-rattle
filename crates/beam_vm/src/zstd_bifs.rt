@@ -16,7 +16,7 @@ use std::vec::Vec;
 use crate::atom::{AtomTable, ATOM_BADARG, ATOM_FALSE, ATOM_OK, ATOM_TRUE, bytes_eq, copy_bytes};
 use crate::bifs_data::collect_iolist;
 use crate::bifs_math::BifResult;
-use crate::heap::{Heap, Term};
+use crate::heap::{Heap, HeapObj, Term};
 use crate::term::map_put_sorted;
 
 // ── RFC 8878 Constants ──────────────────────────────────────────────────────
@@ -91,10 +91,243 @@ fn push_u32_le(out: &mut Vec<u8>, v: u32) {
     out.push(((v >> 24) & 0xFF) as u8);
 }
 
-// ── RFC 8878 Encoder (Raw + RLE blocks, valid Zstandard frame) ──────────────
+// ── RFC 8878 Encoder (Raw + RLE + LZ77/FSE Compressed blocks, valid Zstandard frame) ──
+
+#[derive(Drop)]
+struct ZstdBitWriter {
+    bytes: Vec<u8>,
+    cur: u64,
+    bits: usize,
+}
+
+impl ZstdBitWriter {
+    fn new() -> ZstdBitWriter {
+        ZstdBitWriter { bytes: Vec::new(), cur: 0, bits: 0 }
+    }
+
+    fn write(&mut self, val: u64, nbits: usize) {
+        if nbits == 0 { return; }
+        let mask = if nbits >= 64 { !0u64 } else { (1u64 << (nbits as u32)) - 1 };
+        self.cur |= (val & mask) << (self.bits as u32);
+        self.bits += nbits;
+        while self.bits >= 8 {
+            self.bytes.push((self.cur & 0xFF) as u8);
+            self.cur >>= 8;
+            self.bits -= 8;
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        // Sentinel 1 bit per RFC 8878 backward bitstream
+        self.write(1, 1);
+        if self.bits > 0 {
+            self.bytes.push((self.cur & 0xFF) as u8);
+        }
+        self.bytes
+    }
+}
+
+fn find_fse_init_state(tbl: &FseTable, sym: u8) -> Option<usize> {
+    let mut s: usize = 0;
+    while s < tbl.entries.len() {
+        if tbl.entries[s].symbol == sym {
+            return Some(s);
+        }
+        s += 1;
+    }
+    None
+}
+
+fn find_fse_prev_state(tbl: &FseTable, sym: u8, target_next: usize) -> Option<(usize, u64, usize)> {
+    let mut s: usize = 0;
+    while s < tbl.entries.len() {
+        let e = &tbl.entries[s];
+        if e.symbol == sym {
+            let base = e.baseline as usize;
+            let span = 1usize << (e.num_bits as usize);
+            if target_next >= base && target_next < base + span {
+                return Some((s, (target_next - base) as u64, e.num_bits as usize));
+            }
+        }
+        s += 1;
+    }
+    None
+}
+
+fn encode_ll(ll: usize) -> (usize, u64, usize) {
+    let mut code: usize = 35;
+    while code > 0 {
+        if ll >= (LL_BASE[code] as usize) {
+            return (code, (ll - (LL_BASE[code] as usize)) as u64, LL_BITS[code] as usize);
+        }
+        code -= 1;
+    }
+    (0, 0, 0)
+}
+
+fn encode_ml(ml: usize) -> (usize, u64, usize) {
+    let mut code: usize = 52;
+    while code > 0 {
+        if ml >= (ML_BASE[code] as usize) {
+            return (code, (ml - (ML_BASE[code] as usize)) as u64, ML_BITS[code] as usize);
+        }
+        code -= 1;
+    }
+    (0, 0, 0)
+}
+
+fn try_encode_compressed_block(chunk: &[u8]) -> Option<Vec<u8>> {
+    if chunk.len() < 24 { return None; }
+    // Hash-table LZ77 match finder (4-byte hash, 4096 buckets)
+    let mut htab: Vec<i32> = Vec::new();
+    let mut hi: usize = 0;
+    while hi < 4096 { htab.push(-1); hi += 1; }
+
+    let mut literals: Vec<u8> = Vec::new();
+    let mut seq_ll: Vec<usize> = Vec::new();
+    let mut seq_ml: Vec<usize> = Vec::new();
+    let mut seq_of: Vec<usize> = Vec::new();
+
+    let mut pos: usize = 0;
+    let mut anchor: usize = 0;
+    let limit = chunk.len() - 4;
+    while pos <= limit {
+        let h = (((chunk[pos] as usize) * 2654435761usize)
+            ^ ((chunk[pos + 1] as usize) << 5)
+            ^ ((chunk[pos + 2] as usize) << 10)
+            ^ ((chunk[pos + 3] as usize) << 15)) & 4095;
+        let cand_i = htab[h];
+        htab[h] = pos as i32;
+        if cand_i >= 0 {
+            let cand = cand_i as usize;
+            let dist = pos - cand;
+            if dist > 0 && dist <= 131072
+                && chunk[cand] == chunk[pos]
+                && chunk[cand + 1] == chunk[pos + 1]
+                && chunk[cand + 2] == chunk[pos + 2]
+                && chunk[cand + 3] == chunk[pos + 3]
+            {
+                let mut ml: usize = 4;
+                while pos + ml < chunk.len() && ml < 131000 && chunk[cand + ml] == chunk[pos + ml] {
+                    ml += 1;
+                }
+                let ll = pos - anchor;
+                let mut k = anchor;
+                while k < pos { literals.push(chunk[k]); k += 1; }
+                seq_ll.push(ll);
+                seq_ml.push(ml);
+                seq_of.push(dist + 3); // offset_value = offset + 3 (non-repeat)
+                pos += ml;
+                anchor = pos;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    if seq_ll.is_empty() { return None; }
+    // Trailing literals
+    while anchor < chunk.len() { literals.push(chunk[anchor]); anchor += 1; }
+
+    let ll_tbl = FseTable::build(PREDEF_LL_LOG, &PREDEF_LL_PROBS)?;
+    let of_tbl = FseTable::build(PREDEF_OF_LOG, &PREDEF_OF_PROBS)?;
+    let ml_tbl = FseTable::build(PREDEF_ML_LOG, &PREDEF_ML_PROBS)?;
+
+    let nseq = seq_ll.len();
+    let mut fw = ZstdBitWriter::new();
+
+    // Last sequence (index nseq - 1): choose initial states & write extra bits
+    let last_i = nseq - 1;
+    let (ll_c_last, ll_ex_last, ll_b_last) = encode_ll(seq_ll[last_i]);
+    let (ml_c_last, ml_ex_last, ml_b_last) = encode_ml(seq_ml[last_i]);
+    let of_v_last = seq_of[last_i];
+    let of_c_last = high_bit_u32(of_v_last as u32);
+    if of_c_last > 28 { return None; }
+    let of_ex_last = (of_v_last - (1usize << of_c_last)) as u64;
+
+    let mut ll_st = find_fse_init_state(&ll_tbl, ll_c_last as u8)?;
+    let mut ml_st = find_fse_init_state(&ml_tbl, ml_c_last as u8)?;
+    let mut of_st = find_fse_init_state(&of_tbl, of_c_last as u8)?;
+
+    // Reverse decode order for last sequence extra bits: LL, ML, OF
+    fw.write(ll_ex_last, ll_b_last);
+    fw.write(ml_ex_last, ml_b_last);
+    fw.write(of_ex_last, of_c_last);
+
+    let mut si = last_i;
+    while si > 0 {
+        si -= 1;
+        let (ll_c, ll_ex, ll_b) = encode_ll(seq_ll[si]);
+        let (ml_c, ml_ex, ml_b) = encode_ml(seq_ml[si]);
+        let of_v = seq_of[si];
+        let of_c = high_bit_u32(of_v as u32);
+        if of_c > 28 { return None; }
+        let of_ex = (of_v - (1usize << of_c)) as u64;
+
+        let (prev_ll, ll_upd, ll_nb) = find_fse_prev_state(&ll_tbl, ll_c as u8, ll_st)?;
+        let (prev_ml, ml_upd, ml_nb) = find_fse_prev_state(&ml_tbl, ml_c as u8, ml_st)?;
+        let (prev_of, of_upd, of_nb) = find_fse_prev_state(&of_tbl, of_c as u8, of_st)?;
+
+        // Reverse decode order of updates: OF, ML, LL
+        fw.write(of_upd, of_nb);
+        fw.write(ml_upd, ml_nb);
+        fw.write(ll_upd, ll_nb);
+
+        // Reverse decode order of extra bits: LL, ML, OF
+        fw.write(ll_ex, ll_b);
+        fw.write(ml_ex, ml_b);
+        fw.write(of_ex, of_c);
+
+        ll_st = prev_ll;
+        ml_st = prev_ml;
+        of_st = prev_of;
+    }
+
+    // Reverse decode order of initial FSE states: ML (6b), OF (5b), LL (6b)
+    fw.write(ml_st as u64, ml_tbl.acc_log);
+    fw.write(of_st as u64, of_tbl.acc_log);
+    fw.write(ll_st as u64, ll_tbl.acc_log);
+    let seq_bits = fw.finish();
+
+    // Assemble Compressed_Block: Raw_Literals + Sequences
+    let mut blk: Vec<u8> = Vec::new();
+    let lsz = literals.len();
+    if lsz < 32 {
+        blk.push(((lsz as u8) << 3) | 0u8); // Raw_Literals, Size_Format=0 (1-byte hdr)
+    } else if lsz < 4096 {
+        let v = ((lsz as u32) << 4) | (1u32 << 2); // Raw_Literals, Size_Format=1 (2-byte hdr)
+        blk.push((v & 0xFF) as u8);
+        blk.push(((v >> 8) & 0xFF) as u8);
+    } else {
+        let v = ((lsz as u32) << 4) | (3u32 << 2); // Raw_Literals, Size_Format=3 (3-byte hdr)
+        blk.push((v & 0xFF) as u8);
+        blk.push(((v >> 8) & 0xFF) as u8);
+        blk.push(((v >> 16) & 0xFF) as u8);
+    }
+    let mut k: usize = 0;
+    while k < lsz { blk.push(literals[k]); k += 1; }
+
+    // Number_of_Sequences header
+    if nseq < 128 {
+        blk.push(nseq as u8);
+    } else if nseq < 0x7F00 {
+        blk.push((((nseq >> 8) + 128) & 0xFF) as u8);
+        blk.push((nseq & 0xFF) as u8);
+    } else {
+        blk.push(255u8);
+        let v = (nseq - 0x7F00) as u16;
+        blk.push((v & 0xFF) as u8);
+        blk.push(((v >> 8) & 0xFF) as u8);
+    }
+    blk.push(0x00u8); // LL=Predefined, OF=Predefined, ML=Predefined
+    k = 0;
+    while k < seq_bits.len() { blk.push(seq_bits[k]); k += 1; }
+
+    if blk.len() < chunk.len() { Some(blk) } else { None }
+}
 
 /// Encodes `input` into a valid RFC 8878 Zstandard frame.
-/// Uses RLE blocks for uniform runs and Raw blocks otherwise; 100% compatible with `libzstd`.
+/// Uses RLE blocks for uniform runs, LZ77+FSE Compressed blocks when smaller, and Raw blocks otherwise;
+/// 100% compatible with `libzstd`.
 pub fn zstd_compress_frame(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32_le(&mut out, ZSTD_MAGIC);
@@ -114,7 +347,7 @@ pub fn zstd_compress_frame(input: &[u8]) -> Vec<u8> {
     }
 
     if len == 0 {
-        // Single empty last Raw_Block: Last=1, Type=0, Size=0 -> 3 zero-ish bytes (1, 0, 0)
+        // Single empty last Raw_Block: Last=1, Type=0, Size=0 -> 3 bytes (1, 0, 0)
         out.push(1u8);
         out.push(0u8);
         out.push(0u8);
@@ -149,14 +382,27 @@ pub fn zstd_compress_frame(input: &[u8]) -> Vec<u8> {
             out.push(((hdr >> 16) & 0xFF) as u8);
             out.push(first_b);
         } else {
-            let hdr: u32 = last | (0u32 << 1) | ((chunk_len as u32) << 3);
-            out.push((hdr & 0xFF) as u8);
-            out.push(((hdr >> 8) & 0xFF) as u8);
-            out.push(((hdr >> 16) & 0xFF) as u8);
-            let mut k: usize = 0;
-            while k < chunk_len {
-                out.push(input[pos + k]);
-                k += 1;
+            let comp_opt = try_encode_compressed_block(&input[pos..pos + chunk_len]);
+            match comp_opt {
+                Some(blk) => {
+                    let hdr: u32 = last | (2u32 << 1) | ((blk.len() as u32) << 3);
+                    out.push((hdr & 0xFF) as u8);
+                    out.push(((hdr >> 8) & 0xFF) as u8);
+                    out.push(((hdr >> 16) & 0xFF) as u8);
+                    let mut k: usize = 0;
+                    while k < blk.len() { out.push(blk[k]); k += 1; }
+                }
+                None => {
+                    let hdr: u32 = last | (0u32 << 1) | ((chunk_len as u32) << 3);
+                    out.push((hdr & 0xFF) as u8);
+                    out.push(((hdr >> 8) & 0xFF) as u8);
+                    out.push(((hdr >> 16) & 0xFF) as u8);
+                    let mut k: usize = 0;
+                    while k < chunk_len {
+                        out.push(input[pos + k]);
+                        k += 1;
+                    }
+                }
             }
         }
         pos += chunk_len;
@@ -1002,14 +1248,41 @@ pub struct ZstdCtx {
 }
 
 #[derive(Drop)]
+pub struct ZstdDict {
+    pub id: u64,
+    pub is_compress: bool,
+    pub dict_id: u32,
+    pub data: Vec<u8>,
+}
+
+#[derive(Drop)]
 pub struct ZstdTable {
     pub ctxs: Vec<ZstdCtx>,
+    pub dicts: Vec<ZstdDict>,
     pub next_id: u64,
+}
+
+fn parse_raw_dict_id(bs: &[u8]) -> u32 {
+    // RFC 8878 formatted dictionary magic: 0xEC30A437 followed by 4-byte LE DictID
+    if bs.len() >= 8 && read_u32_le(bs, 0) == 0xEC30A437u32 {
+        read_u32_le(bs, 4)
+    } else {
+        0
+    }
 }
 
 impl ZstdTable {
     pub fn new() -> ZstdTable {
-        ZstdTable { ctxs: Vec::new(), next_id: 900_000 }
+        ZstdTable { ctxs: Vec::new(), dicts: Vec::new(), next_id: 900_000 }
+    }
+
+    fn find_dict(&self, id: u64) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.dicts.len() {
+            if self.dicts[i].id == id { return Some(i); }
+            i += 1;
+        }
+        None
     }
 
     fn find(&self, handle: Term) -> Option<usize> {
@@ -1158,12 +1431,69 @@ impl ZstdTable {
                 }
             };
         }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"dict") {
+            let mode_b = match args[0] {
+                Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let is_compress = if bytes_eq(mode_b.as_slice(), b"compress") {
+                true
+            } else if bytes_eq(mode_b.as_slice(), b"decompress") {
+                false
+            } else {
+                return BifResult::Err(ATOM_BADARG);
+            };
+            if args.len() == 3 {
+                match args[2] {
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Map(_)) => {}
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+            }
+            let mut data = Vec::new();
+            if !collect_iolist(heap, args[1], &mut data) { return BifResult::Err(ATOM_BADARG); }
+            let dict_id = parse_raw_dict_id(data.as_slice());
+            let id = self.next_id;
+            self.next_id += 1;
+            self.dicts.push(ZstdDict { id, is_compress, dict_id, data });
+            let tag = atoms.intern(if is_compress { b"cdict" } else { b"ddict" });
+            let mut inner = Vec::new();
+            inner.push(Term::Atom(tag));
+            inner.push(Term::Ref(id));
+            let dt = heap.alloc_tuple(inner);
+            let mut outer = Vec::new();
+            outer.push(Term::Atom(ATOM_OK));
+            outer.push(dt);
+            return BifResult::Ok(heap.alloc_tuple(outer));
+        }
         if args.len() == 1 && bytes_eq(f, b"get_dict_id") {
+            // Accept {cdict, Ref}, {ddict, Ref}, formatted dict binary, or zstd frame iodata
+            let dict_ref_opt: Option<u64> = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                        (Term::Atom(a), Term::Ref(r)) => {
+                            let s = atoms.get_bytes(a);
+                            if bytes_eq(s, b"cdict") || bytes_eq(s, b"ddict") { Some(r) } else { None }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(rid) = dict_ref_opt {
+                return match self.find_dict(rid) {
+                    Some(di) => BifResult::Ok(Term::Small(self.dicts[di].dict_id as i64)),
+                    None => BifResult::Err(ATOM_BADARG),
+                };
+            }
             let mut input = Vec::new();
             if !collect_iolist(heap, args[0], &mut input) { return BifResult::Err(ATOM_BADARG); }
             let did = match parse_zstd_frame_header(input.as_slice(), 0) {
                 Some(h) => h.dict_id as i64,
-                None => 0,
+                None => parse_raw_dict_id(input.as_slice()) as i64,
             };
             return BifResult::Ok(Term::Small(did));
         }

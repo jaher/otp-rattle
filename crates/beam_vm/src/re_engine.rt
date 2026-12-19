@@ -27,6 +27,9 @@ enum ReOp {
     Split(usize, usize), // try first, then second
     SaveStart(usize),    // capture group idx (0 = full match)
     SaveEnd(usize),
+    Lookahead(usize, bool),  // subprog idx, positive
+    Lookbehind(usize, bool), // subprog idx, positive
+    Atomic(usize),           // subprog idx (possessive / no-backtrack)
     Match,
 }
 
@@ -42,6 +45,8 @@ struct CharClass {
 struct ReProg {
     ops: Vec<ReOp>,
     classes: Vec<CharClass>,
+    subprogs: Vec<ReProg>,
+    group_names: Vec<Vec<u8>>,
     num_groups: usize,
     caseless: bool,
     multiline: bool,
@@ -102,6 +107,8 @@ impl<'a> ReParser<'a> {
             prog: ReProg {
                 ops: Vec::new(),
                 classes: Vec::new(),
+                subprogs: Vec::new(),
+                group_names: Vec::new(),
                 num_groups: 0,
                 caseless,
                 multiline,
@@ -196,12 +203,72 @@ impl<'a> ReParser<'a> {
         if ch == b'(' {
             self.pos += 1;
             let mut capturing = true;
-            if self.pos + 1 < self.pat.len() && self.pat[self.pos] == b'?' {
+            if self.pos < self.pat.len() && self.pat[self.pos] == b'?' {
                 self.pos += 1;
-                if self.pat[self.pos] == b':' {
+                if self.pos >= self.pat.len() { return false; }
+                let k = self.pat[self.pos];
+                if k == b':' {
                     self.pos += 1;
                     capturing = false;
-                } else if self.pat[self.pos] == b'i' || self.pat[self.pos] == b'm' || self.pat[self.pos] == b's' || self.pat[self.pos] == b'U' || self.pat[self.pos] == b'-' {
+                } else if k == b'=' || k == b'!' || k == b'>'
+                    || (k == b'<' && self.pos + 1 < self.pat.len() && (self.pat[self.pos + 1] == b'=' || self.pat[self.pos + 1] == b'!'))
+                {
+                    // Lookahead (?=...)/(?!...), Atomic (?>...), Lookbehind (?<=...)/(?<!...)
+                    let mode: u8 = if k == b'=' { 1 }
+                        else if k == b'!' { 2 }
+                        else if k == b'>' { 3 }
+                        else if self.pat[self.pos + 1] == b'=' { 4 }
+                        else { 5 };
+                    self.pos += if mode >= 4 { 2 } else { 1 };
+                    let sub_start = self.pos;
+                    let mut depth: usize = 1;
+                    let mut in_cls = false;
+                    while self.pos < self.pat.len() && depth > 0 {
+                        let c = self.pat[self.pos];
+                        if c == b'\\' && self.pos + 1 < self.pat.len() {
+                            self.pos += 2;
+                            continue;
+                        }
+                        if in_cls {
+                            if c == b']' { in_cls = false; }
+                        } else if c == b'[' {
+                            in_cls = true;
+                        } else if c == b'(' {
+                            depth += 1;
+                        } else if c == b')' {
+                            depth -= 1;
+                            if depth == 0 { break; }
+                        }
+                        self.pos += 1;
+                    }
+                    if depth != 0 || self.pos >= self.pat.len() { return false; }
+                    let sub_slice = &self.pat[sub_start..self.pos];
+                    self.pos += 1; // skip ')'
+                    let sub = match ReParser::compile(sub_slice, self.prog.caseless, self.prog.multiline, self.prog.dotall) {
+                        Some(sp) => sp,
+                        None => return false,
+                    };
+                    let si = self.prog.subprogs.len();
+                    self.prog.subprogs.push(sub);
+                    if mode == 1 { self.prog.ops.push(ReOp::Lookahead(si, true)); }
+                    else if mode == 2 { self.prog.ops.push(ReOp::Lookahead(si, false)); }
+                    else if mode == 3 { self.prog.ops.push(ReOp::Atomic(si)); }
+                    else if mode == 4 { self.prog.ops.push(ReOp::Lookbehind(si, true)); }
+                    else { self.prog.ops.push(ReOp::Lookbehind(si, false)); }
+                    return true;
+                } else if k == b'<' || (k == b'P' && self.pos + 1 < self.pat.len() && self.pat[self.pos + 1] == b'<') {
+                    // Named capture group (?<name>...) or (?P<name>...)
+                    if k == b'P' { self.pos += 2; } else { self.pos += 1; }
+                    let mut gname: Vec<u8> = Vec::new();
+                    while self.pos < self.pat.len() && self.pat[self.pos] != b'>' {
+                        gname.push(self.pat[self.pos]);
+                        self.pos += 1;
+                    }
+                    if self.pos >= self.pat.len() || gname.is_empty() { return false; }
+                    self.pos += 1; // skip '>'
+                    self.prog.group_names.push(gname);
+                    capturing = true;
+                } else if k == b'i' || k == b'm' || k == b's' || k == b'U' || k == b'-' {
                     capturing = false;
                     let mut neg = false;
                     while self.pos < self.pat.len() && self.pat[self.pos] != b')' && self.pat[self.pos] != b':' {
@@ -220,7 +287,6 @@ impl<'a> ReParser<'a> {
                         self.pos += 1;
                     }
                 } else {
-                    // Unsupported lookahead/special (?=...) -> consume cleanly as non-capturing
                     capturing = false;
                     self.pos += 1;
                 }
@@ -599,6 +665,53 @@ fn exec_vm(
                     return true;
                 }
                 cur_pc = b;
+            }
+            ReOp::Lookahead(si, positive) => {
+                let sub = &prog.subprogs[si];
+                let ng = sub.num_groups + 1;
+                let mut ss: Vec<isize> = Vec::new();
+                let mut se: Vec<isize> = Vec::new();
+                let mut g: usize = 0;
+                while g < ng { ss.push(-1); se.push(-1); g += 1; }
+                let hit = exec_vm(sub, input, 0, cur_sp, ss.as_mut_slice(), se.as_mut_slice(), steps_left);
+                if hit != positive { return false; }
+                cur_pc += 1;
+            }
+            ReOp::Lookbehind(si, positive) => {
+                let sub = &prog.subprogs[si];
+                let ng = sub.num_groups + 1;
+                let mut hit = false;
+                let mut try_pos: usize = cur_sp;
+                loop {
+                    let mut ss: Vec<isize> = Vec::new();
+                    let mut se: Vec<isize> = Vec::new();
+                    let mut g: usize = 0;
+                    while g < ng { ss.push(-1); se.push(-1); g += 1; }
+                    if exec_vm(sub, &input[0..cur_sp], 0, try_pos, ss.as_mut_slice(), se.as_mut_slice(), steps_left) {
+                        if se[0] == (cur_sp as isize) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if try_pos == 0 { break; }
+                    try_pos -= 1;
+                }
+                if hit != positive { return false; }
+                cur_pc += 1;
+            }
+            ReOp::Atomic(si) => {
+                let sub = &prog.subprogs[si];
+                let ng = sub.num_groups + 1;
+                let mut ss: Vec<isize> = Vec::new();
+                let mut se: Vec<isize> = Vec::new();
+                let mut g: usize = 0;
+                while g < ng { ss.push(-1); se.push(-1); g += 1; }
+                if !exec_vm(sub, input, 0, cur_sp, ss.as_mut_slice(), se.as_mut_slice(), steps_left) {
+                    return false;
+                }
+                if se[0] < 0 { return false; }
+                cur_sp = se[0] as usize;
+                cur_pc += 1;
             }
         }
     }
@@ -1002,6 +1115,144 @@ pub fn dispatch_re_bif(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &
             acc = heap.alloc_cons(p_term, acc);
         }
         return BifResult::Ok(acc);
+    }
+
+    if args.is_empty() && bytes_eq(f, b"version") {
+        let mut bs: Vec<u8> = Vec::new();
+        let v = b"10.45 2025-02-05";
+        let mut i: usize = 0;
+        while i < v.len() { bs.push(v[i]); i += 1; }
+        return BifResult::Ok(heap.alloc_binary(bs));
+    }
+
+    if args.len() == 2 && bytes_eq(f, b"inspect") {
+        // re:inspect(MP, namelist) -> {namelist, [BinName, ...]}
+        match args[1] {
+            Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"namelist") => {}
+            _ => return BifResult::Err(ATOM_BADARG),
+        }
+        let mut opts = parse_re_opts(heap, atoms, Term::Nil, false);
+        let pat = match extract_pattern_and_flags(heap, args[0], &mut opts) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let prog = match ReParser::compile(pat.as_slice(), opts.caseless, opts.multiline, opts.dotall) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        // Sort and deduplicate group_names lexicographically (matching OTP PCRE2 namelist)
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut i: usize = 0;
+        while i < prog.group_names.len() {
+            let mut dup = false;
+            let mut j: usize = 0;
+            while j < names.len() {
+                if bytes_eq(names[j].as_slice(), prog.group_names[i].as_slice()) {
+                    dup = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !dup {
+                let mut cp: Vec<u8> = Vec::new();
+                let mut k: usize = 0;
+                while k < prog.group_names[i].len() { cp.push(prog.group_names[i][k]); k += 1; }
+                names.push(cp);
+            }
+            i += 1;
+        }
+        // Bubble sort lexicographically
+        let mut a: usize = 0;
+        while a < names.len() {
+            let mut b: usize = a + 1;
+            while b < names.len() {
+                let mut less = false;
+                let minl = if names[b].len() < names[a].len() { names[b].len() } else { names[a].len() };
+                let mut k: usize = 0;
+                let mut decided = false;
+                while k < minl {
+                    if names[b][k] != names[a][k] {
+                        less = names[b][k] < names[a][k];
+                        decided = true;
+                        break;
+                    }
+                    k += 1;
+                }
+                if !decided { less = names[b].len() < names[a].len(); }
+                if less { names.swap(a, b); }
+                b += 1;
+            }
+            a += 1;
+        }
+        let mut acc = Term::Nil;
+        let mut k = names.len();
+        while k > 0 {
+            k -= 1;
+            let mut cp: Vec<u8> = Vec::new();
+            let mut m: usize = 0;
+            while m < names[k].len() { cp.push(names[k][m]); m += 1; }
+            let bt = heap.alloc_binary(cp);
+            acc = heap.alloc_cons(bt, acc);
+        }
+        let mut tup: Vec<Term> = Vec::new();
+        tup.push(Term::Atom(atoms.intern(b"namelist")));
+        tup.push(acc);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+
+    if args.len() == 1 && bytes_eq(f, b"import") {
+        // Exported re_exported_pattern tuple -> MP
+        let pat_opt: Option<Vec<u8>> = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() >= 2 => match es[0] {
+                    Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"re_exported_pattern") => {
+                        let mut bs: Vec<u8> = Vec::new();
+                        if collect_iolist(heap, es[1], &mut bs) { Some(bs) } else { None }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        return match pat_opt {
+            Some(pat) => {
+                let pat_bin = heap.alloc_binary(pat);
+                let mut mp = Vec::new();
+                mp.push(Term::Atom(atoms.intern(b"re_pattern")));
+                mp.push(pat_bin);
+                mp.push(Term::Small(0));
+                mp.push(Term::Small(0));
+                mp.push(Term::Small(0));
+                BifResult::Ok(heap.alloc_tuple(mp))
+            }
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+
+    if args.len() == 2 && bytes_eq(f, b"ucompile") {
+        return dispatch_re_bif(heap, atoms, b"compile", args);
+    }
+
+    if args.len() == 3 && bytes_eq(f, b"urun") {
+        return dispatch_re_bif(heap, atoms, b"run", args);
+    }
+
+    if args.len() == 3 && bytes_eq(f, b"grun") {
+        let opts_term = match args[2] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() >= 2 => es[0],
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let rargs = [args[0], args[1], opts_term];
+        return dispatch_re_bif(heap, atoms, b"run", &rargs);
+    }
+
+    if args.len() == 4 && bytes_eq(f, b"internal_run") {
+        let rargs = [args[0], args[1], args[2]];
+        return dispatch_re_bif(heap, atoms, b"run", &rargs);
     }
 
     BifResult::NotFound

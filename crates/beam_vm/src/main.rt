@@ -46,6 +46,7 @@ mod stdlib_string;
 mod stdlib_sys;
 mod stdlib_trees;
 mod stdlib_unicode;
+mod stdlib_w3g;
 mod sys_bifs;
 mod term;
 mod vm;
