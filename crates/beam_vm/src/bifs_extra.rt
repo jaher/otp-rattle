@@ -1256,7 +1256,7 @@ fn bif_binary_to_integer(heap: &mut Heap, bin_t: Term, base_t: Term) -> BifResul
     }
 }
 
-fn parse_float_bytes(bytes: &[u8]) -> Option<u64> {
+pub fn parse_float_bytes(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() { return None; }
     let mut i: usize = 0;
     let mut neg = false;

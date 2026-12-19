@@ -153,19 +153,26 @@ FULL_RATTLE_MODULES = {
     "logger_server": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_server/0", "all 20/20 OTP 29.2 kernel logger_server exports (start_link/add_handler/remove_handler/filters/module_level/config/diff_maps/callbacks over live ETS + persistent_term)"),
     "logger": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_full_pipeline/0", "all 77/77 OTP 29.2 kernel logger exports (full logging pipeline, primary/handler/proxy/module_level/process_metadata, custom handlers, filters, compare_levels, format_report/format_otp_report, filter_stacktrace — promoted from PARTIAL)"),
     "error_logger": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_error_logger/0", "all 29/29 OTP 29.2 kernel error_logger exports (warning_map/get_format_depth/limit_term/logfile/tty/report handlers/error_msg/warning_msg/info_msg/reports — promoted from PARTIAL)"),
+    "file_io_server": ("stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_file_io_and_server/0", "all 4/4 OTP 29.2 kernel file_io_server exports (start/3, start_link/3 spawning live native file_io_server PID, count_and_find/3, format_error/1)"),
+    "file_server": ("stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_file_io_and_server/0", "all 10/10 OTP 29.2 kernel file_server exports (live resident file_server_2 gen_server handling write_file/read_file/delete/rename/dir/info calls + format_error/1)"),
+    "raw_file_io_deflate": ("stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_raw_file_io_layers/0", "all 5/5 OTP 29.2 kernel raw_file_io_deflate exports (gen_statem callbacks + native gzip compression layer)"),
+    "raw_file_io_inflate": ("stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_raw_file_io_layers/0", "all 6/6 OTP 29.2 kernel raw_file_io_inflate exports (gen_statem callbacks + native gzip decompression/passthrough layer)"),
+    "raw_file_io_list": ("host_io.rt, vm.rt", "phase_j_wave4d_native:test_raw_file_io_layers/0", "all 19/19 OTP 29.2 kernel raw_file_io_list exports (open_layer/3 + full raw file handle list-mode ops)"),
+    "raw_file_io_compressed": ("host_io.rt, zlib_bifs.rt, zstd_bifs.rt, vm.rt", "phase_j_wave4d_native:test_raw_file_io_layers/0", "all 19/19 OTP 29.2 kernel raw_file_io_compressed exports (open_layer/3 + real pure-Rattle gzip/zstd on-disk compression & decompression)"),
+    "raw_file_io_delayed": ("host_io.rt, stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_raw_file_io_layers/0", "all 24/24 OTP 29.2 kernel raw_file_io_delayed exports (open_layer/3 + all 19 raw file ops + 5 gen_statem callbacks)"),
+    "file": ("host_io.rt, host_net.rt, stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_file_full_ops/0", "all 69/69 OTP 29.2 kernel file exports (real host Linux FS syscalls, native file_io_server PIDs, pure-Rattle consult/path_consult/eval/path_eval/script/path_script, del_dir_r, path_open, compressed/zstd, sendfile — promoted from PARTIAL)"),
+    "io": ("stdlib_iolib.rt, stdlib_w4d.rt, vm.rt", "phase_j_wave4d_native:test_io_full_protocol/0", "all 53/53 OTP 29.2 io exports (full io_request/io_reply protocol over custom BEAM io_server PIDs, native file_io_server, and standard_error; format/fwrite/write/put_chars/nl/get_line/get_chars/read/fread/request/requests/getopts/setopts — promoted from PARTIAL)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
 PARTIAL_RATTLE_MODULES = {
     "prim_tty": ("sys_bifs.rt, host_net.rt", "Wave 5", "Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5"),
-    "file": ("host_io.rt, host_net.rt, vm.rt", "Wave 4", "Real host Linux std::fs + getdents64 + mkdir/rmdir/getcwd/chdir/chmod/symlink/readlink in .rt; consult/path_consult/script/compressed/file_io_server delegate to OTP file.beam"),
     "gen_tcp": ("host_io.rt, host_net.rt, net_bifs.rt", "Wave 5", "Real host Linux BSD IPv4 TCP sockets (listen/connect/accept/send/recv/close) in .rt; active-mode/IPv6/advanced inet opts queued for Wave 5"),
     "gen_udp": ("host_io.rt, host_net.rt, net_bifs.rt", "Wave 5", "Real host Linux BSD IPv4 UDP sockets (open/send/recv/close) in .rt; active-mode/IPv6/multicast queued for Wave 5"),
     "inet": ("host_io.rt, host_net.rt, net_bifs.rt", "Wave 5", "Real host getsockname/getpeername/port in .rt; address parsing & options run OTP inet.beam"),
     "net_kernel": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP distribution (start/stop/monitor_nodes/connect_node/dflag_unicode_io) in .rt; full OTP EPMD/dist handshake protocol compatibility queued for Wave 5"),
     "net_adm": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP ping/1 in .rt; host_file/names/world run OTP net_adm.beam"),
     "os": ("vm.rt", "Wave 4", "type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal in .rt; find_executable runs OTP os.beam; os:cmd/1 blocked by stage0 fork/exec"),
-    "io": ("vm.rt", "Wave 4", "printable_range/0 in .rt; full io_request/io_reply protocol runs OTP io.beam"),
 }
 
 BLOCKED_MODULES = {

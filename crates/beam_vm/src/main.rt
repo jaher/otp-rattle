@@ -52,6 +52,7 @@ mod stdlib_w3g;
 mod stdlib_w4a;
 mod stdlib_w4b;
 mod stdlib_w4c;
+mod stdlib_w4d;
 mod sys_bifs;
 mod term;
 mod vm;

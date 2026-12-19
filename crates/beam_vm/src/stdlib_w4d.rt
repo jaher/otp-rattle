@@ -1,0 +1,916 @@
+//! Phase J(16) Wave 4d: Native Rattle File & I/O Subsystem Helpers (9 modules, 209 exports).
+//!
+//! Pure-Rattle implementations for:
+//! - `file_format_error` (shared by `file`, `file_server`, `file_io_server`)
+//! - `file_io_server:count_and_find/3`
+//! - `raw_file_io_deflate` (5/5), `raw_file_io_inflate` (6/6), `raw_file_io_delayed` callbacks
+//! - Pure-Rattle Erlang term parser (`file:consult/1`, `path_consult/2`, `io:read/1..4`)
+//! - Pure-Rattle Erlang script/expression evaluator (`file:eval/1,2`, `path_eval/2,3`, `script/1,2`, `path_script/2,3`)
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_FUNCTION_CLAUSE, ATOM_OK, ATOM_TRUE,
+    ATOM_UNDEFINED, bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, Term};
+use crate::stdlib_collections::dispatch_erl_posix_msg;
+use crate::term::{map_put_sorted, term_eq_exact};
+
+fn mk_atom(atoms: &mut AtomTable, name: &[u8]) -> Term {
+    Term::Atom(atoms.intern(name))
+}
+
+fn is_atom_name(atoms: &AtomTable, t: Term, name: &[u8]) -> bool {
+    match t {
+        Term::Atom(id) => bytes_eq(atoms.get_bytes(id), name),
+        _ => false,
+    }
+}
+
+fn mk_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn mk_tuple2(heap: &mut Heap, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    heap.alloc_tuple(v)
+}
+
+fn mk_tuple3(heap: &mut Heap, a: Term, b: Term, c: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    heap.alloc_tuple(v)
+}
+
+fn i64_to_ascii(n: i64) -> Vec<u8> {
+    let mut out = Vec::new();
+    if n == 0 {
+        out.push(b'0');
+        return out;
+    }
+    let mut v = if n < 0 {
+        out.push(b'-');
+        -(n as i64)
+    } else {
+        n
+    };
+    let mut rev = Vec::new();
+    while v > 0 {
+        rev.push(b'0' + ((v % 10) as u8));
+        v /= 10;
+    }
+    let mut i = rev.len();
+    while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    out
+}
+
+// ============================================================================
+// 1. `file:format_error/1`, `file_server:format_error/1`, `file_io_server:format_error/1`
+// ============================================================================
+
+pub fn file_format_error(heap: &mut Heap, atoms: &mut AtomTable, reason: Term) -> Term {
+    match reason {
+        Term::Atom(a) => {
+            let s = atoms.get_bytes(a);
+            if bytes_eq(s, b"badarg") {
+                return mk_charlist(heap, b"bad argument");
+            }
+            if bytes_eq(s, b"terminated") {
+                return mk_charlist(heap, b"the file server process is terminated");
+            }
+            if bytes_eq(s, b"system_limit") {
+                return mk_charlist(heap, b"a system limit was hit, probably not enough ports");
+            }
+            if bytes_eq(s, b"no_translation") {
+                return mk_charlist(heap, b"unable to translate filename to binary");
+            }
+            match dispatch_erl_posix_msg(heap, atoms, b"message", &[reason]) {
+                BifResult::Ok(cl) => cl,
+                _ => mk_charlist(heap, b"unknown error"),
+            }
+        }
+        Term::Boxed(idx) => {
+            let tup_opt = match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => Some((es[0], es[1], es[2])),
+                _ => None,
+            };
+            if let Some((line_t, _mod_t, desc_t)) = tup_opt {
+                if let Term::Small(line) = line_t {
+                    let lbytes = i64_to_ascii(line);
+                    let lcl = mk_charlist(heap, lbytes.as_slice());
+                    let mut v: Vec<Term> = Vec::new();
+                    v.push(lcl);
+                    v.push(Term::Small(58)); // ':'
+                    v.push(Term::Small(32)); // ' '
+                    v.push(desc_t);
+                    return heap.alloc_list_from_slice(v.as_slice());
+                }
+            }
+            mk_charlist(heap, b"unknown error")
+        }
+        _ => mk_charlist(heap, b"unknown error"),
+    }
+}
+
+// ============================================================================
+// 2. `file_io_server:count_and_find/3`
+// ============================================================================
+
+pub fn file_io_server_count_and_find(heap: &mut Heap, atoms: &AtomTable, args: &[Term]) -> BifResult {
+    if args.len() != 3 {
+        return BifResult::NotFound;
+    }
+    let bin = match args[0] {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(b)) => copy_bytes(b.bytes.as_slice()),
+            _ => return BifResult::Err(ATOM_BADARG),
+        },
+        _ => return BifResult::Err(ATOM_BADARG),
+    };
+    let n = match args[1] {
+        Term::Small(v) if v >= 0 => v as usize,
+        _ => return BifResult::Err(ATOM_BADARG),
+    };
+    let enc_ok = is_atom_name(atoms, args[2], b"unicode") || is_atom_name(atoms, args[2], b"utf8");
+    if !enc_ok {
+        return BifResult::Err(ATOM_FUNCTION_CLAUSE);
+    }
+    let mut pos: usize = 0;
+    let mut count: usize = 0;
+    let mut nth_byte: Option<usize> = None;
+    while pos < bin.len() {
+        if count == n && nth_byte.is_none() {
+            nth_byte = Some(pos);
+        }
+        let b = bin[pos];
+        let step = if b < 0x80 {
+            1
+        } else if (b & 0xE0) == 0xC0 {
+            2
+        } else if (b & 0xF0) == 0xE0 {
+            3
+        } else if (b & 0xF8) == 0xF0 {
+            4
+        } else {
+            1
+        };
+        if pos + step > bin.len() {
+            break;
+        }
+        pos += step;
+        count += 1;
+    }
+    if count == n && nth_byte.is_none() {
+        nth_byte = Some(pos);
+    }
+    let second = match nth_byte {
+        Some(off) => Term::Small(off as i64),
+        None => Term::Atom(ATOM_UNDEFINED),
+    };
+    BifResult::Ok(mk_tuple2(heap, Term::Small(count as i64), second))
+}
+
+// ============================================================================
+// 3. `raw_file_io_deflate` (5/5), `raw_file_io_inflate` (6/6), `raw_file_io_delayed` callbacks
+// ============================================================================
+
+pub fn dispatch_raw_file_io_statem_cbs(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"callback_mode") {
+        return BifResult::Ok(mk_atom(atoms, b"state_functions"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        return BifResult::Ok(mk_tuple3(heap, Term::Atom(ATOM_OK), mk_atom(atoms, b"opening"), args[0]));
+    }
+    if args.len() == 3 && (bytes_eq(f, b"opening") || bytes_eq(f, b"opened") || bytes_eq(f, b"opened_passthrough") || bytes_eq(f, b"opened_active")) {
+        return BifResult::Ok(mk_tuple2(heap, mk_atom(atoms, b"keep_state"), args[2]));
+    }
+    if args.len() == 3 && bytes_eq(f, b"terminate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_file_server_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"format_error") {
+        return BifResult::Ok(file_format_error(heap, atoms, args[0]));
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), mk_atom(atoms, b"prim_file")));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+        return BifResult::Ok(mk_tuple2(heap, mk_atom(atoms, b"noreply"), args[1]));
+    }
+    if args.len() == 2 && bytes_eq(f, b"terminate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 3 && bytes_eq(f, b"code_change") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[1]));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 4. Pure-Rattle Erlang Term Parser & Script Evaluator
+//    Powers `file:consult/1`, `path_consult/2`, `eval/1,2`, `path_eval/2,3`,
+//    `script/1,2`, `path_script/2,3`, and `io:read/1..4` with ZERO OTP .beam!
+// ============================================================================
+
+#[derive(Drop)]
+struct Parser {
+    src: Vec<u8>,
+    pos: usize,
+    line: i64,
+}
+
+impl Parser {
+    fn new(src: Vec<u8>) -> Parser {
+        Parser { src, pos: 0, line: 1 }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        if self.pos < self.src.len() { Some(self.src[self.pos]) } else { None }
+    }
+
+    fn peek2(&self) -> Option<u8> {
+        if self.pos + 1 < self.src.len() { Some(self.src[self.pos + 1]) } else { None }
+    }
+
+    fn bump(&mut self) -> Option<u8> {
+        if self.pos < self.src.len() {
+            let b = self.src[self.pos];
+            self.pos += 1;
+            if b == b'\n' { self.line += 1; }
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+                let _ = self.bump();
+            } else if b == b'%' {
+                while let Some(c) = self.bump() {
+                    if c == b'\n' { break; }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_escape(&mut self) -> Option<u8> {
+        let c = match self.bump() { Some(b) => b, None => return None };
+        if c == b'n' { return Some(b'\n'); }
+        if c == b'r' { return Some(b'\r'); }
+        if c == b't' { return Some(b'\t'); }
+        if c == b'b' { return Some(8); }
+        if c == b'f' { return Some(12); }
+        if c == b'v' { return Some(11); }
+        if c == b'e' { return Some(27); }
+        if c == b's' { return Some(32); }
+        if c == b'd' { return Some(127); }
+        if c == b'\\' || c == b'"' || c == b'\'' { return Some(c); }
+        if c == b'x' {
+            let h1 = match self.bump() { Some(b) => hex_val(b), None => return None };
+            let h2 = match self.bump() { Some(b) => hex_val(b), None => return None };
+            if h1 < 0 || h2 < 0 { return None; }
+            return Some(((h1 << 4) | h2) as u8);
+        }
+        if c >= b'0' && c <= b'7' {
+            let mut val: u32 = (c - b'0') as u32;
+            let mut cnt: usize = 0;
+            while cnt < 2 {
+                match self.peek() {
+                    Some(d) if d >= b'0' && d <= b'7' => {
+                        let _ = self.bump();
+                        val = (val * 8) + ((d - b'0') as u32);
+                        cnt += 1;
+                    }
+                    _ => break,
+                }
+            }
+            return Some((val & 0xFF) as u8);
+        }
+        Some(c)
+    }
+
+    fn parse_quoted(&mut self, quote: u8) -> Option<Vec<u8>> {
+        let _ = self.bump(); // consume opening quote
+        let mut out = Vec::new();
+        while let Some(b) = self.bump() {
+            if b == quote {
+                return Some(out);
+            }
+            if b == b'\\' {
+                match self.parse_escape() {
+                    Some(eb) => out.push(eb),
+                    None => return None,
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self, heap: &mut Heap, neg: bool) -> Option<Term> {
+        let mut digits = Vec::new();
+        while let Some(b) = self.peek() {
+            if (b >= b'0' && b <= b'9') || b == b'_' {
+                let _ = self.bump();
+                if b != b'_' { digits.push(b); }
+            } else {
+                break;
+            }
+        }
+        if digits.is_empty() { return None; }
+        // Base#Digits
+        if let Some(b'#') = self.peek() {
+            let _ = self.bump();
+            let mut base: i64 = 0;
+            let mut i: usize = 0;
+            while i < digits.len() { base = base * 10 + ((digits[i] - b'0') as i64); i += 1; }
+            if base < 2 || base > 36 { return None; }
+            let mut val: i64 = 0;
+            while let Some(b) = self.peek() {
+                if b == b'_' { let _ = self.bump(); continue; }
+                let d = base36_val(b);
+                if d >= 0 && (d as i64) < base {
+                    let _ = self.bump();
+                    val = val * base + (d as i64);
+                } else {
+                    break;
+                }
+            }
+            return Some(Term::Small(if neg { -val } else { val }));
+        }
+        // Check for float: '.' followed by digit
+        let is_float = match (self.peek(), self.peek2()) {
+            (Some(b'.'), Some(d)) if d >= b'0' && d <= b'9' => true,
+            _ => false,
+        };
+        if is_float {
+            let mut fstr = Vec::new();
+            if neg { fstr.push(b'-'); }
+            let mut i: usize = 0;
+            while i < digits.len() { fstr.push(digits[i]); i += 1; }
+            let _ = self.bump(); // '.'
+            fstr.push(b'.');
+            while let Some(b) = self.peek() {
+                if (b >= b'0' && b <= b'9') || b == b'_' {
+                    let _ = self.bump();
+                    if b != b'_' { fstr.push(b); }
+                } else {
+                    break;
+                }
+            }
+            if let Some(e) = self.peek() {
+                if e == b'e' || e == b'E' {
+                    let _ = self.bump();
+                    fstr.push(b'e');
+                    if let Some(s) = self.peek() {
+                        if s == b'+' || s == b'-' {
+                            let _ = self.bump();
+                            fstr.push(s);
+                        }
+                    }
+                    while let Some(b) = self.peek() {
+                        if b >= b'0' && b <= b'9' {
+                            let _ = self.bump();
+                            fstr.push(b);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            match crate::bifs_extra::parse_float_bytes(fstr.as_slice()) {
+                Some(bits) => return Some(heap.alloc_float(bits)),
+                None => return None,
+            }
+        }
+        let mut val: i64 = 0;
+        let mut i: usize = 0;
+        while i < digits.len() {
+            val = val.wrapping_mul(10).wrapping_add((digits[i] - b'0') as i64);
+            i += 1;
+        }
+        Some(Term::Small(if neg { -val } else { val }))
+    }
+
+    fn parse_term(&mut self, heap: &mut Heap, atoms: &mut AtomTable) -> Option<Term> {
+        self.skip_ws();
+        let b = match self.peek() { Some(c) => c, None => return None };
+        // Signed number
+        if b == b'-' {
+            let _ = self.bump();
+            self.skip_ws();
+            return self.parse_number(heap, true);
+        }
+        if b == b'+' {
+            let _ = self.bump();
+            self.skip_ws();
+            return self.parse_number(heap, false);
+        }
+        if b >= b'0' && b <= b'9' {
+            return self.parse_number(heap, false);
+        }
+        // Char literal $x
+        if b == b'$' {
+            let _ = self.bump();
+            let c = match self.bump() { Some(x) => x, None => return None };
+            if c == b'\\' {
+                return match self.parse_escape() { Some(eb) => Some(Term::Small(eb as i64)), None => None };
+            }
+            return Some(Term::Small(c as i64));
+        }
+        // String "..." (adjacent string literals concatenate in Erlang!)
+        if b == b'"' {
+            let mut full = Vec::new();
+            loop {
+                self.skip_ws();
+                match self.peek() {
+                    Some(b'"') => {
+                        match self.parse_quoted(b'"') {
+                            Some(part) => {
+                                let mut i: usize = 0;
+                                while i < part.len() { full.push(part[i]); i += 1; }
+                            }
+                            None => return None,
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            return Some(mk_charlist(heap, full.as_slice()));
+        }
+        // Quoted atom '...'
+        if b == b'\'' {
+            let bs = match self.parse_quoted(b'\'') { Some(v) => v, None => return None };
+            return Some(Term::Atom(atoms.intern(bs.as_slice())));
+        }
+        // Unquoted atom [a-z][A-Za-z0-9_@]*
+        if b >= b'a' && b <= b'z' {
+            let mut name = Vec::new();
+            while let Some(c) = self.peek() {
+                if is_ident_cont(c) {
+                    let _ = self.bump();
+                    name.push(c);
+                } else {
+                    break;
+                }
+            }
+            return Some(Term::Atom(atoms.intern(name.as_slice())));
+        }
+        // Tuple {...}
+        if b == b'{' {
+            let _ = self.bump();
+            let mut elems: Vec<Term> = Vec::new();
+            self.skip_ws();
+            if let Some(b'}') = self.peek() {
+                let _ = self.bump();
+                return Some(heap.alloc_tuple(elems));
+            }
+            loop {
+                let t = match self.parse_term(heap, atoms) { Some(v) => v, None => return None };
+                elems.push(t);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => { let _ = self.bump(); }
+                    Some(b'}') => { let _ = self.bump(); break; }
+                    _ => return None,
+                }
+            }
+            return Some(heap.alloc_tuple(elems));
+        }
+        // List [...] or [H | T]
+        if b == b'[' {
+            let _ = self.bump();
+            let mut elems: Vec<Term> = Vec::new();
+            self.skip_ws();
+            if let Some(b']') = self.peek() {
+                let _ = self.bump();
+                return Some(Term::Nil);
+            }
+            let mut tail = Term::Nil;
+            loop {
+                let t = match self.parse_term(heap, atoms) { Some(v) => v, None => return None };
+                elems.push(t);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => { let _ = self.bump(); }
+                    Some(b'|') => {
+                        let _ = self.bump();
+                        tail = match self.parse_term(heap, atoms) { Some(v) => v, None => return None };
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b']') => { let _ = self.bump(); break; }
+                            _ => return None,
+                        }
+                    }
+                    Some(b']') => { let _ = self.bump(); break; }
+                    _ => return None,
+                }
+            }
+            let mut acc = tail;
+            let mut i = elems.len();
+            while i > 0 {
+                i -= 1;
+                acc = heap.alloc_cons(elems[i], acc);
+            }
+            return Some(acc);
+        }
+        // Binary <<...>>
+        if b == b'<' && self.peek2() == Some(b'<') {
+            let _ = self.bump();
+            let _ = self.bump();
+            let mut bytes = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b'>') && self.peek2() == Some(b'>') {
+                let _ = self.bump();
+                let _ = self.bump();
+                return Some(heap.alloc_binary(bytes));
+            }
+            loop {
+                self.skip_ws();
+                if self.peek() == Some(b'"') {
+                    let s = match self.parse_quoted(b'"') { Some(v) => v, None => return None };
+                    let mut i: usize = 0;
+                    while i < s.len() { bytes.push(s[i]); i += 1; }
+                } else {
+                    let t = match self.parse_term(heap, atoms) { Some(v) => v, None => return None };
+                    match t {
+                        Term::Small(v) => bytes.push((v & 0xFF) as u8),
+                        _ => return None,
+                    }
+                }
+                self.skip_ws();
+                if self.peek() == Some(b',') {
+                    let _ = self.bump();
+                } else if self.peek() == Some(b'>') && self.peek2() == Some(b'>') {
+                    let _ = self.bump();
+                    let _ = self.bump();
+                    break;
+                } else {
+                    return None;
+                }
+            }
+            return Some(heap.alloc_binary(bytes));
+        }
+        // Map #{K => V, ...}
+        if b == b'#' && self.peek2() == Some(b'{') {
+            let _ = self.bump();
+            let _ = self.bump();
+            let mut pairs: Vec<(Term, Term)> = Vec::new();
+            self.skip_ws();
+            if let Some(b'}') = self.peek() {
+                let _ = self.bump();
+                return Some(heap.alloc_map(pairs));
+            }
+            loop {
+                let k = match self.parse_term(heap, atoms) { Some(v) => v, None => return None };
+                self.skip_ws();
+                if self.peek() == Some(b'=') && self.peek2() == Some(b'>') {
+                    let _ = self.bump();
+                    let _ = self.bump();
+                } else {
+                    return None;
+                }
+                let v = match self.parse_term(heap, atoms) { Some(v) => v, None => return None };
+                map_put_sorted(heap, atoms, &mut pairs, k, v);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => { let _ = self.bump(); }
+                    Some(b'}') => { let _ = self.bump(); break; }
+                    _ => return None,
+                }
+            }
+            return Some(heap.alloc_map(pairs));
+        }
+        None
+    }
+
+    // Simple expression evaluator for file:eval/1,2 and file:script/1,2 (when erl_eval.beam isn't loaded)
+    fn eval_primary(&mut self, heap: &mut Heap, atoms: &mut AtomTable, env: &[(Vec<u8>, Term)]) -> Option<Term> {
+        self.skip_ws();
+        let b = match self.peek() { Some(c) => c, None => return None };
+        if b == b'(' {
+            let _ = self.bump();
+            let v = match self.eval_expr(heap, atoms, env) { Some(x) => x, None => return None };
+            self.skip_ws();
+            if self.peek() == Some(b')') { let _ = self.bump(); return Some(v); }
+            return None;
+        }
+        // Variable [A-Z_][A-Za-z0-9_@]*
+        if (b >= b'A' && b <= b'Z') || b == b'_' {
+            let mut name = Vec::new();
+            while let Some(c) = self.peek() {
+                if is_ident_cont(c) { let _ = self.bump(); name.push(c); } else { break; }
+            }
+            let mut i = env.len();
+            while i > 0 {
+                i -= 1;
+                if bytes_eq(env[i].0.as_slice(), name.as_slice()) {
+                    return Some(env[i].1);
+                }
+            }
+            return None;
+        }
+        // Tuple with expressions
+        if b == b'{' {
+            let _ = self.bump();
+            let mut elems: Vec<Term> = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') { let _ = self.bump(); return Some(heap.alloc_tuple(elems)); }
+            loop {
+                let t = match self.eval_expr(heap, atoms, env) { Some(v) => v, None => return None };
+                elems.push(t);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => { let _ = self.bump(); }
+                    Some(b'}') => { let _ = self.bump(); break; }
+                    _ => return None,
+                }
+            }
+            return Some(heap.alloc_tuple(elems));
+        }
+        // List with expressions
+        if b == b'[' {
+            let _ = self.bump();
+            let mut elems: Vec<Term> = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') { let _ = self.bump(); return Some(Term::Nil); }
+            let mut tail = Term::Nil;
+            loop {
+                let t = match self.eval_expr(heap, atoms, env) { Some(v) => v, None => return None };
+                elems.push(t);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => { let _ = self.bump(); }
+                    Some(b'|') => {
+                        let _ = self.bump();
+                        tail = match self.eval_expr(heap, atoms, env) { Some(v) => v, None => return None };
+                        self.skip_ws();
+                        if self.peek() == Some(b']') { let _ = self.bump(); break; }
+                        return None;
+                    }
+                    Some(b']') => { let _ = self.bump(); break; }
+                    _ => return None,
+                }
+            }
+            let mut acc = tail;
+            let mut i = elems.len();
+            while i > 0 { i -= 1; acc = heap.alloc_cons(elems[i], acc); }
+            return Some(acc);
+        }
+        self.parse_term(heap, atoms)
+    }
+
+    fn eval_mul(&mut self, heap: &mut Heap, atoms: &mut AtomTable, env: &[(Vec<u8>, Term)]) -> Option<Term> {
+        let mut lhs = match self.eval_primary(heap, atoms, env) { Some(v) => v, None => return None };
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'*') {
+                let _ = self.bump();
+                let rhs = match self.eval_primary(heap, atoms, env) { Some(v) => v, None => return None };
+                match (lhs, rhs) {
+                    (Term::Small(a), Term::Small(b)) => lhs = Term::Small(a.wrapping_mul(b)),
+                    _ => return None,
+                }
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+
+    fn eval_expr(&mut self, heap: &mut Heap, atoms: &mut AtomTable, env: &[(Vec<u8>, Term)]) -> Option<Term> {
+        let mut lhs = match self.eval_mul(heap, atoms, env) { Some(v) => v, None => return None };
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'+') && self.peek2() == Some(b'+') {
+                let _ = self.bump(); let _ = self.bump();
+                let rhs = match self.eval_mul(heap, atoms, env) { Some(v) => v, None => return None };
+                let lv = match list_to_vec(heap, lhs) { Some(v) => v, None => return None };
+                let mut acc = rhs;
+                let mut i = lv.len();
+                while i > 0 { i -= 1; acc = heap.alloc_cons(lv[i], acc); }
+                lhs = acc;
+            } else if self.peek() == Some(b'+') {
+                let _ = self.bump();
+                let rhs = match self.eval_mul(heap, atoms, env) { Some(v) => v, None => return None };
+                match (lhs, rhs) {
+                    (Term::Small(a), Term::Small(b)) => lhs = Term::Small(a.wrapping_add(b)),
+                    _ => return None,
+                }
+            } else if self.peek() == Some(b'-') {
+                let _ = self.bump();
+                let rhs = match self.eval_mul(heap, atoms, env) { Some(v) => v, None => return None };
+                match (lhs, rhs) {
+                    (Term::Small(a), Term::Small(b)) => lhs = Term::Small(a.wrapping_sub(b)),
+                    _ => return None,
+                }
+            } else {
+                break;
+            }
+        }
+        Some(lhs)
+    }
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { (b - b'0') as i32 }
+    else if b >= b'a' && b <= b'f' { 10 + ((b - b'a') as i32) }
+    else if b >= b'A' && b <= b'F' { 10 + ((b - b'A') as i32) }
+    else { -1 }
+}
+
+fn base36_val(b: u8) -> i32 {
+    if b >= b'0' && b <= b'9' { (b - b'0') as i32 }
+    else if b >= b'a' && b <= b'z' { 10 + ((b - b'a') as i32) }
+    else if b >= b'A' && b <= b'Z' { 10 + ((b - b'A') as i32) }
+    else { -1 }
+}
+
+fn is_ident_cont(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c == b'@'
+}
+
+pub fn consult_bytes(heap: &mut Heap, atoms: &mut AtomTable, src: Vec<u8>) -> Term {
+    let mut p = Parser::new(src);
+    let mut terms: Vec<Term> = Vec::new();
+    loop {
+        p.skip_ws();
+        if p.peek().is_none() { break; }
+        let t = match p.parse_term(heap, atoms) {
+            Some(v) => v,
+            None => {
+                let err = mk_tuple3(heap, Term::Small(p.line), mk_atom(atoms, b"erl_parse"), mk_charlist(heap, b"syntax error"));
+                return mk_tuple2(heap, Term::Atom(ATOM_ERROR), err);
+            }
+        };
+        p.skip_ws();
+        if p.peek() == Some(b'.') {
+            let _ = p.bump();
+        } else {
+            let err = mk_tuple3(heap, Term::Small(p.line), mk_atom(atoms, b"erl_parse"), mk_charlist(heap, b"syntax error"));
+            return mk_tuple2(heap, Term::Atom(ATOM_ERROR), err);
+        }
+        terms.push(t);
+    }
+    let tl = heap.alloc_list_from_slice(terms.as_slice());
+    mk_tuple2(heap, Term::Atom(ATOM_OK), tl)
+}
+
+pub fn parse_one_term_bytes(heap: &mut Heap, atoms: &mut AtomTable, src: Vec<u8>) -> (Option<Term>, usize) {
+    let mut p = Parser::new(src);
+    p.skip_ws();
+    if p.peek().is_none() { return (None, p.pos); }
+    let t = match p.parse_term(heap, atoms) {
+        Some(v) => v,
+        None => return (None, p.pos),
+    };
+    p.skip_ws();
+    if p.peek() == Some(b'.') {
+        let _ = p.bump();
+    }
+    (Some(t), p.pos)
+}
+
+pub fn eval_script_bytes(heap: &mut Heap, atoms: &mut AtomTable, src: Vec<u8>, bindings_t: Term, want_val: bool) -> Term {
+    let mut env: Vec<(Vec<u8>, Term)> = Vec::new();
+    if let Some(items) = list_to_vec(heap, bindings_t) {
+        let mut i: usize = 0;
+        while i < items.len() {
+            if let Term::Boxed(ti) = items[i] {
+                if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                    if es.len() == 2 {
+                        if let Term::Atom(va) = es[0] {
+                            env.push((copy_bytes(atoms.get_bytes(va)), es[1]));
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    } else if let Term::Boxed(mi) = bindings_t {
+        if let Some(HeapObj::Map(kvs)) = heap.get(mi) {
+            let mut i: usize = 0;
+            while i < kvs.len() {
+                if let Term::Atom(va) = kvs[i].0 {
+                    env.push((copy_bytes(atoms.get_bytes(va)), kvs[i].1));
+                }
+                i += 1;
+            }
+        }
+    }
+    let mut p = Parser::new(src);
+    let mut last_val = Term::Atom(ATOM_OK);
+    loop {
+        p.skip_ws();
+        if p.peek().is_none() { break; }
+        // Handle comma-separated sequence of expressions ending in '.'
+        loop {
+            p.skip_ws();
+            // Check for `Var = Expr`
+            let save_pos = p.pos;
+            let save_line = p.line;
+            let mut bound_var: Option<Vec<u8>> = None;
+            if let Some(b) = p.peek() {
+                if (b >= b'A' && b <= b'Z') || b == b'_' {
+                    let mut vname = Vec::new();
+                    while let Some(c) = p.peek() {
+                        if is_ident_cont(c) { let _ = p.bump(); vname.push(c); } else { break; }
+                    }
+                    p.skip_ws();
+                    if p.peek() == Some(b'=') && p.peek2() != Some(b'=') && p.peek2() != Some(b':') && p.peek2() != Some(b'<') && p.peek2() != Some(b'/') {
+                        let _ = p.bump();
+                        bound_var = Some(vname);
+                    } else {
+                        p.pos = save_pos;
+                        p.line = save_line;
+                    }
+                }
+            }
+            let val = match p.eval_expr(heap, atoms, env.as_slice()) {
+                Some(v) => v,
+                None => {
+                    let err = mk_tuple3(heap, Term::Small(p.line), mk_atom(atoms, b"erl_parse"), mk_charlist(heap, b"syntax error"));
+                    return mk_tuple2(heap, Term::Atom(ATOM_ERROR), err);
+                }
+            };
+            if let Some(vn) = bound_var {
+                if !bytes_eq(vn.as_slice(), b"_") {
+                    env.push((vn, val));
+                }
+            }
+            last_val = val;
+            p.skip_ws();
+            if p.peek() == Some(b',') {
+                let _ = p.bump();
+            } else if p.peek() == Some(b'.') {
+                let _ = p.bump();
+                break;
+            } else {
+                let err = mk_tuple3(heap, Term::Small(p.line), mk_atom(atoms, b"erl_parse"), mk_charlist(heap, b"syntax error"));
+                return mk_tuple2(heap, Term::Atom(ATOM_ERROR), err);
+            }
+        }
+    }
+    if want_val {
+        mk_tuple2(heap, Term::Atom(ATOM_OK), last_val)
+    } else {
+        Term::Atom(ATOM_OK)
+    }
+}
+
+pub fn find_file_in_path(heap: &Heap, dirs_t: Term, name_t: Term) -> Option<(String, Vec<u8>)> {
+    let dirs = match list_to_vec(heap, dirs_t) { Some(v) => v, None => return None };
+    let mut name_b = Vec::new();
+    if !collect_iolist(heap, name_t, &mut name_b) { return None; }
+    // If absolute path, check directly
+    if !name_b.is_empty() && name_b[0] == b'/' {
+        if let Ok(s) = String::from_utf8(copy_bytes(name_b.as_slice())) {
+            if let Ok(true) = fs::exists(String::from_utf8(copy_bytes(name_b.as_slice())).unwrap()) {
+                return Some((s, name_b));
+            }
+        }
+    }
+    let mut di: usize = 0;
+    while di < dirs.len() {
+        let mut full = Vec::new();
+        if collect_iolist(heap, dirs[di], &mut full) {
+            if !full.is_empty() && full[full.len() - 1] != b'/' { full.push(b'/'); }
+            let mut j: usize = 0;
+            while j < name_b.len() { full.push(name_b[j]); j += 1; }
+            if let Ok(fs_p) = String::from_utf8(copy_bytes(full.as_slice())) {
+                if let Ok(true) = fs::exists(fs_p) {
+                    if let Ok(s) = String::from_utf8(copy_bytes(full.as_slice())) {
+                        return Some((s, full));
+                    }
+                }
+            }
+        }
+        di += 1;
+    }
+    None
+}

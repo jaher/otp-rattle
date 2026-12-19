@@ -1012,25 +1012,21 @@ pub fn wrap_log_read_chunk(
         }
         let sz = read_be_u32(h.cur_bytes.as_slice(), h.cur_pos) as usize;
         let magic = read_be_u32(h.cur_bytes.as_slice(), h.cur_pos + 4);
-        if magic == 203500599 {
-            // Standard item: <<Size:32, MAGICINT:32, ETF:Size>>
+        if magic == 1649888321 || magic == 203500599 {
+            // Standard item (`<<Size:32, MAGICINT:32, ETF:Size>>`) or MD5-prefixed big item
             let start = h.cur_pos + 8;
             if start + sz > h.cur_bytes.len() {
                 h.cur_pos = h.cur_bytes.len();
                 continue;
             }
-            if let Some(t) = decode_etf(&h.cur_bytes[start..start + sz], heap, atoms) {
-                terms.push(t);
-            }
-            h.cur_pos = start + sz;
-        } else if magic == 1649888321 {
-            // Big item: <<Size:32, BIGMAGICINT:32, MD5:16, ETF:(Size-16)>>
-            let start = h.cur_pos + 8;
-            if sz < 16 || start + sz > h.cur_bytes.len() {
-                h.cur_pos = h.cur_bytes.len();
-                continue;
-            }
-            if let Some(t) = decode_etf(&h.cur_bytes[start + 16..start + sz], heap, atoms) {
+            let etf_start = if sz > 0 && h.cur_bytes[start] == 131 {
+                start
+            } else if sz > 16 && h.cur_bytes[start + 16] == 131 {
+                start + 16
+            } else {
+                start
+            };
+            if let Some(t) = decode_etf(&h.cur_bytes[etf_start..start + sz], heap, atoms) {
                 terms.push(t);
             }
             h.cur_pos = start + sz;
