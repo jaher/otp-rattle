@@ -96,6 +96,13 @@ FULL_RATTLE_MODULES = {
     "erl_erts_errors": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_erts_errors/0", "all 2/2 OTP 29.2 kernel erl_erts_errors exports (format_error/2, format_bs_fail/2)"),
     "erl_kernel_errors": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_kernel_errors/0", "all 1/1 OTP 29.2 kernel erl_kernel_errors exports (format_error/2)"),
     "erl_stdlib_errors": ("stdlib_errors.rt, vm.rt", "phase_j_wave3e_native:test_erl_stdlib_errors/0", "all 1/1 OTP 29.2 erl_stdlib_errors exports (format_error/2)"),
+    "ram_file": ("host_io.rt, vm.rt", "phase_j_wave3f_native:test_ram_file/0", "all 18/18 OTP 29.2 kernel ram_file exports (open/read/write/pread/pwrite/ipread_s32bu_p32bu/copy/position/truncate/sync/datasync/advise/allocate/get_file/get_size/close — promoted from PARTIAL)"),
+    "inet_dns": ("stdlib_dns.rt, vm.rt", "phase_j_wave3f_native:test_inet_dns/0", "all 33/33 OTP 29.2 kernel inet_dns exports (RFC 1035/2782/6891/8945 wire encode/decode, name compression, all record constructors/accessors, update_id, algname codec)"),
+    "inet_dns_tsig": ("stdlib_dns.rt, vm.rt", "phase_j_wave3f_native:test_inet_dns_tsig/0", "all 4/4 OTP 29.2 kernel inet_dns_tsig exports (RFC 8945 init/1, sign/2,3, verify/3 over pure-Rattle HMAC-MD5/SHA1/SHA224/SHA256/SHA384/SHA512)"),
+    "io_lib_format": ("stdlib_iolib.rt, vm.rt", "phase_j_wave3f_native:test_io_lib_format/0", "all 12/12 OTP 29.2 io_lib_format exports (fwrite/2,3, fwrite_bin/2,3, scan/2, unscan/1, build/1,2, build_bin/1,2, fwrite_g/1, indentation/2)"),
+    "io_lib_pretty": ("stdlib_iolib.rt, vm.rt", "phase_j_wave3f_native:test_io_lib_pretty/0", "all 10/10 OTP 29.2 io_lib_pretty exports (print/1..6, print_bin/2, intermediate/7, write/1,2)"),
+    "io_lib_fread": ("stdlib_iolib.rt, vm.rt", "phase_j_wave3f_native:test_io_lib_fread/0", "all 2/2 OTP 29.2 io_lib_fread exports (fread/2,3 with all specifiers ~d/~u/~f/~-/~#/~s/~a/~c/~l/~~ and re-entrant continuations)"),
+    "io_lib": ("stdlib_iolib.rt, vm.rt", "phase_j_wave3f_native:test_io_lib/0", "all 68/68 OTP 29.2 io_lib exports (format/fwrite/bformat/bfwrite/scan/unscan/build_text/print/bprint/write/bwrite/write_bin/write_binary*/write_atom*/write_char*/write_string*/predicates/limit_term/format_prompt/collect_chars*/collect_line*/get_until*)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
@@ -104,7 +111,6 @@ PARTIAL_RATTLE_MODULES = {
     "re": ("re_engine.rt, vm.rt", "Wave 3", "Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented"),
     "zstd": ("zstd_bifs.rt, vm.rt", "Wave 3", "Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming API; compressed-block encoder & custom dicts pending"),
     "prim_tty": ("sys_bifs.rt, host_net.rt", "Wave 5", "Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5"),
-    "ram_file": ("host_io.rt", "Wave 3", "Pure-Rattle in-memory file driver (open/read/write/pread/pwrite/ipread_s32bu_p32bu/copy/position/truncate/get_file/get_size/close); remaining rare helpers fall back to OTP ram_file.beam"),
     "file": ("host_io.rt, host_net.rt, vm.rt", "Wave 4", "Real host Linux std::fs + getdents64 + mkdir/rmdir/getcwd/chdir/chmod/symlink/readlink in .rt; consult/path_consult/script/compressed/file_io_server delegate to OTP file.beam"),
     "gen_tcp": ("host_io.rt, host_net.rt, net_bifs.rt", "Wave 5", "Real host Linux BSD IPv4 TCP sockets (listen/connect/accept/send/recv/close) in .rt; active-mode/IPv6/advanced inet opts queued for Wave 5"),
     "gen_udp": ("host_io.rt, host_net.rt, net_bifs.rt", "Wave 5", "Real host Linux BSD IPv4 UDP sockets (open/send/recv/close) in .rt; active-mode/IPv6/multicast queued for Wave 5"),
