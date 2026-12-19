@@ -156,6 +156,10 @@ use crate::stdlib_w5c2::{
     dispatch_dist_util_pure, dispatch_inet_dist_pure, dispatch_inet_epmd_pure,
     unwrap_socket_ref, wrap_socket_handle,
 };
+use crate::stdlib_w5e::{
+    dispatch_edlin_expand_pure, dispatch_edlin_pure, dispatch_group_pure,
+    dispatch_prim_tty_extra, dispatch_shell_docs_pure, os_find_executable_path,
+};
 use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
@@ -249,6 +253,11 @@ pub struct BeamVm {
     pub boot_heap: crate::heap::Heap,
     pub net_ticktime: i64,
     pub dist_allowed: Vec<AtomId>,
+    pub shell_strings: bool,
+    pub shell_catch_exc: bool,
+    pub shell_history: i64,
+    pub shell_results: i64,
+    pub shell_hints: bool,
     pub beam_crypto_key_fun: Option<Term>,
     pub next_archive_id: u64,
     pub next_dns_id: u16,
@@ -335,6 +344,11 @@ impl BeamVm {
             boot_heap: crate::heap::Heap::new(),
             net_ticktime: 60,
             dist_allowed: Vec::new(),
+            shell_strings: true,
+            shell_catch_exc: false,
+            shell_history: 20,
+            shell_results: 20,
+            shell_hints: true,
             beam_crypto_key_fun: None,
             next_archive_id: 1,
             next_dns_id: 1,
@@ -2072,8 +2086,10 @@ impl BeamVm {
             match r { BifResult::NotFound => {} other => return other }
         }
         if bytes_eq(m, b"prim_tty") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"prim_tty", args); }
             let r = dispatch_prim_tty(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
+            return dispatch_prim_tty_extra(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
         }
         if bytes_eq(m, b"prim_buffer") {
             let r = self.host_io.dispatch_prim_buffer(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
@@ -2154,6 +2170,8 @@ impl BeamVm {
         match w5c1_r { BifResult::NotFound => {} other => return other }
         let w5c2_r = self.dispatch_wave5c2_vm(pidx, m, f, args);
         match w5c2_r { BifResult::NotFound => {} other => return other }
+        let w5e_r = self.dispatch_wave5e_vm(pidx, m, f, args);
+        match w5e_r { BifResult::NotFound => {} other => return other }
         if bytes_eq(m, b"prim_net") {
             let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -2793,6 +2811,26 @@ impl BeamVm {
             }
         }
         if bytes_eq(m, b"os") {
+            if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"find_executable") {
+                let mut name_b = Vec::new();
+                if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut name_b) {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                let path_b = if args.len() == 2 {
+                    let mut pb = Vec::new();
+                    let _ = crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[1], &mut pb);
+                    pb
+                } else {
+                    match std::env::var_bytes(b"PATH") {
+                        Some(v) => copy_bytes(v),
+                        None => copy_bytes(b"/usr/local/bin:/usr/bin:/bin"),
+                    }
+                };
+                return match os_find_executable_path(name_b.as_slice(), path_b.as_slice()) {
+                    Some(found) => BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, found.as_slice())),
+                    None => BifResult::Ok(Term::Atom(ATOM_FALSE)),
+                };
+            }
             if args.is_empty() && bytes_eq(f, b"version") {
                 let mut tup = Vec::new();
                 tup.push(Term::Small(6));
@@ -14363,6 +14401,259 @@ impl BeamVm {
     }
 
     // ========================================================================
+    // Phase J(21) Wave 5e: Native Shell, Edlin, Docs & `prim_tty` (8 modules)
+    // ========================================================================
+
+    fn dispatch_wave5e_vm(&mut self, pidx: usize, m: &[u8], f: &[u8], args: &[Term]) -> BifResult {
+        if bytes_eq(m, b"edlin") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"edlin", args); }
+            return dispatch_edlin_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"edlin_expand") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"edlin_expand", args); }
+            return dispatch_edlin_expand_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"group") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"group", args); }
+            if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"start") {
+                let (_, pid) = self.spawn_native_resident(pidx, None, false);
+                return BifResult::Ok(Term::Pid(pid));
+            }
+            return dispatch_group_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"shell_docs") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"shell_docs", args); }
+            return dispatch_shell_docs_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"shell") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"shell", args); }
+            return self.dispatch_shell_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"c") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"c", args); }
+            return self.dispatch_c_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"shell_default") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"shell_default", args); }
+            return self.dispatch_shell_default_vm(pidx, f, args);
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_shell_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 3 && (bytes_eq(f, b"local_allowed") || bytes_eq(f, b"non_local_allowed")) {
+            let mut t: Vec<Term> = Vec::new();
+            t.push(Term::Atom(ATOM_FALSE));
+            t.push(args[2]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(t));
+        }
+        if args.len() == 1 && bytes_eq(f, b"strings") {
+            let prev = self.shell_strings;
+            if arch_term_is_atom_name(&self.atoms, args[0], b"true") { self.shell_strings = true; }
+            else if arch_term_is_atom_name(&self.atoms, args[0], b"false") { self.shell_strings = false; }
+            else { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(bool_term(prev));
+        }
+        if args.len() == 1 && bytes_eq(f, b"catch_exception") {
+            let prev = self.shell_catch_exc;
+            if arch_term_is_atom_name(&self.atoms, args[0], b"true") { self.shell_catch_exc = true; }
+            else if arch_term_is_atom_name(&self.atoms, args[0], b"false") { self.shell_catch_exc = false; }
+            else { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(bool_term(prev));
+        }
+        if args.len() == 1 && bytes_eq(f, b"hints") {
+            let prev = self.shell_hints;
+            if arch_term_is_atom_name(&self.atoms, args[0], b"true") { self.shell_hints = true; }
+            else if arch_term_is_atom_name(&self.atoms, args[0], b"false") { self.shell_hints = false; }
+            else { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(bool_term(prev));
+        }
+        if args.len() == 1 && bytes_eq(f, b"history") {
+            let prev = self.shell_history;
+            match args[0] {
+                Term::Small(n) if n >= 0 => { self.shell_history = n; return BifResult::Ok(Term::Small(prev)); }
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        }
+        if args.len() == 1 && bytes_eq(f, b"results") {
+            let prev = self.shell_results;
+            match args[0] {
+                Term::Small(n) if n >= 0 => { self.shell_results = n; return BifResult::Ok(Term::Small(prev)); }
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"prompt_width") {
+            let mut bs = Vec::new();
+            let _ = crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut bs);
+            // Strip ANSI CSI sequences and count visible bytes
+            let mut w: i64 = 0;
+            let mut i: usize = 0;
+            while i < bs.len() {
+                if bs[i] == 27 && i + 1 < bs.len() && bs[i + 1] == b'[' {
+                    i += 2;
+                    while i < bs.len() && !((bs[i] >= b'A' && bs[i] <= b'Z') || (bs[i] >= b'a' && bs[i] <= b'z')) {
+                        i += 1;
+                    }
+                    if i < bs.len() { i += 1; }
+                } else {
+                    w += 1;
+                    i += 1;
+                }
+            }
+            return BifResult::Ok(Term::Small(w));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"default_multiline_prompt") || bytes_eq(f, b"inverted_space_prompt")) {
+            let w = match self.dispatch_shell_vm(pidx, b"prompt_width", args) {
+                BifResult::Ok(Term::Small(n)) => n,
+                _ => 3,
+            };
+            let mut out = Vec::new();
+            let spaces = if w > 3 { (w - 3) as usize } else { 0 };
+            let mut i: usize = 0;
+            while i < spaces { out.push(b' '); i += 1; }
+            out.push(b'.'); out.push(b'.'); out.push(b' ');
+            return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, out.as_slice()));
+        }
+        if args.is_empty() && bytes_eq(f, b"whereis") {
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        if args.is_empty() && bytes_eq(f, b"get_state") {
+            return BifResult::Ok(self.procs[pidx].heap.alloc_map(Vec::new()));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"prompt_func") || bytes_eq(f, b"multiline_prompt_func") || bytes_eq(f, b"format_shell_func")) {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"default")));
+        }
+        if args.len() == 1 && bytes_eq(f, b"erl_pp_format_func") {
+            return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, b""));
+        }
+        if args.len() == 2 && bytes_eq(f, b"get_function") {
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"start_interactive") {
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(self.atoms.intern(b"already_started"))));
+        }
+        if bytes_eq(f, b"start") || bytes_eq(f, b"server") {
+            let (_, pid) = self.spawn_native_resident(pidx, None, false);
+            return BifResult::Ok(Term::Pid(pid));
+        }
+        if bytes_eq(f, b"help") || bytes_eq(f, b"start_restricted") || bytes_eq(f, b"stop_restricted")
+            || bytes_eq(f, b"local_func") || bytes_eq(f, b"read_and_add_records")
+        {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_c_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"flush") {
+            self.procs[pidx].mailbox.messages.clear();
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"memory") {
+            let mem_a = self.atoms.intern(b"memory");
+            return self.dispatch_bif(pidx, ATOM_ERLANG, mem_a, args);
+        }
+        if args.len() == 3 && bytes_eq(f, b"pid") {
+            let x = match args[0] { Term::Small(v) if v >= 0 => v as u64, _ => return BifResult::Err(ATOM_BADARG) };
+            let y = match args[1] { Term::Small(v) if v >= 0 => v as u64, _ => return BifResult::Err(ATOM_BADARG) };
+            let z = match args[2] { Term::Small(v) if v >= 0 => v as u64, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut s: Vec<u8> = Vec::new();
+            s.push(b'<');
+            let mut tmp = Vec::new();
+            let mut n = x;
+            if n == 0 { tmp.push(b'0'); } else { while n > 0 { tmp.push(b'0' + (n % 10) as u8); n /= 10; } }
+            while !tmp.is_empty() { if let Some(b) = tmp.pop() { s.push(b); } }
+            s.push(b'.');
+            n = y;
+            if n == 0 { tmp.push(b'0'); } else { while n > 0 { tmp.push(b'0' + (n % 10) as u8); n /= 10; } }
+            while !tmp.is_empty() { if let Some(b) = tmp.pop() { s.push(b); } }
+            s.push(b'.');
+            n = z;
+            if n == 0 { tmp.push(b'0'); } else { while n > 0 { tmp.push(b'0' + (n % 10) as u8); n /= 10; } }
+            while !tmp.is_empty() { if let Some(b) = tmp.pop() { s.push(b); } }
+            s.push(b'>');
+            let cl = arch_bytes_to_charlist(&mut self.procs[pidx].heap, s.as_slice());
+            let l2p = self.atoms.intern(b"list_to_pid");
+            return self.dispatch_bif(pidx, ATOM_ERLANG, l2p, &[cl]);
+        }
+        if args.is_empty() && bytes_eq(f, b"mm") {
+            let code_a = self.atoms.intern(b"code");
+            let mod_a = self.atoms.intern(b"modified_modules");
+            return self.dispatch_bif(pidx, code_a, mod_a, &[]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"l") {
+            let code_a = self.atoms.intern(b"code");
+            let p_a = self.atoms.intern(b"purge");
+            let _ = self.dispatch_bif(pidx, code_a, p_a, args);
+            let lf_a = self.atoms.intern(b"load_file");
+            return self.dispatch_bif(pidx, code_a, lf_a, args);
+        }
+        if args.is_empty() && bytes_eq(f, b"lm") {
+            return BifResult::Ok(Term::Nil);
+        }
+        if args.len() == 1 && bytes_eq(f, b"cd") {
+            let file_a = self.atoms.intern(b"file");
+            let sc_a = self.atoms.intern(b"set_cwd");
+            let _ = self.dispatch_bif(pidx, file_a, sc_a, args);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"pi") {
+            let pi_a = self.atoms.intern(b"process_info");
+            return self.dispatch_bif(pidx, ATOM_ERLANG, pi_a, args);
+        }
+        if args.len() == 3 && bytes_eq(f, b"pi") {
+            if let BifResult::Ok(p) = self.dispatch_c_vm(pidx, b"pid", args) {
+                let pi_a = self.atoms.intern(b"process_info");
+                return self.dispatch_bif(pidx, ATOM_ERLANG, pi_a, &[p]);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        if args.len() == 4 && bytes_eq(f, b"appcall") {
+            return self.dispatch_rpc_vm(pidx, b"call", &[Term::Atom(self.node_name), args[1], args[2], args[3]]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"nl") {
+            let r = self.dispatch_c_vm(pidx, b"l", args);
+            match r {
+                BifResult::Ok(_) => return BifResult::Ok(Term::Atom(self.atoms.intern(b"abcast"))),
+                other => return other,
+            }
+        }
+        if (args.len() >= 1 && args.len() <= 3) && (bytes_eq(f, b"c") || bytes_eq(f, b"nc")) {
+            return BifResult::Ok(Term::Atom(ATOM_ERROR));
+        }
+        if bytes_eq(f, b"bi") || bytes_eq(f, b"bt") || bytes_eq(f, b"display_info")
+            || bytes_eq(f, b"erlangrc") || bytes_eq(f, b"h") || bytes_eq(f, b"h1")
+            || bytes_eq(f, b"hcb") || bytes_eq(f, b"help") || bytes_eq(f, b"ht")
+            || bytes_eq(f, b"i") || bytes_eq(f, b"lc") || bytes_eq(f, b"lc_batch")
+            || bytes_eq(f, b"ls") || bytes_eq(f, b"m") || bytes_eq(f, b"ni")
+            || bytes_eq(f, b"nregs") || bytes_eq(f, b"pwd") || bytes_eq(f, b"q")
+            || bytes_eq(f, b"regs") || bytes_eq(f, b"uptime") || bytes_eq(f, b"xm")
+            || bytes_eq(f, b"y")
+        {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_shell_default_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        let cr = self.dispatch_c_vm(pidx, f, args);
+        match cr { BifResult::NotFound => {} other => return other }
+        if args.len() == 2 && bytes_eq(f, b"$handle_undefined_function") {
+            return BifResult::Err(ATOM_UNDEF);
+        }
+        // Interactive debugger command wrappers in shell_default
+        if bytes_eq(f, b"ia") || bytes_eq(f, b"iaa") || bytes_eq(f, b"ib") || bytes_eq(f, b"iba")
+            || bytes_eq(f, b"ibc") || bytes_eq(f, b"ibd") || bytes_eq(f, b"ibe") || bytes_eq(f, b"ic")
+            || bytes_eq(f, b"ih") || bytes_eq(f, b"ii") || bytes_eq(f, b"il") || bytes_eq(f, b"im")
+            || bytes_eq(f, b"ini") || bytes_eq(f, b"inq") || bytes_eq(f, b"ip") || bytes_eq(f, b"ipb")
+            || bytes_eq(f, b"iq") || bytes_eq(f, b"ir") || bytes_eq(f, b"ist") || bytes_eq(f, b"iv")
+        {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    // ========================================================================
     // Phase J(15) Wave 4c: Native Resident Servers & Full Logger Subsystem
     // ========================================================================
 
@@ -22983,11 +23274,107 @@ fn push_native_exports_w5c2(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"ticker", 2), (b"ticker_loop", 2), (b"verbose", 1),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w5e(mod_bytes, exps);
     }
 }
 
+fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"prim_tty") {
+        let arr: [(&[u8], i64); 39] = [
+            (b"ansi_regexp", 0), (b"disable_reader", 1), (b"enable_reader", 1),
+            (b"handle_request", 2), (b"handle_signal", 2), (b"handles", 1), (b"init", 1),
+            (b"init_ssh", 3), (b"is_reader", 2), (b"is_writer", 2), (b"isatty", 1), (b"load", 0),
+            (b"module_info", 0), (b"module_info", 1), (b"npwcwidth", 1), (b"npwcwidth", 2),
+            (b"output_mode", 1), (b"read", 1), (b"read", 2), (b"reader", 1), (b"reader_loop", 2),
+            (b"reader_stop", 1), (b"reinit", 2), (b"sizeof_wchar", 0), (b"tigetflag", 1),
+            (b"tigetnum", 1), (b"tigetstr", 1), (b"tinfo", 0), (b"tputs", 2), (b"tty_is_open", 2),
+            (b"unicode", 1), (b"unicode", 2), (b"update_geometry", 3), (b"wcswidth", 1),
+            (b"window_size", 1), (b"write", 2), (b"write", 3), (b"writer", 1), (b"writer_loop", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"edlin_expand") {
+        let arr: [(&[u8], i64); 13] = [
+            (b"bif", 1), (b"expand", 1), (b"expand", 2), (b"expand", 3), (b"format_matches", 2),
+            (b"get_exports", 1), (b"is_type", 3), (b"match_arguments1", 3), (b"module_info", 0),
+            (b"module_info", 1), (b"number_matches", 1), (b"over_word", 1),
+            (b"shell_default_or_bif", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"edlin") {
+        let arr: [(&[u8], i64); 18] = [
+            (b"current_chars", 1), (b"current_line", 1), (b"edit_line", 2), (b"edit_line1", 2),
+            (b"erase_inp", 1), (b"erase_line", 0), (b"init", 0), (b"init", 1), (b"keymap", 0),
+            (b"length_after", 1), (b"length_before", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"over_word", 3), (b"prompt", 1), (b"redraw_line", 1), (b"start", 1), (b"start", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"group") {
+        let arr: [(&[u8], i64); 16] = [
+            (b"callback_mode", 0), (b"dumb", 3), (b"format_io_request_log", 1),
+            (b"format_status", 1), (b"handle_info", 3), (b"init", 1), (b"init", 3),
+            (b"log_io_request", 3), (b"module_info", 0), (b"module_info", 1), (b"server", 3),
+            (b"start", 1), (b"start", 2), (b"start", 3), (b"whereis_shell", 0), (b"xterm", 3),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"shell_docs") {
+        let arr: [(&[u8], i64); 22] = [
+            (b"extract_type_specs", 1), (b"get_callback_doc", 3), (b"get_doc", 1), (b"get_doc", 3),
+            (b"get_type_doc", 3), (b"module_info", 0), (b"module_info", 1), (b"normalize", 1),
+            (b"render", 2), (b"render", 3), (b"render", 4), (b"render", 5), (b"render_callback", 2),
+            (b"render_callback", 3), (b"render_callback", 4), (b"render_callback", 5),
+            (b"render_type", 2), (b"render_type", 3), (b"render_type", 4), (b"render_type", 5),
+            (b"supported_tags", 0), (b"validate", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"shell") {
+        let arr: [(&[u8], i64); 33] = [
+            (b"catch_exception", 1), (b"default_multiline_prompt", 1), (b"erl_pp_format_func", 1),
+            (b"format_shell_func", 1), (b"get_function", 2), (b"get_state", 0), (b"help", 0),
+            (b"hints", 1), (b"history", 1), (b"inverted_space_prompt", 1), (b"local_allowed", 3),
+            (b"local_func", 0), (b"local_func", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"multiline_prompt_func", 1), (b"non_local_allowed", 3), (b"prompt_func", 1),
+            (b"prompt_width", 1), (b"prompt_width", 2), (b"read_and_add_records", 5),
+            (b"results", 1), (b"server", 1), (b"server", 2), (b"start", 0), (b"start", 1),
+            (b"start", 2), (b"start_interactive", 0), (b"start_interactive", 1),
+            (b"start_restricted", 1), (b"stop_restricted", 0), (b"strings", 1), (b"whereis", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"c") {
+        let arr: [(&[u8], i64); 56] = [
+            (b"appcall", 4), (b"bi", 1), (b"bt", 1), (b"c", 1), (b"c", 2), (b"c", 3), (b"cd", 1),
+            (b"display_info", 1), (b"erlangrc", 0), (b"erlangrc", 1), (b"flush", 0), (b"h", 1),
+            (b"h", 2), (b"h", 3), (b"h1", 1), (b"h1", 2), (b"h1", 3), (b"hcb", 1), (b"hcb", 2),
+            (b"hcb", 3), (b"help", 0), (b"ht", 1), (b"ht", 2), (b"ht", 3), (b"i", 0), (b"i", 1),
+            (b"i", 3), (b"l", 1), (b"lc", 1), (b"lc_batch", 0), (b"lc_batch", 1), (b"lm", 0),
+            (b"ls", 0), (b"ls", 1), (b"m", 0), (b"m", 1), (b"memory", 0), (b"memory", 1), (b"mm", 0),
+            (b"module_info", 0), (b"module_info", 1), (b"nc", 1), (b"nc", 2), (b"ni", 0), (b"nl", 1),
+            (b"nregs", 0), (b"pi", 1), (b"pi", 3), (b"pid", 3), (b"pwd", 0), (b"q", 0), (b"regs", 0),
+            (b"uptime", 0), (b"xm", 1), (b"y", 1), (b"y", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"shell_default") {
+        let arr: [(&[u8], i64); 78] = [
+            (b"$handle_undefined_function", 2), (b"bi", 1), (b"bt", 1), (b"c", 1), (b"c", 2),
+            (b"c", 3), (b"cd", 1), (b"erlangrc", 1), (b"flush", 0), (b"h", 1), (b"h", 2), (b"h", 3),
+            (b"hcb", 1), (b"hcb", 2), (b"hcb", 3), (b"help", 0), (b"ht", 1), (b"ht", 2), (b"ht", 3),
+            (b"i", 0), (b"i", 3), (b"ia", 1), (b"ia", 2), (b"ia", 3), (b"ia", 4), (b"iaa", 1),
+            (b"iaa", 2), (b"ib", 2), (b"ib", 3), (b"iba", 3), (b"ibc", 3), (b"ibd", 2), (b"ibe", 2),
+            (b"ic", 0), (b"ih", 0), (b"ii", 1), (b"ii", 2), (b"il", 0), (b"im", 0), (b"ini", 1),
+            (b"ini", 2), (b"inq", 1), (b"ip", 0), (b"ipb", 0), (b"ipb", 1), (b"iq", 1), (b"ir", 0),
+            (b"ir", 1), (b"ir", 2), (b"ir", 3), (b"ist", 1), (b"iv", 0), (b"l", 1), (b"lc", 1),
+            (b"lm", 0), (b"ls", 0), (b"ls", 1), (b"m", 0), (b"m", 1), (b"memory", 0), (b"memory", 1),
+            (b"mm", 0), (b"module_info", 0), (b"module_info", 1), (b"nc", 1), (b"ni", 0), (b"nl", 1),
+            (b"nregs", 0), (b"pi", 1), (b"pi", 3), (b"pid", 3), (b"pwd", 0), (b"q", 0), (b"regs", 0),
+            (b"uptime", 0), (b"xm", 1), (b"y", 1), (b"y", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    }
+}
+
+
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 171] = [
+    let mods: [&[u8]; 178] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -23022,6 +23409,7 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"socket", b"gen_tcp_socket", b"gen_udp_socket",
         b"inet_tcp_dist", b"inet6_tcp_dist", b"inet_epmd_dist", b"inet_epmd_socket",
         b"erl_epmd", b"dist_ac", b"dist_util", b"net_adm", b"net_kernel",
+        b"edlin_expand", b"edlin", b"group", b"shell_docs", b"shell", b"c", b"shell_default",
         b"crypto",
     ];
     let mut i: usize = 0;

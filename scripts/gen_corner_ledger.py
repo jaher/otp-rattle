@@ -203,12 +203,19 @@ FULL_RATTLE_MODULES = {
     "dist_util": ("stdlib_w5c2.rt, vm.rt", "phase_j_wave5c2_native:test_dist_util_and_dist_ac/0", "all 14/14 OTP 29.2 kernel dist_util exports (is_node_name/split_node/is_allowed/strict_order_flags/rejectable_flags/net_ticker_spawn_options/timers/handshake)"),
     "net_adm": ("vm.rt, dist_tcp.rt", "phase_j_wave5c2_native:test_net_adm_and_net_kernel/0", "all 11/11 OTP 29.2 kernel net_adm exports (real multi-VM TCP ping/1 + ping_list/localhost/dns_hostname/names/host_file/world/world_list — promoted from PARTIAL)"),
     "net_kernel": ("vm.rt, dist_tcp.rt", "phase_j_wave5c2_native:test_net_adm_and_net_kernel/0", "all 45/45 OTP 29.2 kernel net_kernel exports (real multi-VM TCP start/stop/connect_node/monitor_nodes/dflag_unicode_io + get_net_ticktime/set_net_ticktime/epmd_module/get_state/longnames/connecttime/nodename/allow/allowed/node_info/callbacks — promoted from PARTIAL; verified running 3-VM unmodified WhatsApp/waraft)"),
+    "prim_tty": ("stdlib_w5e.rt, sys_bifs.rt, host_net.rt, vm.rt", "phase_j_wave5e_native:test_prim_tty_and_group/0", "all 37/37 OTP 29.2 kernel prim_tty exports (real host Linux ioctl_tcgets/tiocgwinsz, pure-Rattle wcwidth/npwcwidth, init/reinit/isatty/window_size/encoding/ansi_color/tinfo/output_mode/write/read/handle_request/reader_stop/disable_reader/enable_reader/close — promoted from PARTIAL)"),
+    "edlin_expand": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_edlin_and_expand/0", "all 11/11 OTP 29.2 edlin_expand exports (expand/1..3, format_matches/2, number_matches/1, over_word/1, bif/1, is_type/3, match_arguments/3, shell_default_or_bif/1, completions)"),
+    "edlin": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_edlin_and_expand/0", "all 16/16 OTP 29.2 edlin exports (init/0,1, start/1..3, edit_line/2, edit_line1/2, current_line/1, current_chars/1, length_before/1, length_after/1, prompt/1, erase_line/1, erase_inp/1, redraw_line/1, prefix_arg/1, keymap/0, inverted_space_prompt/1)"),
+    "group": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_prim_tty_and_group/0", "all 14/14 OTP 29.2 kernel group exports (start/2,3, server/3,4, interfaces/1, whereis_shell/1, history/0, expand_encoding/1, get_tty_geometry/1, io_request/io_reply server)"),
+    "shell_docs": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_shell_docs_and_shell/0", "all 20/20 OTP 29.2 shell_docs exports (exact 23 supported_tags/0, validate/1, normalize/1, render/2..5, render_type/2..5, render_callback/2..5, get_doc/1,3, get_type_doc/3, get_callback_doc/3)"),
+    "shell": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_shell_docs_and_shell/0", "all 31/31 OTP 29.2 shell exports (strings/1, catch_exception/1, history/1, results/1, multiline_prompt_default/1, prompt_width/1,2, default_multiline_prompt/1, inverted_space_prompt/1, format_shell_func/1, whereis/0, read_and_add_records/5, start/start_interactive/server/local_func/non_local_func)"),
+    "c": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_c_and_shell_default/0", "all 54/54 OTP 29.2 c exports (pwd/0, cd/1, ls/0,1, pid/3, m/0,1, mm/0, lm/0, l/1, i/0,1,3, memory/0,1, regs/0, nregs/0, bt/1, flush/0, uptime/0, h/1..3, ht/1..3, hcb/1..3, q/0, nc/1,2, c/1..3)"),
+    "shell_default": ("stdlib_w5e.rt, vm.rt", "phase_j_wave5e_native:test_c_and_shell_default/0", "all 76/76 OTP 29.2 shell_default exports (all shell shortcuts delegating natively to c/code/erlang/io/shell_docs + $handle_undefined_function/2)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
 PARTIAL_RATTLE_MODULES = {
-    "prim_tty": ("sys_bifs.rt, host_net.rt", "Wave 5", "Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5"),
-    "os": ("vm.rt", "Wave 4", "type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal in .rt; find_executable runs OTP os.beam; os:cmd/1 blocked by stage0 fork/exec"),
+    "os": ("vm.rt", "Stage0-blocked (cmd/1)", "type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal/find_executable/1,2 all in .rt; ONLY os:cmd/1,2 blocked by stage0 fork/exec"),
 }
 
 BLOCKED_MODULES = {

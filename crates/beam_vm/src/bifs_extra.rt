@@ -1702,6 +1702,38 @@ pub fn dispatch_erlang_extra_bif(
         let res = if from_u == to_u { val } else if to_u > from_u { val * (to_u / from_u) } else { val / (from_u / to_u) };
         return BifResult::Ok(Term::Small(res));
     }
+    if args.len() == 1 && bytes_eq(f, b"list_to_pid") {
+        let mut bs = Vec::new();
+        if !crate::bifs_data::collect_iolist(heap, args[0], &mut bs) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if bs.len() < 7 || bs[0] != b'<' || bs[bs.len() - 1] != b'>' {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let mut parts: Vec<u64> = Vec::new();
+        let mut cur: u64 = 0;
+        let mut has_dig = false;
+        let mut i: usize = 1;
+        while i + 1 < bs.len() {
+            let b = bs[i];
+            if b == b'.' {
+                if !has_dig { return BifResult::Err(ATOM_BADARG); }
+                parts.push(cur);
+                cur = 0;
+                has_dig = false;
+            } else if b >= b'0' && b <= b'9' {
+                cur = cur.wrapping_mul(10).wrapping_add((b - b'0') as u64);
+                has_dig = true;
+            } else {
+                return BifResult::Err(ATOM_BADARG);
+            }
+            i += 1;
+        }
+        if !has_dig { return BifResult::Err(ATOM_BADARG); }
+        parts.push(cur);
+        if parts.len() != 3 { return BifResult::Err(ATOM_BADARG); }
+        return BifResult::Ok(Term::Pid(parts[1]));
+    }
     if args.len() == 1 && (bytes_eq(f, b"pid_to_list") || bytes_eq(f, b"ref_to_list") || bytes_eq(f, b"fun_to_list")) {
         let mut buf = Vec::new();
         crate::term::format_term(heap, atoms, args[0], &mut buf);

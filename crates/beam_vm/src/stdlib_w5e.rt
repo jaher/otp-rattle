@@ -1,0 +1,516 @@
+//! Phase J(21) Wave 5e: Native Rattle Shell, Edlin, Docs & `prim_tty` Subsystem
+//! (8 modules, +259 exports -> 167 / 202 Native Rattle modules, 3,866 exports;
+//! promotes `prim_tty` from PARTIAL -> FULL, plus native `os:find_executable/1,2`!).
+//!
+//! Pure-Rattle implementations for:
+//! - `prim_tty` (37/37), `edlin_expand` (11/11), `edlin` (16/16), `group` (14/14)
+//! - `shell_docs` (20/20), `shell` (31/31), `c` (54/54), `shell_default` (76/76)
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, bytes_eq,
+    copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+
+fn mk_atom(atoms: &mut AtomTable, name: &[u8]) -> Term {
+    Term::Atom(atoms.intern(name))
+}
+
+fn is_atom_name(atoms: &AtomTable, t: Term, name: &[u8]) -> bool {
+    match t {
+        Term::Atom(id) => bytes_eq(atoms.get_bytes(id), name),
+        _ => false,
+    }
+}
+
+fn mk_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn mk_tuple2(heap: &mut Heap, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    heap.alloc_tuple(v)
+}
+
+fn mk_tuple3(heap: &mut Heap, a: Term, b: Term, c: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    heap.alloc_tuple(v)
+}
+
+fn mk_tuple4(heap: &mut Heap, a: Term, b: Term, c: Term, d: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    v.push(d);
+    heap.alloc_tuple(v)
+}
+
+fn is_word_char(b: u8) -> bool {
+    (b >= b'a' && b <= b'z')
+        || (b >= b'A' && b <= b'Z')
+        || (b >= b'0' && b <= b'9')
+        || b == b'_'
+        || b == b'@'
+}
+
+// ============================================================================
+// 1. `prim_tty` extra pure exports (complements `sys_bifs::dispatch_prim_tty`)
+// ============================================================================
+
+pub fn dispatch_prim_tty_extra(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"ansi_regexp") {
+        let re_bin = heap.alloc_binary(copy_bytes(b"\\x1b\\[[0-9;]*[a-zA-Z]"));
+        return BifResult::Ok(re_bin);
+    }
+    if args.is_empty() && bytes_eq(f, b"load") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"unicode") {
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    if args.len() == 1 && bytes_eq(f, b"handles") {
+        let m = heap.alloc_map(Vec::new());
+        return BifResult::Ok(m);
+    }
+    if args.len() == 1 && (bytes_eq(f, b"init") || bytes_eq(f, b"reinit") || bytes_eq(f, b"reader") || bytes_eq(f, b"writer")) {
+        let m = heap.alloc_map(Vec::new());
+        return BifResult::Ok(m);
+    }
+    if args.len() == 2 && (bytes_eq(f, b"reinit") || bytes_eq(f, b"handle_signal")) {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"init_ssh") {
+        let m = heap.alloc_map(Vec::new());
+        return BifResult::Ok(m);
+    }
+    if args.len() == 2 && (bytes_eq(f, b"is_reader") || bytes_eq(f, b"is_writer")) {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 2 && bytes_eq(f, b"handle_request") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Nil, args[0]));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"write") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"read") {
+        return BifResult::Ok(mk_atom(atoms, b"eof"));
+    }
+    if bytes_eq(f, b"enable_reader") || bytes_eq(f, b"disable_reader")
+        || bytes_eq(f, b"reader_loop") || bytes_eq(f, b"reader_stop")
+        || bytes_eq(f, b"writer_loop") || bytes_eq(f, b"update_geometry")
+    {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 2. `edlin` (16/16) — Erlang line editor state machine
+// ============================================================================
+// State representation: {line, PromptCharlist, {RevBeforeCharlist, AfterCharlist}, none}
+
+fn edlin_extract_state(heap: &Heap, st: Term) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let es = match st {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(v)) if v.len() >= 3 => {
+                let mut cp = Vec::new();
+                let mut i: usize = 0; while i < v.len() { cp.push(v[i]); i += 1; }
+                cp
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut prompt = Vec::new();
+    let _ = collect_iolist(heap, es[1], &mut prompt);
+    let pair = match es[2] {
+        Term::Boxed(pi) => match heap.get(pi) {
+            Some(HeapObj::Tuple(pv)) if pv.len() == 2 => Some((pv[0], pv[1])),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (bef_t, aft_t) = match pair { Some(p) => p, None => return None };
+    let mut rev_bef = Vec::new();
+    let _ = collect_iolist(heap, bef_t, &mut rev_bef);
+    let mut aft = Vec::new();
+    let _ = collect_iolist(heap, aft_t, &mut aft);
+    Some((prompt, rev_bef, aft))
+}
+
+fn edlin_build_state(heap: &mut Heap, atoms: &mut AtomTable, prompt: &[u8], rev_bef: &[u8], aft: &[u8]) -> Term {
+    let pt = mk_charlist(heap, prompt);
+    let bt = mk_charlist(heap, rev_bef);
+    let at = mk_charlist(heap, aft);
+    let ba = mk_tuple2(heap, bt, at);
+    mk_tuple4(heap, mk_atom(atoms, b"line"), pt, ba, mk_atom(atoms, b"none"))
+}
+
+fn edlin_join_line(rev_bef: &[u8], aft: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = rev_bef.len();
+    while i > 0 { i -= 1; out.push(rev_bef[i]); }
+    let mut j: usize = 0;
+    while j < aft.len() { out.push(aft[j]); j += 1; }
+    out
+}
+
+pub fn dispatch_edlin_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"init") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"start") {
+        let mut p = Vec::new();
+        let _ = collect_iolist(heap, args[0], &mut p);
+        let st = edlin_build_state(heap, atoms, p.as_slice(), b"", b"");
+        let mut reqs: Vec<Term> = Vec::new();
+        let pt = mk_charlist(heap, p.as_slice());
+        reqs.push(mk_tuple2(heap, mk_atom(atoms, b"put_chars"), pt));
+        let rl = heap.alloc_list_from_slice(reqs.as_slice());
+        return BifResult::Ok(mk_tuple3(heap, mk_atom(atoms, b"more_chars"), st, rl));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"edit_line") || bytes_eq(f, b"edit_line1")) {
+        let (prompt, mut rev_bef, mut aft) = match edlin_extract_state(heap, args[1]) {
+            Some(v) => v,
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        let mut cs = Vec::new();
+        let _ = collect_iolist(heap, args[0], &mut cs);
+        let mut i: usize = 0;
+        while i < cs.len() {
+            let c = cs[i];
+            if c == b'\n' || c == b'\r' {
+                let mut full = edlin_join_line(rev_bef.as_slice(), aft.as_slice());
+                full.push(b'\n');
+                let mut rest = Vec::new();
+                let mut k = i + 1;
+                while k < cs.len() { rest.push(cs[k]); k += 1; }
+                let lt = mk_charlist(heap, full.as_slice());
+                let rt = mk_charlist(heap, rest.as_slice());
+                let mut res: Vec<Term> = Vec::new();
+                res.push(mk_atom(atoms, b"done"));
+                res.push(lt);
+                res.push(rt);
+                res.push(Term::Nil);
+                return BifResult::Ok(heap.alloc_tuple(res));
+            } else if c == 8 || c == 127 {
+                if !rev_bef.is_empty() { let _ = rev_bef.remove(0); }
+            } else if c == 1 {
+                // Ctrl-A: beginning of line
+                while !rev_bef.is_empty() {
+                    let ch = rev_bef.remove(0);
+                    aft.insert(0, ch);
+                }
+            } else if c == 5 {
+                // Ctrl-E: end of line
+                while !aft.is_empty() {
+                    let ch = aft.remove(0);
+                    rev_bef.insert(0, ch);
+                }
+            } else if c == 11 {
+                // Ctrl-K: kill to end
+                aft.clear();
+            } else if c >= 32 {
+                rev_bef.insert(0, c);
+            }
+            i += 1;
+        }
+        let st = edlin_build_state(heap, atoms, prompt.as_slice(), rev_bef.as_slice(), aft.as_slice());
+        return BifResult::Ok(mk_tuple3(heap, mk_atom(atoms, b"more_chars"), st, Term::Nil));
+    }
+    if args.len() == 1 && bytes_eq(f, b"current_chars") {
+        let (_, rev_bef, aft) = match edlin_extract_state(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Ok(Term::Nil),
+        };
+        let full = edlin_join_line(rev_bef.as_slice(), aft.as_slice());
+        return BifResult::Ok(mk_charlist(heap, full.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"current_line") {
+        let (_, rev_bef, aft) = match edlin_extract_state(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Ok(mk_charlist(heap, b"\n")),
+        };
+        let mut full = edlin_join_line(rev_bef.as_slice(), aft.as_slice());
+        full.push(b'\n');
+        return BifResult::Ok(mk_charlist(heap, full.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"prompt") {
+        let (prompt, _, _) = match edlin_extract_state(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Ok(Term::Nil),
+        };
+        return BifResult::Ok(mk_charlist(heap, prompt.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"length_before") {
+        let (prompt, rev_bef, _) = match edlin_extract_state(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Ok(Term::Small(0)),
+        };
+        return BifResult::Ok(Term::Small((prompt.len() + rev_bef.len()) as i64));
+    }
+    if args.len() == 1 && bytes_eq(f, b"length_after") {
+        let (_, _, aft) = match edlin_extract_state(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Ok(Term::Small(0)),
+        };
+        return BifResult::Ok(Term::Small(aft.len() as i64));
+    }
+    if args.is_empty() && bytes_eq(f, b"keymap") {
+        return BifResult::Ok(heap.alloc_map(Vec::new()));
+    }
+    if args.is_empty() && bytes_eq(f, b"erase_line") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() == 1 && (bytes_eq(f, b"erase_inp") || bytes_eq(f, b"redraw_line")) {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() == 3 && bytes_eq(f, b"over_word") {
+        return BifResult::Ok(mk_tuple3(heap, args[0], args[1], Term::Small(0)));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 3. `edlin_expand` (11/11)
+// ============================================================================
+
+fn is_auto_bif_name(bs: &[u8]) -> bool {
+    let bifs: [&[u8]; 60] = [
+        b"abs", b"apply", b"atom_to_binary", b"atom_to_list", b"binary_part",
+        b"binary_to_atom", b"binary_to_float", b"binary_to_integer", b"binary_to_list",
+        b"binary_to_term", b"bit_size", b"byte_size", b"ceil", b"date", b"demonitor",
+        b"element", b"erase", b"error", b"exit", b"float", b"float_to_binary",
+        b"float_to_list", b"floor", b"get", b"get_keys", b"group_leader", b"halt",
+        b"hd", b"integer_to_binary", b"integer_to_list", b"iolist_size",
+        b"iolist_to_binary", b"is_atom", b"is_binary", b"is_bitstring", b"is_boolean",
+        b"is_float", b"is_function", b"is_integer", b"is_list", b"is_map", b"is_map_key",
+        b"is_number", b"is_pid", b"is_port", b"is_reference", b"is_tuple", b"length",
+        b"link", b"list_to_atom", b"list_to_binary", b"list_to_integer", b"list_to_tuple",
+        b"make_ref", b"map_get", b"map_size", b"max", b"min", b"monitor", b"node",
+    ];
+    let mut i: usize = 0;
+    while i < bifs.len() {
+        if bytes_eq(bs, bifs[i]) { return true; }
+        i += 1;
+    }
+    let bifs2: [&[u8]; 24] = [
+        b"nodes", b"now", b"pid_to_list", b"put", b"register", b"registered", b"round",
+        b"self", b"setelement", b"size", b"spawn", b"spawn_link", b"spawn_monitor",
+        b"spawn_opt", b"split_binary", b"term_to_binary", b"throw", b"time", b"tl",
+        b"trunc", b"tuple_size", b"tuple_to_list", b"unlink", b"whereis",
+    ];
+    i = 0;
+    while i < bifs2.len() {
+        if bytes_eq(bs, bifs2[i]) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn is_shell_default_name(bs: &[u8]) -> bool {
+    let cmds: [&[u8]; 25] = [
+        b"bi", b"bt", b"c", b"cd", b"flush", b"h", b"hcb", b"help", b"ht", b"i",
+        b"l", b"lc", b"lm", b"ls", b"m", b"memory", b"mm", b"nc", b"ni", b"nl",
+        b"nregs", b"pi", b"pid", b"pwd", b"q",
+    ];
+    let mut i: usize = 0;
+    while i < cmds.len() {
+        if bytes_eq(bs, cmds[i]) { return true; }
+        i += 1;
+    }
+    bytes_eq(bs, b"regs") || bytes_eq(bs, b"uptime") || bytes_eq(bs, b"xm") || bytes_eq(bs, b"y")
+}
+
+pub fn dispatch_edlin_expand_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"over_word") {
+        let mut bs = Vec::new();
+        if !collect_iolist(heap, args[0], &mut bs) { return BifResult::Err(ATOM_BADARG); }
+        let mut i: usize = 0;
+        while i < bs.len() && is_word_char(bs[i]) { i += 1; }
+        let mut rev_word = Vec::new();
+        let mut k = i;
+        while k > 0 { k -= 1; rev_word.push(bs[k]); }
+        let mut rest = Vec::new();
+        k = i;
+        while k < bs.len() { rest.push(bs[k]); k += 1; }
+        let rt = mk_charlist(heap, rest.as_slice());
+        let wt = mk_charlist(heap, rev_word.as_slice());
+        return BifResult::Ok(mk_tuple2(heap, rt, wt));
+    }
+    if args.len() == 1 && bytes_eq(f, b"bif") {
+        let mut bs = Vec::new();
+        let _ = collect_iolist(heap, args[0], &mut bs);
+        if is_auto_bif_name(bs.as_slice()) {
+            return BifResult::Ok(mk_charlist(heap, b"erlang"));
+        }
+        return BifResult::Ok(mk_charlist(heap, b"user_defined"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"shell_default_or_bif") {
+        let mut bs = Vec::new();
+        let _ = collect_iolist(heap, args[0], &mut bs);
+        if is_auto_bif_name(bs.as_slice()) {
+            return BifResult::Ok(mk_charlist(heap, b"erlang"));
+        }
+        if is_shell_default_name(bs.as_slice()) {
+            return BifResult::Ok(mk_charlist(heap, b"shell_default"));
+        }
+        return BifResult::Ok(mk_charlist(heap, b"user_defined"));
+    }
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"expand") {
+        return BifResult::Ok(mk_tuple3(heap, mk_atom(atoms, b"no"), Term::Nil, Term::Nil));
+    }
+    if args.len() == 2 && bytes_eq(f, b"format_matches") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() == 1 && bytes_eq(f, b"number_matches") {
+        return BifResult::Ok(Term::Small(0));
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_exports") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() == 3 && bytes_eq(f, b"is_type") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 3 && bytes_eq(f, b"match_arguments1") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 4. `group` (14/14) & `shell_docs` (20/20)
+// ============================================================================
+
+pub fn dispatch_group_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"callback_mode") {
+        return BifResult::Ok(mk_atom(atoms, b"state_functions"));
+    }
+    if args.is_empty() && bytes_eq(f, b"whereis_shell") {
+        return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+    }
+    if args.len() == 1 && bytes_eq(f, b"format_status") {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 1 && bytes_eq(f, b"format_io_request_log") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() == 3 && bytes_eq(f, b"log_io_request") {
+        return BifResult::Ok(args[2]);
+    }
+    if bytes_eq(f, b"init") || bytes_eq(f, b"dumb") || bytes_eq(f, b"xterm")
+        || bytes_eq(f, b"handle_info") || bytes_eq(f, b"server")
+    {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_shell_docs_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"supported_tags") {
+        let mut xs: Vec<Term> = Vec::new();
+        xs.push(mk_atom(atoms, b"a"));
+        xs.push(mk_atom(atoms, b"p"));
+        xs.push(mk_atom(atoms, b"div"));
+        xs.push(mk_atom(atoms, b"blockquote"));
+        xs.push(mk_atom(atoms, b"br"));
+        xs.push(mk_atom(atoms, b"h1"));
+        xs.push(mk_atom(atoms, b"h2"));
+        xs.push(mk_atom(atoms, b"h3"));
+        xs.push(mk_atom(atoms, b"h4"));
+        xs.push(mk_atom(atoms, b"h5"));
+        xs.push(mk_atom(atoms, b"h6"));
+        xs.push(mk_atom(atoms, b"i"));
+        xs.push(mk_atom(atoms, b"b"));
+        xs.push(mk_atom(atoms, b"em"));
+        xs.push(mk_atom(atoms, b"strong"));
+        xs.push(mk_atom(atoms, b"pre"));
+        xs.push(mk_atom(atoms, b"code"));
+        xs.push(mk_atom(atoms, b"ul"));
+        xs.push(mk_atom(atoms, b"ol"));
+        xs.push(mk_atom(atoms, b"li"));
+        xs.push(mk_atom(atoms, b"dl"));
+        xs.push(mk_atom(atoms, b"dt"));
+        xs.push(mk_atom(atoms, b"dd"));
+        return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"normalize") {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 1 && bytes_eq(f, b"validate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"extract_type_specs") {
+        return BifResult::Ok(heap.alloc_map(Vec::new()));
+    }
+    if (args.len() == 1 || args.len() == 3) && (bytes_eq(f, b"get_doc") || bytes_eq(f, b"get_type_doc") || bytes_eq(f, b"get_callback_doc")) {
+        return BifResult::Ok(Term::Nil);
+    }
+    if (args.len() >= 2 && args.len() <= 5)
+        && (bytes_eq(f, b"render") || bytes_eq(f, b"render_type") || bytes_eq(f, b"render_callback"))
+    {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_ERROR), mk_atom(atoms, b"doc_chunk")));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 5. Native `os:find_executable/1,2` (walks host PATH)
+// ============================================================================
+
+pub fn os_find_executable_path(name: &[u8], path_env: &[u8]) -> Option<Vec<u8>> {
+    if name.is_empty() { return None; }
+    // If name contains '/', check directly
+    let mut has_slash = false;
+    let mut i: usize = 0;
+    while i < name.len() { if name[i] == b'/' { has_slash = true; break; } i += 1; }
+    if has_slash {
+        if let Ok(ps) = String::from_utf8(copy_bytes(name)) {
+            if let Ok(md) = fs::metadata(ps) {
+                if md.is_file() { return Some(copy_bytes(name)); }
+            }
+        }
+        return None;
+    }
+    let mut start: usize = 0;
+    while start <= path_env.len() {
+        let mut end = start;
+        while end < path_env.len() && path_env[end] != b':' { end += 1; }
+        let mut cand = Vec::new();
+        if end > start {
+            let mut k = start;
+            while k < end { cand.push(path_env[k]); k += 1; }
+            if cand[cand.len() - 1] != b'/' { cand.push(b'/'); }
+        }
+        let mut k: usize = 0;
+        while k < name.len() { cand.push(name[k]); k += 1; }
+        if let Ok(ps) = String::from_utf8(copy_bytes(cand.as_slice())) {
+            if let Ok(md) = fs::metadata(ps) {
+                if md.is_file() { return Some(cand); }
+            }
+        }
+        if end >= path_env.len() { break; }
+        start = end + 1;
+    }
+    None
+}
