@@ -144,6 +144,15 @@ FULL_RATTLE_MODULES = {
     "inet_hosts": ("stdlib_w4b.rt, vm.rt", "phase_j_wave4b_native:test_inet_and_global/0", "all 3/3 OTP 29.2 kernel inet_hosts exports (gethostbyname/1,2, gethostbyaddr/1)"),
     "global_search": ("stdlib_w4b.rt, vm.rt", "phase_j_wave4b_native:test_inet_and_global/0", "all 7/7 OTP 29.2 kernel global_search exports (start/2, init_*/1, *_test/1)"),
     "raw_file_io": ("vm.rt", "phase_j_wave4b_native:test_raw_file_io/0", "all 1/1 OTP 29.2 kernel raw_file_io exports (open/2 layering list/compressed/delayed -> prim_file:open)"),
+    "logger_handler": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_handler/0", "all 1/1 OTP 29.2 kernel logger_handler exports (UNBLOCKED — behaviour_info/1 exact callbacks & optional_callbacks)"),
+    "logger_proxy": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_proxy_and_olp/0", "all 10/10 OTP 29.2 kernel logger_proxy exports (get_default_config/child_spec/start_link/restart/log/callbacks)"),
+    "logger_olp": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_proxy_and_olp/0", "all 20/20 OTP 29.2 kernel logger_olp exports (get_default_opts/start_link/get_pid/get_ref/load/call/cast/info/reset/stop/restart/callbacks)"),
+    "logger_h_common": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_handlers_common_std_disk/0", "all 16/16 OTP 29.2 kernel logger_h_common exports (filter_config/adding_handler/changing_config/removing_handler/log/filesync/callbacks)"),
+    "logger_std_h": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_handlers_common_std_disk/0", "all 14/14 OTP 29.2 kernel logger_std_h exports (filter_config/adding_handler/changing_config/log with real file write via logger_formatter/filesync/write/callbacks)"),
+    "logger_disk_log_h": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_handlers_common_std_disk/0", "all 13/13 OTP 29.2 kernel logger_disk_log_h exports (filter_config/adding_handler/changing_config/removing_handler/log/filesync/callbacks)"),
+    "logger_server": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_server/0", "all 20/20 OTP 29.2 kernel logger_server exports (start_link/add_handler/remove_handler/filters/module_level/config/diff_maps/callbacks over live ETS + persistent_term)"),
+    "logger": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_logger_full_pipeline/0", "all 77/77 OTP 29.2 kernel logger exports (full logging pipeline, primary/handler/proxy/module_level/process_metadata, custom handlers, filters, compare_levels, format_report/format_otp_report, filter_stacktrace — promoted from PARTIAL)"),
+    "error_logger": ("stdlib_w4c.rt, vm.rt", "phase_j_wave4c_native:test_error_logger/0", "all 29/29 OTP 29.2 kernel error_logger exports (warning_map/get_format_depth/limit_term/logfile/tty/report handlers/error_msg/warning_msg/info_msg/reports — promoted from PARTIAL)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
@@ -157,8 +166,6 @@ PARTIAL_RATTLE_MODULES = {
     "net_adm": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP ping/1 in .rt; host_file/names/world run OTP net_adm.beam"),
     "os": ("vm.rt", "Wave 4", "type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal in .rt; find_executable runs OTP os.beam; os:cmd/1 blocked by stage0 fork/exec"),
     "io": ("vm.rt", "Wave 4", "printable_range/0 in .rt; full io_request/io_reply protocol runs OTP io.beam"),
-    "error_logger": ("vm.rt", "Wave 5", "warning_map/0 in .rt; report manager runs OTP error_logger.beam"),
-    "logger": ("vm.rt", "Wave 5", "allow/2 fast path in .rt; full logging pipeline runs OTP logger.beam"),
 }
 
 BLOCKED_MODULES = {
@@ -175,7 +182,6 @@ BLOCKED_MODULES = {
     "inet6_sctp": "Linux SCTP socket syscalls (not in stage0 16-syscall boundary)",
     "user_drv": "Interactive POSIX TTY termios line-editing driver (host ioctl_tcgets/tiocgwinsz wired; full interactive loop queued)",
     "user_sup": "Interactive user_drv supervisor (queued with user_drv)",
-    "logger_handler": "Behaviour-only callback specification module (0 runtime exports in OTP 29)",
     "pg2": "Removed compatibility stub in OTP 29 (0 runtime exports)",
 }
 

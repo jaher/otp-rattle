@@ -127,6 +127,13 @@ use crate::stdlib_w4b::{
     dispatch_inet_config, dispatch_inet_hosts, dispatch_kernel, dispatch_kernel_config,
     dispatch_log_mf_h, dispatch_logger_handler_watcher, dispatch_shell_docs_markdown,
 };
+use crate::stdlib_w4c::{
+    dispatch_logger_disk_log_h_pure, dispatch_logger_h_common, dispatch_logger_handler,
+    dispatch_logger_olp_pure, dispatch_logger_proxy_pure, dispatch_logger_std_h_pure,
+    logger_compare_levels, logger_diff_maps, logger_filter_stacktrace, logger_format_otp_report,
+    logger_format_report, logger_olp_default_opts, logger_proxy_default_config, w4c_map_get,
+    w4c_map_get_atom, w4c_map_merge, w4c_map_put, w4c_map_remove_atom,
+};
 use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
@@ -2688,6 +2695,42 @@ impl BeamVm {
             if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"raw_file_io", args); }
             return self.dispatch_raw_file_io_vm(pidx, f, args);
         }
+        if bytes_eq(m, b"logger_handler") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_handler", args); }
+            return dispatch_logger_handler(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"logger_proxy") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_proxy", args); }
+            return self.dispatch_logger_proxy_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"logger_olp") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_olp", args); }
+            return self.dispatch_logger_olp_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"logger_h_common") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_h_common", args); }
+            return dispatch_logger_h_common(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"logger_std_h") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_std_h", args); }
+            return self.dispatch_logger_std_h_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"logger_disk_log_h") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_disk_log_h", args); }
+            return dispatch_logger_disk_log_h_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"logger_server") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger_server", args); }
+            return self.dispatch_logger_server_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"logger") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"logger", args); }
+            return self.dispatch_logger_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"error_logger") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"error_logger", args); }
+            return self.dispatch_error_logger_vm(pidx, f, args);
+        }
         if bytes_eq(m, b"inet") {
             let r = self.host_io.dispatch_inet_port(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -3032,11 +3075,6 @@ impl BeamVm {
                 return BifResult::Ok(Term::Atom(self.atoms.intern(b"latin1")));
             }
         }
-        if bytes_eq(m, b"error_logger") {
-            if args.is_empty() && bytes_eq(f, b"warning_map") {
-                return BifResult::Ok(Term::Atom(self.atoms.intern(b"warning")));
-            }
-        }
         if bytes_eq(m, b"erl_debugger") {
             if bytes_eq(f, b"module_info") {
                 return self.dispatch_native_mod_info(pidx, b"erl_debugger", args);
@@ -3079,14 +3117,6 @@ impl BeamVm {
         }
         if bytes_eq(m, b"persistent_term") {
             return self.dispatch_pt_bif(pidx, f, args);
-        }
-        if bytes_eq(m, b"logger") {
-            if args.len() == 2 && bytes_eq(f, b"allow") {
-                return BifResult::Ok(Term::Atom(ATOM_FALSE));
-            }
-            if (args.len() == 4 || args.len() == 5) && bytes_eq(f, b"macro_log") {
-                return BifResult::Ok(Term::Atom(ATOM_OK));
-            }
         }
         BifResult::NotFound
     }
@@ -3537,123 +3567,7 @@ impl BeamVm {
                     return BifResult::Ok(Term::Atom(ATOM_TRUE));
                 }
                 let mb = self.atoms.get_bytes(m);
-                let is_builtin = bytes_eq(mb, b"erlang")
-                    || bytes_eq(mb, b"erts_internal")
-                    || bytes_eq(mb, b"counters")
-                    || bytes_eq(mb, b"atomics")
-                    || bytes_eq(mb, b"zlib")
-                    || bytes_eq(mb, b"zstd")
-                    || bytes_eq(mb, b"re")
-                    || bytes_eq(mb, b"file")
-                    || bytes_eq(mb, b"prim_file")
-                    || bytes_eq(mb, b"ram_file")
-                    || bytes_eq(mb, b"prim_buffer")
-                    || bytes_eq(mb, b"records")
-                    || bytes_eq(mb, b"prim_tty")
-                    || bytes_eq(mb, b"prim_net")
-                    || bytes_eq(mb, b"prim_socket")
-                    || bytes_eq(mb, b"prim_inet")
-                    || bytes_eq(mb, b"gen_tcp")
-                    || bytes_eq(mb, b"gen_udp")
-                    || bytes_eq(mb, b"inet")
-                    || bytes_eq(mb, b"math")
-                    || bytes_eq(mb, b"base64")
-                    || bytes_eq(mb, b"proplists")
-                    || bytes_eq(mb, b"ordsets")
-                    || bytes_eq(mb, b"orddict")
-                    || bytes_eq(mb, b"queue")
-                    || bytes_eq(mb, b"sets")
-                    || bytes_eq(mb, b"maps")
-                    || bytes_eq(mb, b"binary")
-                    || bytes_eq(mb, b"erl_posix_msg")
-                    || bytes_eq(mb, b"lists")
-                    || bytes_eq(mb, b"dict")
-                    || bytes_eq(mb, b"gb_sets")
-                    || bytes_eq(mb, b"gb_trees")
-                    || bytes_eq(mb, b"random")
-                    || bytes_eq(mb, b"calendar")
-                    || bytes_eq(mb, b"filename")
-                    || bytes_eq(mb, b"erl_anno")
-                    || bytes_eq(mb, b"erl_bits")
-                    || bytes_eq(mb, b"erl_abstract_code")
-                    || bytes_eq(mb, b"array")
-                    || bytes_eq(mb, b"json")
-                    || bytes_eq(mb, b"uri_string")
-                    || bytes_eq(mb, b"erl_signal_handler")
-                    || bytes_eq(mb, b"error_handler")
-                    || bytes_eq(mb, b"standard_error")
-                    || bytes_eq(mb, b"digraph")
-                    || bytes_eq(mb, b"digraph_utils")
-                    || bytes_eq(mb, b"rand")
-                    || bytes_eq(mb, b"filelib")
-                    || bytes_eq(mb, b"erl_internal")
-                    || bytes_eq(mb, b"erl_reply")
-                    || bytes_eq(mb, b"timer")
-                    || bytes_eq(mb, b"unicode")
-                    || bytes_eq(mb, b"unicode_util")
-                    || bytes_eq(mb, b"string")
-                    || bytes_eq(mb, b"graph")
-                    || bytes_eq(mb, b"io_ansi")
-                    || bytes_eq(mb, b"erl_features")
-                    || bytes_eq(mb, b"otp_internal")
-                    || bytes_eq(mb, b"logger_filters")
-                    || bytes_eq(mb, b"prim_tty_sighandler")
-                    || bytes_eq(mb, b"auth")
-                    || bytes_eq(mb, b"kernel_refc")
-                    || bytes_eq(mb, b"seq_trace")
-                    || bytes_eq(mb, b"trace")
-                    || bytes_eq(mb, b"inet_parse")
-                    || bytes_eq(mb, b"erl_error")
-                    || bytes_eq(mb, b"erl_erts_errors")
-                    || bytes_eq(mb, b"erl_kernel_errors")
-                    || bytes_eq(mb, b"erl_stdlib_errors")
-                    || bytes_eq(mb, b"inet_dns")
-                    || bytes_eq(mb, b"inet_dns_tsig")
-                    || bytes_eq(mb, b"io_lib")
-                    || bytes_eq(mb, b"io_lib_format")
-                    || bytes_eq(mb, b"io_lib_pretty")
-                    || bytes_eq(mb, b"io_lib_fread")
-                    || bytes_eq(mb, b"ets")
-                    || bytes_eq(mb, b"argparse")
-                    || bytes_eq(mb, b"file_sorter")
-                    || bytes_eq(mb, b"pool")
-                    || bytes_eq(mb, b"sofs")
-                    || bytes_eq(mb, b"beam_lib")
-                    || bytes_eq(mb, b"zip")
-                    || bytes_eq(mb, b"erl_tar")
-                    || bytes_eq(mb, b"man_docs")
-                    || bytes_eq(mb, b"inet_res")
-                    || bytes_eq(mb, b"erts_debug")
-                    || bytes_eq(mb, b"erl_debugger")
-                    || bytes_eq(mb, b"code")
-                    || bytes_eq(mb, b"code_server")
-                    || bytes_eq(mb, b"wrap_log_reader")
-                    || bytes_eq(mb, b"logger_config")
-                    || bytes_eq(mb, b"logger_formatter")
-                    || bytes_eq(mb, b"logger_simple_h")
-                    || bytes_eq(mb, b"logger_sup")
-                    || bytes_eq(mb, b"dets_sup")
-                    || bytes_eq(mb, b"disk_log_sup")
-                    || bytes_eq(mb, b"kernel")
-                    || bytes_eq(mb, b"kernel_config")
-                    || bytes_eq(mb, b"erl_distribution")
-                    || bytes_eq(mb, b"logger_handler_watcher")
-                    || bytes_eq(mb, b"error_logger_file_h")
-                    || bytes_eq(mb, b"error_logger_tty_h")
-                    || bytes_eq(mb, b"log_mf_h")
-                    || bytes_eq(mb, b"shell_docs_markdown")
-                    || bytes_eq(mb, b"edlin_key")
-                    || bytes_eq(mb, b"edlin_context")
-                    || bytes_eq(mb, b"edlin_type_suggestion")
-                    || bytes_eq(mb, b"group_history")
-                    || bytes_eq(mb, b"inet_config")
-                    || bytes_eq(mb, b"inet_hosts")
-                    || bytes_eq(mb, b"global_search")
-                    || bytes_eq(mb, b"application_starter")
-                    || bytes_eq(mb, b"logger_backend")
-                    || bytes_eq(mb, b"raw_file_io")
-                    || bytes_eq(mb, b"crypto");
-                return BifResult::Ok(bool_term(is_builtin));
+                return BifResult::Ok(bool_term(is_native_builtin_module(mb)));
             }
             if bytes_eq(f, b"spawn") || bytes_eq(f, b"spawn_link") || bytes_eq(f, b"spawn_monitor") {
                 let child_idx = match self.spawn_fun(pidx, args[0]) {
@@ -8650,6 +8564,1460 @@ impl BeamVm {
         self.host_io.dispatch_file(&mut self.procs[pidx].heap, &mut self.atoms, b"open", &[filename, all_m], true, owner)
     }
 
+    // ========================================================================
+    // Phase J(15) Wave 4c: Native Resident Servers & Full Logger Subsystem
+    // ========================================================================
+
+    fn spawn_native_resident(&mut self, pidx: usize, reg_name: Option<AtomId>, link: bool) -> (bool, u64) {
+        if let Some(name_a) = reg_name {
+            let mut i: usize = 0;
+            while i < self.registry.len() {
+                if self.registry[i].name == name_a {
+                    return (false, self.registry[i].pid);
+                }
+                i += 1;
+            }
+        }
+        let new_pid = self.next_pid;
+        self.next_pid += 1;
+        let mut proc = Process::new(new_pid, CodePos { mod_id: usize::MAX - 1, ip: 0 });
+        proc.status = ProcStatus::Waiting;
+        proc.wait_deadline = None;
+        proc.wait_timeout_pc = None;
+        proc.group_leader = self.procs[pidx].group_leader;
+        let caller_pid = self.procs[pidx].pid;
+        if link {
+            proc.add_link(caller_pid);
+            self.procs[pidx].add_link(new_pid);
+        }
+        self.procs.push(proc);
+        if let Some(name_a) = reg_name {
+            self.registry.push(RegEntry { name: name_a, pid: new_pid });
+        }
+        (true, new_pid)
+    }
+
+    fn stop_native_resident(&mut self, reg_name: AtomId) -> bool {
+        let mut target_pid: Option<u64> = None;
+        let mut i: usize = 0;
+        while i < self.registry.len() {
+            if self.registry[i].name == reg_name {
+                target_pid = Some(self.registry[i].pid);
+                let _ = self.registry.remove(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(pid) = target_pid {
+            if let Some(idx) = self.find_proc_idx(pid) {
+                self.procs[idx].status = ProcStatus::Exited;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn w4c_make_ok_pid(&mut self, pidx: usize, pid: u64) -> Term {
+        let mut v: Vec<Term> = Vec::new();
+        v.push(Term::Atom(ATOM_OK));
+        v.push(Term::Pid(pid));
+        self.procs[pidx].heap.alloc_tuple(v)
+    }
+
+    fn w4c_make_already_started(&mut self, pidx: usize, pid: u64) -> Term {
+        let mut inner: Vec<Term> = Vec::new();
+        inner.push(Term::Atom(self.atoms.intern(b"already_started")));
+        inner.push(Term::Pid(pid));
+        let it = self.procs[pidx].heap.alloc_tuple(inner);
+        let mut out: Vec<Term> = Vec::new();
+        out.push(Term::Atom(ATOM_ERROR));
+        out.push(it);
+        self.procs[pidx].heap.alloc_tuple(out)
+    }
+
+    fn w4c_pdict_get(&self, pidx: usize, key: Term) -> Term {
+        let mut i: usize = 0;
+        while i < self.procs[pidx].dict.len() {
+            if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].0, key) {
+                return self.procs[pidx].dict[i].1;
+            }
+            i += 1;
+        }
+        Term::Atom(ATOM_UNDEFINED)
+    }
+
+    fn w4c_pdict_put(&mut self, pidx: usize, key: Term, val: Term) {
+        let mut i: usize = 0;
+        while i < self.procs[pidx].dict.len() {
+            if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].0, key) {
+                self.procs[pidx].dict[i].1 = val;
+                return;
+            }
+            i += 1;
+        }
+        self.procs[pidx].dict.push((key, val));
+    }
+
+    fn w4c_pdict_erase(&mut self, pidx: usize, key: Term) {
+        let mut i: usize = 0;
+        while i < self.procs[pidx].dict.len() {
+            if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].0, key) {
+                let _ = self.procs[pidx].dict.remove(i);
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn ensure_logger_initialized(&mut self, pidx: usize) {
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let exists = match self.dispatch_ets_bif(pidx, b"whereis", &[tab]) {
+            BifResult::Ok(Term::Atom(a)) if a == ATOM_UNDEFINED => false,
+            BifResult::Ok(_) => true,
+            _ => false,
+        };
+        if exists {
+            let pk = Term::Atom(self.atoms.intern(b"primary"));
+            let has_p = match self.dispatch_logger_config_vm(pidx, b"exist", &[tab, pk]) {
+                BifResult::Ok(Term::Atom(a)) if a == ATOM_TRUE => true,
+                _ => false,
+            };
+            if has_p { return; }
+        } else {
+            let _ = self.dispatch_logger_config_vm(pidx, b"new", &[tab]);
+        }
+        // Build default primary config matching OTP 29.2
+        let mut pkvs: Vec<(Term, Term)> = Vec::new();
+        pkvs.push((Term::Atom(self.atoms.intern(b"level")), Term::Atom(self.atoms.intern(b"notice"))));
+        pkvs.push((Term::Atom(self.atoms.intern(b"filters")), Term::Nil));
+        pkvs.push((Term::Atom(self.atoms.intern(b"filter_default")), Term::Atom(self.atoms.intern(b"log"))));
+        pkvs.push((Term::Atom(self.atoms.intern(b"metadata")), self.procs[pidx].heap.alloc_map(Vec::new())));
+        let mut hids: Vec<Term> = Vec::new();
+        hids.push(Term::Atom(self.atoms.intern(b"default")));
+        let hids_l = self.procs[pidx].heap.alloc_list_from_slice(hids.as_slice());
+        pkvs.push((Term::Atom(self.atoms.intern(b"handlers")), hids_l));
+        let pcfg = self.procs[pidx].heap.alloc_map(pkvs);
+        let pk = Term::Atom(self.atoms.intern(b"primary"));
+        let _ = self.dispatch_logger_config_vm(pidx, b"create", &[tab, pk, pcfg]);
+
+        // Build default handler config matching OTP 29.2
+        let mut h_inner = logger_olp_default_opts(&mut self.procs[pidx].heap, &mut self.atoms);
+        let k_type = Term::Atom(self.atoms.intern(b"type"));
+        let v_stdio = Term::Atom(self.atoms.intern(b"standard_io"));
+        h_inner = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, h_inner, k_type, v_stdio);
+        let k_fs = Term::Atom(self.atoms.intern(b"filesync_repeat_interval"));
+        let v_nr = Term::Atom(self.atoms.intern(b"no_repeat"));
+        h_inner = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, h_inner, k_fs, v_nr);
+
+        let mut f_cfg: Vec<(Term, Term)> = Vec::new();
+        f_cfg.push((Term::Atom(self.atoms.intern(b"single_line")), Term::Atom(ATOM_FALSE)));
+        f_cfg.push((Term::Atom(self.atoms.intern(b"legacy_header")), Term::Atom(ATOM_TRUE)));
+        let f_cfg_m = self.procs[pidx].heap.alloc_map(f_cfg);
+        let mut f_tup: Vec<Term> = Vec::new();
+        f_tup.push(Term::Atom(self.atoms.intern(b"logger_formatter")));
+        f_tup.push(f_cfg_m);
+        let fmt_t = self.procs[pidx].heap.alloc_tuple(f_tup);
+
+        let lf_mod = self.atoms.intern(b"logger_filters");
+        let rgl_fn = self.make_export_fun_term(pidx, lf_mod, self.atoms.intern(b"remote_gl"), 2);
+        let dom_fn = self.make_export_fun_term(pidx, lf_mod, self.atoms.intern(b"domain"), 2);
+
+        let mut flt1_spec: Vec<Term> = Vec::new();
+        flt1_spec.push(rgl_fn);
+        flt1_spec.push(Term::Atom(self.atoms.intern(b"stop")));
+        let flt1_st = self.procs[pidx].heap.alloc_tuple(flt1_spec);
+        let mut flt1: Vec<Term> = Vec::new();
+        flt1.push(Term::Atom(self.atoms.intern(b"remote_gl")));
+        flt1.push(flt1_st);
+        let flt1_t = self.procs[pidx].heap.alloc_tuple(flt1);
+
+        let mut otp_sasl: Vec<Term> = Vec::new();
+        otp_sasl.push(Term::Atom(self.atoms.intern(b"otp")));
+        otp_sasl.push(Term::Atom(self.atoms.intern(b"sasl")));
+        let otp_sasl_l = self.procs[pidx].heap.alloc_list_from_slice(otp_sasl.as_slice());
+        let mut flt2_arg: Vec<Term> = Vec::new();
+        flt2_arg.push(Term::Atom(self.atoms.intern(b"log")));
+        flt2_arg.push(Term::Atom(self.atoms.intern(b"super")));
+        flt2_arg.push(otp_sasl_l);
+        let flt2_at = self.procs[pidx].heap.alloc_tuple(flt2_arg);
+        let mut flt2_spec: Vec<Term> = Vec::new();
+        flt2_spec.push(dom_fn);
+        flt2_spec.push(flt2_at);
+        let flt2_st = self.procs[pidx].heap.alloc_tuple(flt2_spec);
+        let mut flt2: Vec<Term> = Vec::new();
+        flt2.push(Term::Atom(self.atoms.intern(b"domain")));
+        flt2.push(flt2_st);
+        let flt2_t = self.procs[pidx].heap.alloc_tuple(flt2);
+
+        let mut flt3_arg: Vec<Term> = Vec::new();
+        flt3_arg.push(Term::Atom(self.atoms.intern(b"log")));
+        flt3_arg.push(Term::Atom(ATOM_UNDEFINED));
+        flt3_arg.push(Term::Nil);
+        let flt3_at = self.procs[pidx].heap.alloc_tuple(flt3_arg);
+        let mut flt3_spec: Vec<Term> = Vec::new();
+        flt3_spec.push(dom_fn);
+        flt3_spec.push(flt3_at);
+        let flt3_st = self.procs[pidx].heap.alloc_tuple(flt3_spec);
+        let mut flt3: Vec<Term> = Vec::new();
+        flt3.push(Term::Atom(self.atoms.intern(b"no_domain")));
+        flt3.push(flt3_st);
+        let flt3_t = self.procs[pidx].heap.alloc_tuple(flt3);
+
+        let mut flts: Vec<Term> = Vec::new();
+        flts.push(flt1_t);
+        flts.push(flt2_t);
+        flts.push(flt3_t);
+        let flts_l = self.procs[pidx].heap.alloc_list_from_slice(flts.as_slice());
+
+        let def_id = Term::Atom(self.atoms.intern(b"default"));
+        let mut hkvs: Vec<(Term, Term)> = Vec::new();
+        hkvs.push((Term::Atom(self.atoms.intern(b"id")), def_id));
+        hkvs.push((Term::Atom(self.atoms.intern(b"module")), Term::Atom(self.atoms.intern(b"logger_std_h"))));
+        hkvs.push((Term::Atom(self.atoms.intern(b"level")), Term::Atom(self.atoms.intern(b"all"))));
+        hkvs.push((Term::Atom(self.atoms.intern(b"filters")), flts_l));
+        hkvs.push((Term::Atom(self.atoms.intern(b"filter_default")), Term::Atom(self.atoms.intern(b"stop"))));
+        hkvs.push((Term::Atom(self.atoms.intern(b"formatter")), fmt_t));
+        hkvs.push((Term::Atom(self.atoms.intern(b"config")), h_inner));
+        let hcfg = self.procs[pidx].heap.alloc_map(hkvs);
+        let _ = self.dispatch_logger_config_vm(pidx, b"create", &[tab, def_id, hcfg]);
+
+        // Initialize proxy config in persistent_term
+        let prx_key = self.logger_pt_key(pidx, Term::Atom(self.atoms.intern(b"$proxy_config$")));
+        let prx_def = logger_proxy_default_config(&mut self.procs[pidx].heap, &mut self.atoms);
+        let _ = self.dispatch_pt_bif(pidx, b"put", &[prx_key, prx_def]);
+    }
+
+    fn dispatch_logger_proxy_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"start_link") {
+            let name_a = self.atoms.intern(b"logger_proxy");
+            let (created, pid) = self.spawn_native_resident(pidx, Some(name_a), true);
+            if created {
+                return BifResult::Ok(self.w4c_make_ok_pid(pidx, pid));
+            }
+            return BifResult::Ok(self.w4c_make_already_started(pidx, pid));
+        }
+        if args.is_empty() && bytes_eq(f, b"restart") {
+            let name_a = self.atoms.intern(b"logger_proxy");
+            let _ = self.stop_native_resident(name_a);
+            let (_, pid) = self.spawn_native_resident(pidx, Some(name_a), false);
+            return BifResult::Ok(self.w4c_make_ok_pid(pidx, pid));
+        }
+        dispatch_logger_proxy_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args)
+    }
+
+    fn dispatch_logger_olp_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"get_ref") {
+            let key = Term::Atom(self.atoms.intern(b"$olp_ref"));
+            return BifResult::Ok(self.w4c_pdict_get(pidx, key));
+        }
+        if args.len() == 4 && bytes_eq(f, b"start_link") {
+            let name_opt = match args[0] {
+                Term::Atom(a) => Some(a),
+                _ => None,
+            };
+            let (created, pid) = self.spawn_native_resident(pidx, name_opt, true);
+            if !created {
+                return BifResult::Ok(self.w4c_make_already_started(pidx, pid));
+            }
+            let r = self.next_ref;
+            self.next_ref += 1;
+            let mut olp_ref: Vec<Term> = Vec::new();
+            olp_ref.push(args[0]);
+            olp_ref.push(Term::Pid(pid));
+            olp_ref.push(Term::Ref(r));
+            let rt = self.procs[pidx].heap.alloc_tuple(olp_ref);
+            let mut out: Vec<Term> = Vec::new();
+            out.push(Term::Atom(ATOM_OK));
+            out.push(Term::Pid(pid));
+            out.push(rt);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(out));
+        }
+        dispatch_logger_olp_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args)
+    }
+
+    fn dispatch_logger_std_h_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 2 && bytes_eq(f, b"log") {
+            // If config.type == {file, Path}, format and append to host file!
+            let log_event = args[0];
+            let cfg = args[1];
+            let file_path_opt: Option<Term> = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, cfg, b"config") {
+                Some(inner) => match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, inner, b"type") {
+                    Some(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"file") => Some(es[1]),
+                        _ => None,
+                    },
+                    _ => match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, inner, b"file") {
+                        Some(fp) => Some(fp),
+                        None => None,
+                    },
+                },
+                None => None,
+            };
+            if let Some(fp) = file_path_opt {
+                let mut pbytes = Vec::new();
+                if crate::bifs_data::collect_iolist(&self.procs[pidx].heap, fp, &mut pbytes) {
+                    let (fmod, fcfg) = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, cfg, b"formatter") {
+                        Some(Term::Boxed(fi)) => match self.procs[pidx].heap.get(fi) {
+                            Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                                Term::Atom(a) => (a, es[1]),
+                                _ => (self.atoms.intern(b"logger_formatter"), self.procs[pidx].heap.alloc_map(Vec::new())),
+                            },
+                            _ => (self.atoms.intern(b"logger_formatter"), self.procs[pidx].heap.alloc_map(Vec::new())),
+                        },
+                        _ => (self.atoms.intern(b"logger_formatter"), self.procs[pidx].heap.alloc_map(Vec::new())),
+                    };
+                    let fmt_fun = self.atoms.intern(b"format");
+                    let ef = self.make_export_fun_term(pidx, fmod, fmt_fun, 2);
+                    if let BifResult::Ok(formatted) = self.eval_fun_sync(pidx, ef, &[log_event, fcfg]) {
+                        let mut data = Vec::new();
+                        if crate::bifs_data::collect_iolist(&self.procs[pidx].heap, formatted, &mut data) {
+                            if let Some(p1) = arch_bytes_to_string(pbytes.as_slice()) {
+                                let mut existing = match std::fs::read(p1) {
+                                    Ok(b) => b,
+                                    Err(_) => Vec::new(),
+                                };
+                                let mut i: usize = 0;
+                                while i < data.len() { existing.push(data[i]); i += 1; }
+                                if let Some(p2) = arch_bytes_to_string(pbytes.as_slice()) {
+                                    let _ = std::fs::write(p2, existing);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        dispatch_logger_std_h_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args)
+    }
+
+    fn logger_get_primary_raw(&mut self, pidx: usize) -> Term {
+        self.ensure_logger_initialized(pidx);
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let pk = Term::Atom(self.atoms.intern(b"primary"));
+        match self.dispatch_logger_config_vm(pidx, b"get", &[tab, pk]) {
+            BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => es[1],
+                _ => self.procs[pidx].heap.alloc_map(Vec::new()),
+            },
+            _ => self.procs[pidx].heap.alloc_map(Vec::new()),
+        }
+    }
+
+    fn logger_set_primary_raw(&mut self, pidx: usize, pcfg: Term) {
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let pk = Term::Atom(self.atoms.intern(b"primary"));
+        let _ = self.dispatch_logger_config_vm(pidx, b"set", &[tab, pk, pcfg]);
+    }
+
+    fn logger_add_handler_impl(&mut self, pidx: usize, id: Term, module: Term, user_cfg: Term) -> BifResult {
+        self.ensure_logger_initialized(pidx);
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let exists = match self.dispatch_logger_config_vm(pidx, b"exist", &[tab, id]) {
+            BifResult::Ok(Term::Atom(a)) if a == ATOM_TRUE => true,
+            _ => false,
+        };
+        if exists {
+            let mut inner: Vec<Term> = Vec::new();
+            inner.push(Term::Atom(self.atoms.intern(b"already_exist")));
+            inner.push(id);
+            let it = self.procs[pidx].heap.alloc_tuple(inner);
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+        }
+        let mut base: Vec<(Term, Term)> = Vec::new();
+        base.push((Term::Atom(self.atoms.intern(b"id")), id));
+        base.push((Term::Atom(self.atoms.intern(b"module")), module));
+        base.push((Term::Atom(self.atoms.intern(b"level")), Term::Atom(self.atoms.intern(b"all"))));
+        base.push((Term::Atom(self.atoms.intern(b"filters")), Term::Nil));
+        base.push((Term::Atom(self.atoms.intern(b"filter_default")), Term::Atom(self.atoms.intern(b"log"))));
+        let f_cfg = self.procs[pidx].heap.alloc_map(Vec::new());
+        let mut f_tup: Vec<Term> = Vec::new();
+        f_tup.push(Term::Atom(self.atoms.intern(b"logger_formatter")));
+        f_tup.push(f_cfg);
+        let fmt_t = self.procs[pidx].heap.alloc_tuple(f_tup);
+        base.push((Term::Atom(self.atoms.intern(b"formatter")), fmt_t));
+        base.push((Term::Atom(self.atoms.intern(b"config")), self.procs[pidx].heap.alloc_map(Vec::new())));
+        let base_m = self.procs[pidx].heap.alloc_map(base);
+        let mut cfg = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, base_m, user_cfg);
+        // Ensure id & module always match args
+        let k_id = Term::Atom(self.atoms.intern(b"id"));
+        let k_mod = Term::Atom(self.atoms.intern(b"module"));
+        cfg = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, cfg, k_id, id);
+        cfg = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, cfg, k_mod, module);
+
+        // Call Module:adding_handler(Cfg) if exported
+        if let Term::Atom(mod_a) = module {
+            let ah_a = self.atoms.intern(b"adding_handler");
+            let ef = self.make_export_fun_term(pidx, mod_a, ah_a, 1);
+            match self.eval_fun_sync(pidx, ef, &[cfg]) {
+                BifResult::Ok(Term::Boxed(ti)) => {
+                    let parsed = match self.procs[pidx].heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                        _ => None,
+                    };
+                    if let Some((tag, val)) = parsed {
+                        if arch_term_is_atom_name(&self.atoms, tag, b"ok") {
+                            cfg = val;
+                        } else if arch_term_is_atom_name(&self.atoms, tag, b"error") {
+                            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, val));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let _ = self.dispatch_logger_config_vm(pidx, b"create", &[tab, id, cfg]);
+        // Append id to primary.handlers
+        let pcfg = self.logger_get_primary_raw(pidx);
+        let mut hids = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"handlers") {
+            Some(hl) => match list_to_vec(&self.procs[pidx].heap, hl) { Some(v) => v, None => Vec::new() },
+            None => Vec::new(),
+        };
+        hids.push(id);
+        let new_hl = self.procs[pidx].heap.alloc_list_from_slice(hids.as_slice());
+        let k_hs = Term::Atom(self.atoms.intern(b"handlers"));
+        let new_pcfg = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, pcfg, k_hs, new_hl);
+        self.logger_set_primary_raw(pidx, new_pcfg);
+        BifResult::Ok(Term::Atom(ATOM_OK))
+    }
+
+    fn logger_remove_handler_impl(&mut self, pidx: usize, id: Term) -> BifResult {
+        self.ensure_logger_initialized(pidx);
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let cfg_opt = match self.dispatch_logger_config_vm(pidx, b"get", &[tab, id]) {
+            BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                _ => None,
+            },
+            _ => None,
+        };
+        let cfg = match cfg_opt {
+            Some(c) => c,
+            None => {
+                let mut inner: Vec<Term> = Vec::new();
+                inner.push(Term::Atom(self.atoms.intern(b"not_found")));
+                inner.push(id);
+                let it = self.procs[pidx].heap.alloc_tuple(inner);
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+            }
+        };
+        if let Some(Term::Atom(mod_a)) = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, cfg, b"module") {
+            let rh_a = self.atoms.intern(b"removing_handler");
+            let ef = self.make_export_fun_term(pidx, mod_a, rh_a, 1);
+            let _ = self.eval_fun_sync(pidx, ef, &[cfg]);
+        }
+        let _ = self.dispatch_logger_config_vm(pidx, b"delete", &[tab, id]);
+        // Remove id from primary.handlers
+        let pcfg = self.logger_get_primary_raw(pidx);
+        let old_hids = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"handlers") {
+            Some(hl) => match list_to_vec(&self.procs[pidx].heap, hl) { Some(v) => v, None => Vec::new() },
+            None => Vec::new(),
+        };
+        let mut new_hids: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < old_hids.len() {
+            if !term_eq_exact(&self.procs[pidx].heap, &self.atoms, old_hids[i], id) {
+                new_hids.push(old_hids[i]);
+            }
+            i += 1;
+        }
+        let new_hl = self.procs[pidx].heap.alloc_list_from_slice(new_hids.as_slice());
+        let k_hs = Term::Atom(self.atoms.intern(b"handlers"));
+        let new_pcfg = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, pcfg, k_hs, new_hl);
+        self.logger_set_primary_raw(pidx, new_pcfg);
+        BifResult::Ok(Term::Atom(ATOM_OK))
+    }
+
+    fn logger_update_filters_on_owner(&mut self, pidx: usize, owner: Term, filter_id: Term, filter_spec_opt: Option<Term>) -> BifResult {
+        self.ensure_logger_initialized(pidx);
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let cfg_opt = match self.dispatch_logger_config_vm(pidx, b"get", &[tab, owner]) {
+            BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                _ => None,
+            },
+            _ => None,
+        };
+        let cfg = match cfg_opt {
+            Some(c) => c,
+            None => {
+                let mut inner: Vec<Term> = Vec::new();
+                inner.push(Term::Atom(self.atoms.intern(b"not_found")));
+                inner.push(owner);
+                let it = self.procs[pidx].heap.alloc_tuple(inner);
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+            }
+        };
+        let old_flts = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, cfg, b"filters") {
+            Some(fl) => match list_to_vec(&self.procs[pidx].heap, fl) { Some(v) => v, None => Vec::new() },
+            None => Vec::new(),
+        };
+        let mut new_flts: Vec<Term> = Vec::new();
+        let mut found = false;
+        let mut i: usize = 0;
+        while i < old_flts.len() {
+            let matches_id = match old_flts[i] {
+                Term::Boxed(ti) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => term_eq_exact(&self.procs[pidx].heap, &self.atoms, es[0], filter_id),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if matches_id {
+                found = true;
+                if filter_spec_opt.is_some() {
+                    let mut inner: Vec<Term> = Vec::new();
+                    inner.push(Term::Atom(self.atoms.intern(b"already_exist")));
+                    inner.push(filter_id);
+                    let it = self.procs[pidx].heap.alloc_tuple(inner);
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+                }
+            } else {
+                new_flts.push(old_flts[i]);
+            }
+            i += 1;
+        }
+        if let Some(fspec) = filter_spec_opt {
+            let mut pair: Vec<Term> = Vec::new();
+            pair.push(filter_id);
+            pair.push(fspec);
+            new_flts.push(self.procs[pidx].heap.alloc_tuple(pair));
+        } else if !found {
+            let mut inner: Vec<Term> = Vec::new();
+            inner.push(Term::Atom(self.atoms.intern(b"not_found")));
+            inner.push(filter_id);
+            let it = self.procs[pidx].heap.alloc_tuple(inner);
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+        }
+        let fl_t = self.procs[pidx].heap.alloc_list_from_slice(new_flts.as_slice());
+        let k_f = Term::Atom(self.atoms.intern(b"filters"));
+        let new_cfg = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, cfg, k_f, fl_t);
+        let _ = self.dispatch_logger_config_vm(pidx, b"set", &[tab, owner, new_cfg]);
+        BifResult::Ok(Term::Atom(ATOM_OK))
+    }
+
+    fn logger_set_or_update_config(&mut self, pidx: usize, owner: Term, new_cfg_in: Term, is_update: bool) -> BifResult {
+        self.ensure_logger_initialized(pidx);
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        if arch_term_is_atom_name(&self.atoms, owner, b"proxy") {
+            let prx_key = self.logger_pt_key(pidx, Term::Atom(self.atoms.intern(b"$proxy_config$")));
+            let base = if is_update {
+                match self.dispatch_pt_bif(pidx, b"get", &[prx_key]) {
+                    BifResult::Ok(m) => m,
+                    _ => logger_proxy_default_config(&mut self.procs[pidx].heap, &mut self.atoms),
+                }
+            } else {
+                logger_proxy_default_config(&mut self.procs[pidx].heap, &mut self.atoms)
+            };
+            let merged = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, base, new_cfg_in);
+            let _ = self.dispatch_pt_bif(pidx, b"put", &[prx_key, merged]);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        let old_cfg_opt = match self.dispatch_logger_config_vm(pidx, b"get", &[tab, owner]) {
+            BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                _ => None,
+            },
+            _ => None,
+        };
+        let old_cfg = match old_cfg_opt {
+            Some(c) => c,
+            None => {
+                let mut inner: Vec<Term> = Vec::new();
+                inner.push(Term::Atom(self.atoms.intern(b"not_found")));
+                inner.push(owner);
+                let it = self.procs[pidx].heap.alloc_tuple(inner);
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+            }
+        };
+        let mut merged = if is_update {
+            let m = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, old_cfg, new_cfg_in);
+            // If both have nested `config` maps, merge them too
+            if let (Some(oc), Some(nc)) = (
+                w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, old_cfg, b"config"),
+                w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, new_cfg_in, b"config"),
+            ) {
+                let mc = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, oc, nc);
+                let kc = Term::Atom(self.atoms.intern(b"config"));
+                w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, m, kc, mc)
+            } else {
+                m
+            }
+        } else {
+            let m = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, old_cfg, new_cfg_in);
+            // Preserve internal handlers list on primary
+            if arch_term_is_atom_name(&self.atoms, owner, b"primary") {
+                if let Some(hs) = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, old_cfg, b"handlers") {
+                    let kh = Term::Atom(self.atoms.intern(b"handlers"));
+                    w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, m, kh, hs)
+                } else { m }
+            } else { m }
+        };
+        // Call changing_config on handler module if non-primary
+        if !arch_term_is_atom_name(&self.atoms, owner, b"primary") {
+            if let Some(Term::Atom(mod_a)) = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, old_cfg, b"module") {
+                let cc_a = self.atoms.intern(b"changing_config");
+                let ef = self.make_export_fun_term(pidx, mod_a, cc_a, 3);
+                let mode_a = Term::Atom(self.atoms.intern(if is_update { b"update" } else { b"set" }));
+                if let BifResult::Ok(Term::Boxed(ti)) = self.eval_fun_sync(pidx, ef, &[mode_a, old_cfg, merged]) {
+                    let parsed = match self.procs[pidx].heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                        _ => None,
+                    };
+                    if let Some((tag, val)) = parsed {
+                        if arch_term_is_atom_name(&self.atoms, tag, b"ok") {
+                            merged = val;
+                        } else if arch_term_is_atom_name(&self.atoms, tag, b"error") {
+                            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, val));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = self.dispatch_logger_config_vm(pidx, b"set", &[tab, owner, merged]);
+        BifResult::Ok(Term::Atom(ATOM_OK))
+    }
+
+    fn logger_run_filters(&mut self, pidx: usize, mut event: Term, filters_t: Term, default_action: Term) -> Option<Term> {
+        let flts = match list_to_vec(&self.procs[pidx].heap, filters_t) {
+            Some(v) => v,
+            None => Vec::new(),
+        };
+        let mut i: usize = 0;
+        while i < flts.len() {
+            let spec_opt = match flts[i] {
+                Term::Boxed(ti) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[1] {
+                        Term::Boxed(si) => match self.procs[pidx].heap.get(si) {
+                            Some(HeapObj::Tuple(ses)) if ses.len() == 2 => Some((ses[0], ses[1])),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((fun_t, extra)) = spec_opt {
+                match self.eval_fun_sync(pidx, fun_t, &[event, extra]) {
+                    BifResult::Ok(res) => {
+                        if arch_term_is_atom_name(&self.atoms, res, b"stop") {
+                            return None;
+                        } else if arch_term_is_atom_name(&self.atoms, res, b"ignore") {
+                            // continue to next filter
+                        } else {
+                            // Modified log event map: accept immediately
+                            return Some(res);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if arch_term_is_atom_name(&self.atoms, default_action, b"stop") {
+            return None;
+        }
+        Some(event)
+    }
+
+    fn logger_do_log(&mut self, pidx: usize, level: Term, msg: Term, call_meta: Term) -> BifResult {
+        self.ensure_logger_initialized(pidx);
+        let lvl_int = match self.logger_level_to_int(level) {
+            Some(n) => n,
+            None => return BifResult::Ok(Term::Atom(ATOM_OK)),
+        };
+        let mod_t = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, call_meta, b"mfa") {
+            Some(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => es[0],
+                _ => Term::Atom(ATOM_UNDEFINED),
+            },
+            _ => Term::Atom(ATOM_UNDEFINED),
+        };
+        let mod_is_undef = match mod_t { Term::Atom(a) if a == ATOM_UNDEFINED => true, _ => false };
+        let allowed = if mod_is_undef {
+            lvl_int <= self.logger_get_primary_level(pidx)
+        } else {
+            match self.dispatch_logger_config_vm(pidx, b"allow", &[level, mod_t]) {
+                BifResult::Ok(Term::Atom(a)) if a == ATOM_TRUE => true,
+                _ => false,
+            }
+        };
+        if !allowed {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        let pcfg = self.logger_get_primary_raw(pidx);
+        // Merge metadata: primary -> process -> call -> defaults (pid, gl, time)
+        let mut meta = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"metadata") {
+            Some(m) => m,
+            None => self.procs[pidx].heap.alloc_map(Vec::new()),
+        };
+        let pm_key = Term::Atom(self.atoms.intern(b"$logger_metadata$"));
+        let pmeta = self.w4c_pdict_get(pidx, pm_key);
+        let pmeta_is_undef = match pmeta { Term::Atom(a) if a == ATOM_UNDEFINED => true, _ => false };
+        if !pmeta_is_undef {
+            meta = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, meta, pmeta);
+        }
+        meta = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, meta, call_meta);
+        if w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, meta, b"pid").is_none() {
+            let k = Term::Atom(self.atoms.intern(b"pid"));
+            let v = Term::Pid(self.procs[pidx].pid);
+            meta = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, meta, k, v);
+        }
+        if w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, meta, b"gl").is_none() {
+            let k = Term::Atom(self.atoms.intern(b"gl"));
+            let v = Term::Pid(self.procs[pidx].group_leader);
+            meta = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, meta, k, v);
+        }
+        if w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, meta, b"time").is_none() {
+            let k = Term::Atom(self.atoms.intern(b"time"));
+            let us = (host_realtime_ns() / 1000) as i64;
+            meta = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, meta, k, Term::Small(us));
+        }
+
+        let mut ev_kvs: Vec<(Term, Term)> = Vec::new();
+        ev_kvs.push((Term::Atom(self.atoms.intern(b"level")), level));
+        ev_kvs.push((Term::Atom(self.atoms.intern(b"msg")), msg));
+        ev_kvs.push((Term::Atom(self.atoms.intern(b"meta")), meta));
+        let ev0 = self.procs[pidx].heap.alloc_map(ev_kvs);
+
+        // Run primary filters
+        let p_flts = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"filters").unwrap_or(Term::Nil);
+        let p_def = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"filter_default")
+            .unwrap_or(Term::Atom(self.atoms.intern(b"log")));
+        let ev1 = match self.logger_run_filters(pidx, ev0, p_flts, p_def) {
+            Some(e) => e,
+            None => return BifResult::Ok(Term::Atom(ATOM_OK)),
+        };
+
+        // Dispatch to each handler
+        let tab = Term::Atom(self.atoms.intern(b"logger"));
+        let hids = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"handlers") {
+            Some(hl) => match list_to_vec(&self.procs[pidx].heap, hl) { Some(v) => v, None => Vec::new() },
+            None => Vec::new(),
+        };
+        let log_fun = self.atoms.intern(b"log");
+        let mut i: usize = 0;
+        while i < hids.len() {
+            let hcfg_opt = match self.dispatch_logger_config_vm(pidx, b"get", &[tab, hids[i]]) {
+                BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(hcfg) = hcfg_opt {
+                let h_lvl_ok = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, hcfg, b"level") {
+                    Some(hl) => match self.logger_level_to_int(hl) {
+                        Some(hn) => lvl_int <= hn,
+                        None => true,
+                    },
+                    None => true,
+                };
+                if h_lvl_ok {
+                    let h_flts = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, hcfg, b"filters").unwrap_or(Term::Nil);
+                    let h_def = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, hcfg, b"filter_default")
+                        .unwrap_or(Term::Atom(self.atoms.intern(b"log")));
+                    if let Some(ev_h) = self.logger_run_filters(pidx, ev1, h_flts, h_def) {
+                        if let Some(Term::Atom(hmod)) = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, hcfg, b"module") {
+                            let hf = self.make_export_fun_term(pidx, hmod, log_fun, 2);
+                            let _ = self.eval_fun_sync(pidx, hf, &[ev_h, hcfg]);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        BifResult::Ok(Term::Atom(ATOM_OK))
+    }
+
+    fn logger_build_msg(&mut self, pidx: usize, arg0: Term, arg1_opt: Option<Term>) -> Term {
+        if let Some(a1) = arg1_opt {
+            // {Format, Args}
+            let mut v: Vec<Term> = Vec::new();
+            v.push(arg0);
+            v.push(a1);
+            return self.procs[pidx].heap.alloc_tuple(v);
+        }
+        // Single arg: string/binary -> {string, Arg}; map/proplist -> {report, Arg}
+        let is_str_or_bin = match arg0 {
+            Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                Some(HeapObj::Binary(_)) => true,
+                Some(HeapObj::Cons(hd, _)) => match hd { Term::Small(_) => true, _ => false },
+                _ => false,
+            },
+            Term::Nil => true,
+            _ => false,
+        };
+        let mut v: Vec<Term> = Vec::new();
+        if is_str_or_bin {
+            v.push(Term::Atom(self.atoms.intern(b"string")));
+        } else {
+            v.push(Term::Atom(self.atoms.intern(b"report")));
+        }
+        v.push(arg0);
+        self.procs[pidx].heap.alloc_tuple(v)
+    }
+
+    fn dispatch_logger_server_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"start_link") {
+            self.ensure_logger_initialized(pidx);
+            let name_a = self.atoms.intern(b"logger");
+            let (created, pid) = self.spawn_native_resident(pidx, Some(name_a), true);
+            if created {
+                return BifResult::Ok(self.w4c_make_ok_pid(pidx, pid));
+            }
+            return BifResult::Ok(self.w4c_make_already_started(pidx, pid));
+        }
+        if args.len() == 2 && bytes_eq(f, b"diff_maps") {
+            return logger_diff_maps(&mut self.procs[pidx].heap, &self.atoms, args[0], args[1]);
+        }
+        if args.len() == 3 && bytes_eq(f, b"add_handler") {
+            return self.logger_add_handler_impl(pidx, args[0], args[1], args[2]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"remove_handler") {
+            return self.logger_remove_handler_impl(pidx, args[0]);
+        }
+        if args.len() == 2 && bytes_eq(f, b"add_filter") {
+            // add_filter(Owner, {FilterId, FilterSpec})
+            let pair = match args[1] {
+                Term::Boxed(ti) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                    _ => None,
+                },
+                _ => None,
+            };
+            return match pair {
+                Some((fid, fspec)) => self.logger_update_filters_on_owner(pidx, args[0], fid, Some(fspec)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if args.len() == 2 && bytes_eq(f, b"remove_filter") {
+            return self.logger_update_filters_on_owner(pidx, args[0], args[1], None);
+        }
+        if args.len() == 2 && bytes_eq(f, b"set_module_level") {
+            self.ensure_logger_initialized(pidx);
+            let mods_list = match list_to_vec(&self.procs[pidx].heap, args[0]) {
+                Some(_) => args[0],
+                None => {
+                    let mut v: Vec<Term> = Vec::new();
+                    v.push(args[0]);
+                    self.procs[pidx].heap.alloc_list_from_slice(v.as_slice())
+                }
+            };
+            let _ = self.dispatch_logger_config_vm(pidx, b"set_module_level", &[mods_list, args[1]]);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if bytes_eq(f, b"unset_module_level") && (args.is_empty() || args.len() == 1) {
+            self.ensure_logger_initialized(pidx);
+            if args.is_empty() {
+                let all_a = Term::Atom(self.atoms.intern(b"all"));
+                let _ = self.dispatch_logger_config_vm(pidx, b"unset_module_level", &[all_a]);
+            } else {
+                let mods_list = match list_to_vec(&self.procs[pidx].heap, args[0]) {
+                    Some(_) => args[0],
+                    None => {
+                        let mut v: Vec<Term> = Vec::new();
+                        v.push(args[0]);
+                        self.procs[pidx].heap.alloc_list_from_slice(v.as_slice())
+                    }
+                };
+                let _ = self.dispatch_logger_config_vm(pidx, b"unset_module_level", &[mods_list]);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"set_config") {
+            return self.logger_set_or_update_config(pidx, args[0], args[1], false);
+        }
+        if args.len() == 3 && bytes_eq(f, b"set_config") {
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((args[1], args[2]));
+            let m = self.procs[pidx].heap.alloc_map(kvs);
+            return self.logger_set_or_update_config(pidx, args[0], m, true);
+        }
+        if args.len() == 2 && bytes_eq(f, b"update_config") {
+            return self.logger_set_or_update_config(pidx, args[0], args[1], true);
+        }
+        if args.len() == 3 && bytes_eq(f, b"update_config") {
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((args[1], args[2]));
+            let m = self.procs[pidx].heap.alloc_map(kvs);
+            return self.logger_set_or_update_config(pidx, args[0], m, true);
+        }
+        if args.len() == 2 && bytes_eq(f, b"update_formatter_config") {
+            self.ensure_logger_initialized(pidx);
+            let tab = Term::Atom(self.atoms.intern(b"logger"));
+            let cfg_opt = match self.dispatch_logger_config_vm(pidx, b"get", &[tab, args[0]]) {
+                BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let cfg = match cfg_opt {
+                Some(c) => c,
+                None => {
+                    let mut inner: Vec<Term> = Vec::new();
+                    inner.push(Term::Atom(self.atoms.intern(b"not_found")));
+                    inner.push(args[0]);
+                    let it = self.procs[pidx].heap.alloc_tuple(inner);
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, it));
+                }
+            };
+            let (fmod, old_fc) = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, cfg, b"formatter") {
+                Some(Term::Boxed(fi)) => match self.procs[pidx].heap.get(fi) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => (es[0], es[1]),
+                    _ => (Term::Atom(self.atoms.intern(b"logger_formatter")), self.procs[pidx].heap.alloc_map(Vec::new())),
+                },
+                _ => (Term::Atom(self.atoms.intern(b"logger_formatter")), self.procs[pidx].heap.alloc_map(Vec::new())),
+            };
+            let new_fc = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, old_fc, args[1]);
+            let mut ft: Vec<Term> = Vec::new();
+            ft.push(fmod);
+            ft.push(new_fc);
+            let f_tup = self.procs[pidx].heap.alloc_tuple(ft);
+            let kf = Term::Atom(self.atoms.intern(b"formatter"));
+            let new_cfg = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, cfg, kf, f_tup);
+            let _ = self.dispatch_logger_config_vm(pidx, b"set", &[tab, args[0], new_cfg]);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 4 && bytes_eq(f, b"do_internal_log") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            self.ensure_logger_initialized(pidx);
+            let st = self.procs[pidx].heap.alloc_map(Vec::new());
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, st));
+        }
+        if args.len() == 3 && bytes_eq(f, b"handle_call") {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"reply")));
+            r.push(Term::Atom(ATOM_OK));
+            r.push(args[2]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"noreply")));
+            r.push(args[1]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 2 && bytes_eq(f, b"terminate") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_logger_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        // Fast level helpers & pure utils
+        if args.len() == 2 && bytes_eq(f, b"compare_levels") {
+            return logger_compare_levels(&mut self.atoms, args[0], args[1]);
+        }
+        if args.is_empty() && bytes_eq(f, b"timestamp") {
+            let us = (host_realtime_ns() / 1000) as i64;
+            return BifResult::Ok(Term::Small(us));
+        }
+        if args.len() == 1 && bytes_eq(f, b"add_default_metadata") {
+            let mut m = args[0];
+            if w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, m, b"pid").is_none() {
+                let k = Term::Atom(self.atoms.intern(b"pid"));
+                let v = Term::Pid(self.procs[pidx].pid);
+                m = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, m, k, v);
+            }
+            if w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, m, b"gl").is_none() {
+                let k = Term::Atom(self.atoms.intern(b"gl"));
+                let v = Term::Pid(self.procs[pidx].group_leader);
+                m = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, m, k, v);
+            }
+            if w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, m, b"time").is_none() {
+                let k = Term::Atom(self.atoms.intern(b"time"));
+                let us = (host_realtime_ns() / 1000) as i64;
+                m = w4c_map_put(&mut self.procs[pidx].heap, &self.atoms, m, k, Term::Small(us));
+            }
+            return BifResult::Ok(m);
+        }
+        if args.len() == 2 && bytes_eq(f, b"filter_stacktrace") {
+            return logger_filter_stacktrace(&mut self.procs[pidx].heap, &self.atoms, args[0], args[1]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"format_report") {
+            return BifResult::Ok(logger_format_report(&mut self.procs[pidx].heap, args[0]));
+        }
+        if args.len() == 1 && bytes_eq(f, b"format_otp_report") {
+            return BifResult::Ok(logger_format_otp_report(&mut self.procs[pidx].heap, &self.atoms, args[0]));
+        }
+        // Process metadata
+        if args.is_empty() && bytes_eq(f, b"get_process_metadata") {
+            let k = Term::Atom(self.atoms.intern(b"$logger_metadata$"));
+            return BifResult::Ok(self.w4c_pdict_get(pidx, k));
+        }
+        if args.len() == 1 && bytes_eq(f, b"set_process_metadata") {
+            let k = Term::Atom(self.atoms.intern(b"$logger_metadata$"));
+            self.w4c_pdict_put(pidx, k, args[0]);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"update_process_metadata") {
+            let k = Term::Atom(self.atoms.intern(b"$logger_metadata$"));
+            let cur = self.w4c_pdict_get(pidx, k);
+            let cur_undef = match cur { Term::Atom(a) if a == ATOM_UNDEFINED => true, _ => false };
+            let next = if cur_undef {
+                args[0]
+            } else {
+                w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, cur, args[0])
+            };
+            self.w4c_pdict_put(pidx, k, next);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.is_empty() && bytes_eq(f, b"unset_process_metadata") {
+            let k = Term::Atom(self.atoms.intern(b"$logger_metadata$"));
+            self.w4c_pdict_erase(pidx, k);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        // allow/2
+        if args.len() == 2 && bytes_eq(f, b"allow") {
+            self.ensure_logger_initialized(pidx);
+            return self.dispatch_logger_config_vm(pidx, b"allow", args);
+        }
+        // Primary config
+        if args.is_empty() && bytes_eq(f, b"get_primary_config") {
+            let pcfg = self.logger_get_primary_raw(pidx);
+            let clean = w4c_map_remove_atom(&mut self.procs[pidx].heap, &self.atoms, pcfg, b"handlers");
+            return BifResult::Ok(clean);
+        }
+        if args.len() == 1 && bytes_eq(f, b"set_primary_config") {
+            let pk = Term::Atom(self.atoms.intern(b"primary"));
+            return self.logger_set_or_update_config(pidx, pk, args[0], false);
+        }
+        if args.len() == 2 && bytes_eq(f, b"set_primary_config") {
+            let pk = Term::Atom(self.atoms.intern(b"primary"));
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((args[0], args[1]));
+            let m = self.procs[pidx].heap.alloc_map(kvs);
+            return self.logger_set_or_update_config(pidx, pk, m, true);
+        }
+        if args.len() == 1 && bytes_eq(f, b"update_primary_config") {
+            let pk = Term::Atom(self.atoms.intern(b"primary"));
+            return self.logger_set_or_update_config(pidx, pk, args[0], true);
+        }
+        if args.len() == 2 && bytes_eq(f, b"add_primary_filter") {
+            let pk = Term::Atom(self.atoms.intern(b"primary"));
+            return self.logger_update_filters_on_owner(pidx, pk, args[0], Some(args[1]));
+        }
+        if args.len() == 1 && bytes_eq(f, b"remove_primary_filter") {
+            let pk = Term::Atom(self.atoms.intern(b"primary"));
+            return self.logger_update_filters_on_owner(pidx, pk, args[0], None);
+        }
+        // Handlers
+        if args.is_empty() && bytes_eq(f, b"get_handler_ids") {
+            let pcfg = self.logger_get_primary_raw(pidx);
+            let hl = w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"handlers").unwrap_or(Term::Nil);
+            return BifResult::Ok(hl);
+        }
+        if args.is_empty() && bytes_eq(f, b"get_handler_config") {
+            let pcfg = self.logger_get_primary_raw(pidx);
+            let tab = Term::Atom(self.atoms.intern(b"logger"));
+            let hids = match w4c_map_get_atom(&self.procs[pidx].heap, &self.atoms, pcfg, b"handlers") {
+                Some(hl) => match list_to_vec(&self.procs[pidx].heap, hl) { Some(v) => v, None => Vec::new() },
+                None => Vec::new(),
+            };
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < hids.len() {
+                if let BifResult::Ok(Term::Boxed(ti)) = self.dispatch_logger_config_vm(pidx, b"get", &[tab, hids[i]]) {
+                    let c_opt = match self.procs[pidx].heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                        _ => None,
+                    };
+                    if let Some(c) = c_opt { out.push(c); }
+                }
+                i += 1;
+            }
+            return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_handler_config") {
+            self.ensure_logger_initialized(pidx);
+            let tab = Term::Atom(self.atoms.intern(b"logger"));
+            return self.dispatch_logger_config_vm(pidx, b"get", &[tab, args[0]]);
+        }
+        if args.len() == 3 && bytes_eq(f, b"add_handler") {
+            return self.logger_add_handler_impl(pidx, args[0], args[1], args[2]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"remove_handler") {
+            return self.logger_remove_handler_impl(pidx, args[0]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"add_handlers") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"set_handler_config") {
+            return self.logger_set_or_update_config(pidx, args[0], args[1], false);
+        }
+        if args.len() == 3 && bytes_eq(f, b"set_handler_config") {
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((args[1], args[2]));
+            let m = self.procs[pidx].heap.alloc_map(kvs);
+            return self.logger_set_or_update_config(pidx, args[0], m, true);
+        }
+        if args.len() == 2 && bytes_eq(f, b"update_handler_config") {
+            return self.logger_set_or_update_config(pidx, args[0], args[1], true);
+        }
+        if args.len() == 3 && bytes_eq(f, b"update_handler_config") {
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((args[1], args[2]));
+            let m = self.procs[pidx].heap.alloc_map(kvs);
+            return self.logger_set_or_update_config(pidx, args[0], m, true);
+        }
+        if args.len() == 3 && bytes_eq(f, b"add_handler_filter") {
+            return self.logger_update_filters_on_owner(pidx, args[0], args[1], Some(args[2]));
+        }
+        if args.len() == 2 && bytes_eq(f, b"remove_handler_filter") {
+            return self.logger_update_filters_on_owner(pidx, args[0], args[1], None);
+        }
+        if args.len() == 2 && bytes_eq(f, b"update_formatter_config") {
+            return self.dispatch_logger_server_vm(pidx, b"update_formatter_config", args);
+        }
+        if args.len() == 3 && bytes_eq(f, b"update_formatter_config") {
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((args[1], args[2]));
+            let m = self.procs[pidx].heap.alloc_map(kvs);
+            return self.dispatch_logger_server_vm(pidx, b"update_formatter_config", &[args[0], m]);
+        }
+        // Proxy config
+        if args.is_empty() && bytes_eq(f, b"get_proxy_config") {
+            self.ensure_logger_initialized(pidx);
+            let prx_key = self.logger_pt_key(pidx, Term::Atom(self.atoms.intern(b"$proxy_config$")));
+            return match self.dispatch_pt_bif(pidx, b"get", &[prx_key]) {
+                BifResult::Ok(m) => BifResult::Ok(m),
+                _ => BifResult::Ok(logger_proxy_default_config(&mut self.procs[pidx].heap, &mut self.atoms)),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"set_proxy_config") {
+            let pk = Term::Atom(self.atoms.intern(b"proxy"));
+            return self.logger_set_or_update_config(pidx, pk, args[0], false);
+        }
+        if args.len() == 1 && bytes_eq(f, b"update_proxy_config") {
+            let pk = Term::Atom(self.atoms.intern(b"proxy"));
+            return self.logger_set_or_update_config(pidx, pk, args[0], true);
+        }
+        // Module levels
+        if args.len() == 2 && bytes_eq(f, b"set_module_level") {
+            return self.dispatch_logger_server_vm(pidx, b"set_module_level", args);
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"unset_module_level") {
+            return self.dispatch_logger_server_vm(pidx, b"unset_module_level", args);
+        }
+        if args.is_empty() && bytes_eq(f, b"get_module_level") {
+            self.ensure_logger_initialized(pidx);
+            return self.dispatch_logger_config_vm(pidx, b"get_module_level", &[]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_module_level") {
+            self.ensure_logger_initialized(pidx);
+            let all = match self.dispatch_logger_config_vm(pidx, b"get_module_level", &[]) {
+                BifResult::Ok(l) => match list_to_vec(&self.procs[pidx].heap, l) { Some(v) => v, None => Vec::new() },
+                _ => Vec::new(),
+            };
+            let filter_mods = match list_to_vec(&self.procs[pidx].heap, args[0]) {
+                Some(v) => v,
+                None => {
+                    let mut v = Vec::new();
+                    v.push(args[0]);
+                    v
+                }
+            };
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < all.len() {
+                if let Term::Boxed(ti) = all[i] {
+                    if let Some(HeapObj::Tuple(es)) = self.procs[pidx].heap.get(ti) {
+                        if es.len() == 2 {
+                            let mut j: usize = 0;
+                            while j < filter_mods.len() {
+                                if term_eq_exact(&self.procs[pidx].heap, &self.atoms, es[0], filter_mods[j]) {
+                                    out.push(all[i]);
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 2 && bytes_eq(f, b"set_application_level") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"unset_application_level") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        // get_config/0, i/0,1, reconfigure/0, internal_init_logger/0
+        if args.is_empty() && bytes_eq(f, b"get_config") {
+            let primary = match self.dispatch_logger_vm(pidx, b"get_primary_config", &[]) {
+                BifResult::Ok(v) => v,
+                _ => self.procs[pidx].heap.alloc_map(Vec::new()),
+            };
+            let handlers = match self.dispatch_logger_vm(pidx, b"get_handler_config", &[]) {
+                BifResult::Ok(v) => v,
+                _ => Term::Nil,
+            };
+            let proxy = match self.dispatch_logger_vm(pidx, b"get_proxy_config", &[]) {
+                BifResult::Ok(v) => v,
+                _ => logger_proxy_default_config(&mut self.procs[pidx].heap, &mut self.atoms),
+            };
+            let mls = match self.dispatch_logger_vm(pidx, b"get_module_level", &[]) {
+                BifResult::Ok(v) => v,
+                _ => Term::Nil,
+            };
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((Term::Atom(self.atoms.intern(b"primary")), primary));
+            kvs.push((Term::Atom(self.atoms.intern(b"handlers")), handlers));
+            kvs.push((Term::Atom(self.atoms.intern(b"proxy")), proxy));
+            kvs.push((Term::Atom(self.atoms.intern(b"module_levels")), mls));
+            return BifResult::Ok(self.procs[pidx].heap.alloc_map(kvs));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"i") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.is_empty() && (bytes_eq(f, b"reconfigure") || bytes_eq(f, b"internal_init_logger")) {
+            self.ensure_logger_initialized(pidx);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        // Logging entry points: emergency/alert/critical/error/warning/notice/info/debug (1..3)
+        let is_level_fn = bytes_eq(f, b"emergency") || bytes_eq(f, b"alert") || bytes_eq(f, b"critical")
+            || bytes_eq(f, b"error") || bytes_eq(f, b"warning") || bytes_eq(f, b"notice")
+            || bytes_eq(f, b"info") || bytes_eq(f, b"debug");
+        if is_level_fn && args.len() >= 1 && args.len() <= 3 {
+            let level = Term::Atom(self.atoms.intern(f));
+            let empty_m = self.procs[pidx].heap.alloc_map(Vec::new());
+            if args.len() == 1 {
+                let msg = self.logger_build_msg(pidx, args[0], None);
+                return self.logger_do_log(pidx, level, msg, empty_m);
+            } else if args.len() == 2 {
+                // Either (StringOrReport, MetadataMap) or (Format, ArgsList)
+                let second_is_map = match args[1] {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) { Some(HeapObj::Map(_)) => true, _ => false },
+                    _ => false,
+                };
+                if second_is_map {
+                    let msg = self.logger_build_msg(pidx, args[0], None);
+                    return self.logger_do_log(pidx, level, msg, args[1]);
+                } else {
+                    let msg = self.logger_build_msg(pidx, args[0], Some(args[1]));
+                    return self.logger_do_log(pidx, level, msg, empty_m);
+                }
+            } else {
+                let msg = self.logger_build_msg(pidx, args[0], Some(args[1]));
+                return self.logger_do_log(pidx, level, msg, args[2]);
+            }
+        }
+        // log/2,3,4
+        if bytes_eq(f, b"log") && args.len() >= 2 && args.len() <= 4 {
+            let level = args[0];
+            let empty_m = self.procs[pidx].heap.alloc_map(Vec::new());
+            if args.len() == 2 {
+                let msg = self.logger_build_msg(pidx, args[1], None);
+                return self.logger_do_log(pidx, level, msg, empty_m);
+            } else if args.len() == 3 {
+                let third_is_map = match args[2] {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) { Some(HeapObj::Map(_)) => true, _ => false },
+                    _ => false,
+                };
+                if third_is_map {
+                    let msg = self.logger_build_msg(pidx, args[1], None);
+                    return self.logger_do_log(pidx, level, msg, args[2]);
+                } else {
+                    let msg = self.logger_build_msg(pidx, args[1], Some(args[2]));
+                    return self.logger_do_log(pidx, level, msg, empty_m);
+                }
+            } else {
+                let msg = self.logger_build_msg(pidx, args[1], Some(args[2]));
+                return self.logger_do_log(pidx, level, msg, args[3]);
+            }
+        }
+        // macro_log/3,4,5 (Location, Level, ...)
+        if bytes_eq(f, b"macro_log") && args.len() >= 3 && args.len() <= 5 {
+            let loc = args[0];
+            let level = args[1];
+            if args.len() == 3 {
+                let msg = self.logger_build_msg(pidx, args[2], None);
+                return self.logger_do_log(pidx, level, msg, loc);
+            } else if args.len() == 4 {
+                let fourth_is_map = match args[3] {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) { Some(HeapObj::Map(_)) => true, _ => false },
+                    _ => false,
+                };
+                if fourth_is_map {
+                    let meta = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, loc, args[3]);
+                    let msg = self.logger_build_msg(pidx, args[2], None);
+                    return self.logger_do_log(pidx, level, msg, meta);
+                } else {
+                    let msg = self.logger_build_msg(pidx, args[2], Some(args[3]));
+                    return self.logger_do_log(pidx, level, msg, loc);
+                }
+            } else {
+                let meta = w4c_map_merge(&mut self.procs[pidx].heap, &self.atoms, loc, args[4]);
+                let msg = self.logger_build_msg(pidx, args[2], Some(args[3]));
+                return self.logger_do_log(pidx, level, msg, meta);
+            }
+        }
+        if args.len() == 2 && bytes_eq(f, b"internal_log") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_error_logger_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"warning_map") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"warning")));
+        }
+        if args.is_empty() && bytes_eq(f, b"get_format_depth") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"unlimited")));
+        }
+        if args.len() == 1 && bytes_eq(f, b"limit_term") {
+            return BifResult::Ok(args[0]);
+        }
+        if args.is_empty() && (bytes_eq(f, b"start") || bytes_eq(f, b"start_link")) {
+            let name_a = self.atoms.intern(b"error_logger");
+            let link = bytes_eq(f, b"start_link");
+            let (created, pid) = self.spawn_native_resident(pidx, Some(name_a), link);
+            if created {
+                return BifResult::Ok(self.w4c_make_ok_pid(pidx, pid));
+            }
+            return BifResult::Ok(self.w4c_make_already_started(pidx, pid));
+        }
+        if args.is_empty() && bytes_eq(f, b"stop") {
+            let name_a = self.atoms.intern(b"error_logger");
+            let _ = self.stop_native_resident(name_a);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"adding_handler") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, args[0]));
+        }
+        if args.len() == 1 && bytes_eq(f, b"removing_handler") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && bytes_eq(f, b"log") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"tty") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"logfile") {
+            let lf_key = self.logger_pt_key(pidx, Term::Atom(self.atoms.intern(b"$error_logger_logfile$")));
+            if arch_term_is_atom_name(&self.atoms, args[0], b"filename") {
+                return match self.dispatch_pt_bif(pidx, b"get", &[lf_key, Term::Atom(ATOM_UNDEFINED)]) {
+                    BifResult::Ok(Term::Atom(a)) if a == ATOM_UNDEFINED => {
+                        let e = Term::Atom(self.atoms.intern(b"no_log_file"));
+                        BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, e))
+                    }
+                    BifResult::Ok(path_t) => BifResult::Ok(path_t),
+                    _ => {
+                        let e = Term::Atom(self.atoms.intern(b"no_log_file"));
+                        BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, e))
+                    }
+                };
+            }
+            if arch_term_is_atom_name(&self.atoms, args[0], b"close") {
+                let _ = self.dispatch_pt_bif(pidx, b"put", &[lf_key, Term::Atom(ATOM_UNDEFINED)]);
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            if let Term::Boxed(ti) = args[0] {
+                let open_path = match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"open") => Some(es[1]),
+                    _ => None,
+                };
+                if let Some(fp) = open_path {
+                    let _ = self.dispatch_pt_bif(pidx, b"put", &[lf_key, fp]);
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        // Report handlers stored in persistent_term
+        let rh_key = self.logger_pt_key(pidx, Term::Atom(self.atoms.intern(b"$error_logger_handlers$")));
+        if args.is_empty() && bytes_eq(f, b"which_report_handlers") {
+            return match self.dispatch_pt_bif(pidx, b"get", &[rh_key, Term::Nil]) {
+                BifResult::Ok(l) => BifResult::Ok(l),
+                _ => BifResult::Ok(Term::Nil),
+            };
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"add_report_handler") {
+            let cur = match self.dispatch_pt_bif(pidx, b"get", &[rh_key, Term::Nil]) {
+                BifResult::Ok(l) => match list_to_vec(&self.procs[pidx].heap, l) { Some(v) => v, None => Vec::new() },
+                _ => Vec::new(),
+            };
+            let mut next = cur;
+            next.push(args[0]);
+            let nl = self.procs[pidx].heap.alloc_list_from_slice(next.as_slice());
+            let _ = self.dispatch_pt_bif(pidx, b"put", &[rh_key, nl]);
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"delete_report_handler") {
+            let cur = match self.dispatch_pt_bif(pidx, b"get", &[rh_key, Term::Nil]) {
+                BifResult::Ok(l) => match list_to_vec(&self.procs[pidx].heap, l) { Some(v) => v, None => Vec::new() },
+                _ => Vec::new(),
+            };
+            let mut next: Vec<Term> = Vec::new();
+            let mut removed = false;
+            let mut i: usize = 0;
+            while i < cur.len() {
+                if !removed && term_eq_exact(&self.procs[pidx].heap, &self.atoms, cur[i], args[0]) {
+                    removed = true;
+                } else {
+                    next.push(cur[i]);
+                }
+                i += 1;
+            }
+            let nl = self.procs[pidx].heap.alloc_list_from_slice(next.as_slice());
+            let _ = self.dispatch_pt_bif(pidx, b"put", &[rh_key, nl]);
+            if removed {
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            let e = Term::Atom(self.atoms.intern(b"module_not_found"));
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, e));
+        }
+        // Logging functions -> route through logger
+        if (bytes_eq(f, b"error_msg") || bytes_eq(f, b"format") || bytes_eq(f, b"error_report") || bytes_eq(f, b"error_info"))
+            && (args.len() == 1 || args.len() == 2)
+        {
+            let lvl = Term::Atom(self.atoms.intern(b"error"));
+            let empty_m = self.procs[pidx].heap.alloc_map(Vec::new());
+            let msg = if args.len() == 2 && (bytes_eq(f, b"error_msg") || bytes_eq(f, b"format")) {
+                self.logger_build_msg(pidx, args[0], Some(args[1]))
+            } else if args.len() == 2 {
+                self.logger_build_msg(pidx, args[1], None)
+            } else {
+                self.logger_build_msg(pidx, args[0], None)
+            };
+            return self.logger_do_log(pidx, lvl, msg, empty_m);
+        }
+        if (bytes_eq(f, b"warning_msg") || bytes_eq(f, b"warning_report")) && (args.len() == 1 || args.len() == 2) {
+            let lvl = Term::Atom(self.atoms.intern(b"warning"));
+            let empty_m = self.procs[pidx].heap.alloc_map(Vec::new());
+            let msg = if args.len() == 2 && bytes_eq(f, b"warning_msg") {
+                self.logger_build_msg(pidx, args[0], Some(args[1]))
+            } else if args.len() == 2 {
+                self.logger_build_msg(pidx, args[1], None)
+            } else {
+                self.logger_build_msg(pidx, args[0], None)
+            };
+            return self.logger_do_log(pidx, lvl, msg, empty_m);
+        }
+        if (bytes_eq(f, b"info_msg") || bytes_eq(f, b"info_report")) && (args.len() == 1 || args.len() == 2) {
+            let lvl = Term::Atom(self.atoms.intern(b"info"));
+            let empty_m = self.procs[pidx].heap.alloc_map(Vec::new());
+            let msg = if args.len() == 2 && bytes_eq(f, b"info_msg") {
+                self.logger_build_msg(pidx, args[0], Some(args[1]))
+            } else if args.len() == 2 {
+                self.logger_build_msg(pidx, args[1], None)
+            } else {
+                self.logger_build_msg(pidx, args[0], None)
+            };
+            return self.logger_do_log(pidx, lvl, msg, empty_m);
+        }
+        BifResult::NotFound
+    }
+
     fn dispatch_io_lib_get_until(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
         if !(bytes_eq(f, b"get_until") && (args.len() == 3 || args.len() == 4)) {
             return BifResult::NotFound;
@@ -12810,6 +14178,42 @@ impl BeamVm {
     /// Executes a single BEAM instruction on process `pidx` (verbatim to `beam_emu.c`).
     fn step_process(&mut self, pidx: usize) {
         let pos = self.procs[pidx].pc;
+        if pos.mod_id == usize::MAX - 1 {
+            // Native resident server: drain mailbox, auto-reply `ok` to `$gen_call`, go back to Waiting.
+            let mut replies: Vec<(u64, Term)> = Vec::new();
+            while !self.procs[pidx].mailbox.messages.is_empty() {
+                let msg = self.procs[pidx].mailbox.messages.remove(0);
+                if let Term::Boxed(ti) = msg {
+                    if let Some(HeapObj::Tuple(es)) = self.procs[pidx].heap.get(ti) {
+                        if es.len() == 3 && arch_term_is_atom_name(&self.atoms, es[0], b"$gen_call") {
+                            if let Term::Boxed(fi) = es[1] {
+                                if let Some(HeapObj::Tuple(fes)) = self.procs[pidx].heap.get(fi) {
+                                    if fes.len() == 2 {
+                                        if let Term::Pid(fpid) = fes[0] {
+                                            replies.push((fpid, fes[1]));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut ri: usize = 0;
+            while ri < replies.len() {
+                let (fpid, tag) = replies[ri];
+                let mut rt: Vec<Term> = Vec::new();
+                rt.push(tag);
+                rt.push(Term::Atom(ATOM_OK));
+                let rmsg = self.procs[pidx].heap.alloc_tuple(rt);
+                self.send_msg_from(pidx, fpid, rmsg);
+                ri += 1;
+            }
+            self.procs[pidx].status = ProcStatus::Waiting;
+            self.procs[pidx].wait_deadline = None;
+            self.procs[pidx].wait_timeout_pc = None;
+            return;
+        }
         let op = match self.code.get_mod(pos.mod_id) {
             Some(bm) if pos.ip < bm.code.len() => bm.code[pos.ip].opcode,
             _ => {
@@ -14960,5 +16364,148 @@ fn push_native_exports_w4b(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"module_info", 0), (b"module_info", 1), (b"open", 2),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w4c(mod_bytes, exps);
     }
+}
+
+fn push_native_exports_w4c(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"logger_handler") {
+        let arr: [(&[u8], i64); 3] = [
+            (b"behaviour_info", 1), (b"module_info", 0), (b"module_info", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger_proxy") {
+        let arr: [(&[u8], i64); 12] = [
+            (b"child_spec", 0), (b"get_default_config", 0), (b"handle_info", 2),
+            (b"handle_load", 2), (b"init", 1), (b"log", 1), (b"module_info", 0),
+            (b"module_info", 1), (b"notify", 2), (b"restart", 0), (b"start_link", 0),
+            (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger_std_h") {
+        let arr: [(&[u8], i64); 16] = [
+            (b"adding_handler", 1), (b"changing_config", 3), (b"check_config", 4),
+            (b"config_changed", 3), (b"filesync", 1), (b"filesync", 3), (b"filter_config", 1),
+            (b"handle_info", 3), (b"init", 2), (b"log", 2), (b"module_info", 0),
+            (b"module_info", 1), (b"removing_handler", 1), (b"reset_state", 2),
+            (b"terminate", 3), (b"write", 4),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger_disk_log_h") {
+        let arr: [(&[u8], i64); 15] = [
+            (b"adding_handler", 1), (b"changing_config", 3), (b"check_config", 4),
+            (b"filesync", 1), (b"filesync", 3), (b"filter_config", 1),
+            (b"handle_info", 3), (b"init", 2), (b"log", 2), (b"module_info", 0),
+            (b"module_info", 1), (b"removing_handler", 1), (b"reset_state", 2),
+            (b"terminate", 3), (b"write", 4),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger_h_common") {
+        let arr: [(&[u8], i64); 18] = [
+            (b"adding_handler", 1), (b"changing_config", 3), (b"code_change", 3),
+            (b"error_notify", 1), (b"filesync", 2), (b"filter_config", 1),
+            (b"handle_call", 3), (b"handle_cast", 2), (b"handle_info", 2),
+            (b"handle_load", 2), (b"init", 1), (b"log", 2), (b"module_info", 0),
+            (b"module_info", 1), (b"notify", 2), (b"removing_handler", 1),
+            (b"reset_state", 1), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger_olp") {
+        let arr: [(&[u8], i64); 22] = [
+            (b"call", 2), (b"cast", 2), (b"code_change", 3), (b"get_default_opts", 0),
+            (b"get_opts", 1), (b"get_pid", 1), (b"get_ref", 0), (b"get_ref", 1),
+            (b"handle_call", 3), (b"handle_cast", 2), (b"handle_info", 2), (b"info", 1),
+            (b"init", 1), (b"load", 2), (b"module_info", 0), (b"module_info", 1),
+            (b"reset", 1), (b"restart", 1), (b"set_opts", 2), (b"start_link", 4),
+            (b"stop", 1), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger_server") {
+        let arr: [(&[u8], i64); 22] = [
+            (b"add_filter", 2), (b"add_handler", 3), (b"diff_maps", 2),
+            (b"do_internal_log", 4), (b"handle_call", 3), (b"handle_cast", 2),
+            (b"handle_info", 2), (b"init", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"remove_filter", 2), (b"remove_handler", 1), (b"set_config", 2),
+            (b"set_config", 3), (b"set_module_level", 2), (b"start_link", 0),
+            (b"terminate", 2), (b"unset_module_level", 0), (b"unset_module_level", 1),
+            (b"update_config", 2), (b"update_config", 3), (b"update_formatter_config", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"error_logger") {
+        let arr: [(&[u8], i64); 31] = [
+            (b"add_report_handler", 1), (b"add_report_handler", 2), (b"adding_handler", 1),
+            (b"delete_report_handler", 1), (b"error_info", 1), (b"error_msg", 1),
+            (b"error_msg", 2), (b"error_report", 1), (b"error_report", 2), (b"format", 2),
+            (b"get_format_depth", 0), (b"info_msg", 1), (b"info_msg", 2), (b"info_report", 1),
+            (b"info_report", 2), (b"limit_term", 1), (b"log", 2), (b"logfile", 1),
+            (b"module_info", 0), (b"module_info", 1), (b"removing_handler", 1), (b"start", 0),
+            (b"start_link", 0), (b"stop", 0), (b"tty", 1), (b"warning_map", 0),
+            (b"warning_msg", 1), (b"warning_msg", 2), (b"warning_report", 1),
+            (b"warning_report", 2), (b"which_report_handlers", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"logger") {
+        let arr: [(&[u8], i64); 79] = [
+            (b"add_default_metadata", 1), (b"add_handler", 3), (b"add_handler_filter", 3),
+            (b"add_handlers", 1), (b"add_primary_filter", 2), (b"alert", 1), (b"alert", 2),
+            (b"alert", 3), (b"allow", 2), (b"compare_levels", 2), (b"critical", 1),
+            (b"critical", 2), (b"critical", 3), (b"debug", 1), (b"debug", 2), (b"debug", 3),
+            (b"emergency", 1), (b"emergency", 2), (b"emergency", 3), (b"error", 1),
+            (b"error", 2), (b"error", 3), (b"filter_stacktrace", 2), (b"format_otp_report", 1),
+            (b"format_report", 1), (b"get_config", 0), (b"get_handler_config", 0),
+            (b"get_handler_config", 1), (b"get_handler_ids", 0), (b"get_module_level", 0),
+            (b"get_module_level", 1), (b"get_primary_config", 0), (b"get_process_metadata", 0),
+            (b"get_proxy_config", 0), (b"i", 0), (b"i", 1), (b"info", 1), (b"info", 2),
+            (b"info", 3), (b"internal_init_logger", 0), (b"internal_log", 2), (b"log", 2),
+            (b"log", 3), (b"log", 4), (b"macro_log", 3), (b"macro_log", 4), (b"macro_log", 5),
+            (b"module_info", 0), (b"module_info", 1), (b"notice", 1), (b"notice", 2),
+            (b"notice", 3), (b"reconfigure", 0), (b"remove_handler", 1),
+            (b"remove_handler_filter", 2), (b"remove_primary_filter", 1),
+            (b"set_application_level", 2), (b"set_handler_config", 2), (b"set_handler_config", 3),
+            (b"set_module_level", 2), (b"set_primary_config", 1), (b"set_primary_config", 2),
+            (b"set_process_metadata", 1), (b"set_proxy_config", 1), (b"timestamp", 0),
+            (b"unset_application_level", 1), (b"unset_module_level", 0),
+            (b"unset_module_level", 1), (b"unset_process_metadata", 0),
+            (b"update_formatter_config", 2), (b"update_formatter_config", 3),
+            (b"update_handler_config", 2), (b"update_handler_config", 3),
+            (b"update_primary_config", 1), (b"update_process_metadata", 1),
+            (b"update_proxy_config", 1), (b"warning", 1), (b"warning", 2), (b"warning", 3),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    }
+}
+
+fn is_native_builtin_module(mb: &[u8]) -> bool {
+    let mods: [&[u8]; 125] = [
+        b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
+        b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
+        b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
+        b"math", b"base64", b"proplists", b"ordsets", b"orddict", b"queue", b"sets",
+        b"maps", b"binary", b"erl_posix_msg", b"lists", b"dict", b"gb_sets", b"gb_trees",
+        b"random", b"calendar", b"filename", b"erl_anno", b"erl_bits", b"erl_abstract_code",
+        b"array", b"json", b"uri_string", b"erl_signal_handler", b"error_handler",
+        b"standard_error", b"digraph", b"digraph_utils", b"rand", b"filelib", b"erl_internal",
+        b"erl_reply", b"timer", b"unicode", b"unicode_util", b"string", b"graph", b"io_ansi",
+        b"erl_features", b"otp_internal", b"logger_filters", b"prim_tty_sighandler", b"auth",
+        b"kernel_refc", b"seq_trace", b"trace", b"inet_parse", b"erl_error", b"erl_erts_errors",
+        b"erl_kernel_errors", b"erl_stdlib_errors", b"inet_dns", b"inet_dns_tsig", b"io_lib",
+        b"io_lib_format", b"io_lib_pretty", b"io_lib_fread", b"ets", b"argparse", b"file_sorter",
+        b"pool", b"sofs", b"beam_lib", b"zip", b"erl_tar", b"man_docs", b"inet_res",
+        b"erts_debug", b"erl_debugger", b"code", b"code_server", b"wrap_log_reader",
+        b"logger_config", b"logger_formatter", b"logger_simple_h", b"logger_sup", b"dets_sup",
+        b"disk_log_sup", b"kernel", b"kernel_config", b"erl_distribution",
+        b"logger_handler_watcher", b"error_logger_file_h", b"error_logger_tty_h", b"log_mf_h",
+        b"shell_docs_markdown", b"edlin_key", b"edlin_context", b"edlin_type_suggestion",
+        b"group_history", b"inet_config", b"inet_hosts", b"global_search",
+        b"application_starter", b"logger_backend", b"raw_file_io", b"logger_handler",
+        b"logger_proxy", b"logger_olp", b"logger_h_common", b"logger_std_h",
+        b"logger_disk_log_h", b"logger_server", b"logger", b"error_logger", b"crypto",
+    ];
+    let mut i: usize = 0;
+    while i < mods.len() {
+        if bytes_eq(mb, mods[i]) { return true; }
+        i += 1;
+    }
+    false
 }

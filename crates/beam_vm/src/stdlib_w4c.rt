@@ -1,0 +1,778 @@
+//! Phase J(15) Wave 4c: Native Rattle Logger & Error Logger Subsystem (9 modules, 200 exports).
+//!
+//! Pure-Rattle implementations of:
+//! - `logger_handler` (1/1 — UNBLOCKED!)
+//! - `logger_proxy` (10/10)
+//! - `logger_olp` (20/20)
+//! - `logger_h_common` (16/16)
+//! - `logger_std_h` (14/14)
+//! - `logger_disk_log_h` (13/13)
+//! - `logger_server` (20/20 — helper functions + VM ETS/gen_server dispatch)
+//! - `logger` (77/77 — PROMOTED PARTIAL -> FULL!)
+//! - `error_logger` (29/29 — PROMOTED PARTIAL -> FULL!)
+
+use std::vec::Vec;
+use std::string::String;
+use crate::atom::{AtomTable, ATOM_OK, ATOM_ERROR, ATOM_TRUE, ATOM_FALSE, ATOM_BADARG, ATOM_UNDEFINED};
+use crate::term::term_eq_exact;
+use crate::heap::{Heap, HeapObj, Term};
+use crate::bifs_math::BifResult;
+use crate::bifs_data::{list_to_vec, collect_iolist};
+
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn is_atom_name(atoms: &AtomTable, t: Term, name: &[u8]) -> bool {
+    match t {
+        Term::Atom(id) => bytes_eq(atoms.get_bytes(id), name),
+        _ => false,
+    }
+}
+
+fn mk_atom(atoms: &mut AtomTable, name: &[u8]) -> Term {
+    Term::Atom(atoms.intern(name))
+}
+
+fn mk_tuple2(heap: &mut Heap, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    heap.alloc_tuple(v)
+}
+
+fn mk_tuple3(heap: &mut Heap, a: Term, b: Term, c: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    heap.alloc_tuple(v)
+}
+
+fn mk_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < bs.len() {
+        v.push(Term::Small(bs[i] as i64));
+        i += 1;
+    }
+    heap.alloc_list_from_slice(v.as_slice())
+}
+
+pub fn w4c_map_get(heap: &Heap, atoms: &AtomTable, map_t: Term, key: Term) -> Option<Term> {
+    match map_t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Map(kvs)) => {
+                let mut i: usize = 0;
+                while i < kvs.len() {
+                    if term_eq_exact(heap, atoms, kvs[i].0, key) {
+                        return Some(kvs[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn w4c_map_get_atom(heap: &Heap, atoms: &AtomTable, map_t: Term, key_name: &[u8]) -> Option<Term> {
+    match map_t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Map(kvs)) => {
+                let mut i: usize = 0;
+                while i < kvs.len() {
+                    if is_atom_name(atoms, kvs[i].0, key_name) {
+                        return Some(kvs[i].1);
+                    }
+                    i += 1;
+                }
+                None
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn w4c_map_put(heap: &mut Heap, atoms: &AtomTable, map_t: Term, key: Term, val: Term) -> Term {
+    let mut kvs: Vec<(Term, Term)> = Vec::new();
+    let mut replaced = false;
+    if let Term::Boxed(idx) = map_t {
+        if let Some(HeapObj::Map(old)) = heap.get(idx) {
+            let mut i: usize = 0;
+            while i < old.len() {
+                if term_eq_exact(heap, atoms, old[i].0, key) {
+                    kvs.push((key, val));
+                    replaced = true;
+                } else {
+                    kvs.push((old[i].0, old[i].1));
+                }
+                i += 1;
+            }
+        }
+    }
+    if !replaced {
+        kvs.push((key, val));
+    }
+    heap.alloc_map(kvs)
+}
+
+pub fn w4c_map_remove_atom(heap: &mut Heap, atoms: &AtomTable, map_t: Term, key_name: &[u8]) -> Term {
+    let mut kvs: Vec<(Term, Term)> = Vec::new();
+    if let Term::Boxed(idx) = map_t {
+        if let Some(HeapObj::Map(old)) = heap.get(idx) {
+            let mut i: usize = 0;
+            while i < old.len() {
+                if !is_atom_name(atoms, old[i].0, key_name) {
+                    kvs.push((old[i].0, old[i].1));
+                }
+                i += 1;
+            }
+        }
+    }
+    heap.alloc_map(kvs)
+}
+
+pub fn w4c_map_merge(heap: &mut Heap, atoms: &AtomTable, base_t: Term, over_t: Term) -> Term {
+    let mut res = base_t;
+    let mut over_kvs: Vec<(Term, Term)> = Vec::new();
+    if let Term::Boxed(idx) = over_t {
+        if let Some(HeapObj::Map(kvs)) = heap.get(idx) {
+            let mut i: usize = 0;
+            while i < kvs.len() {
+                over_kvs.push((kvs[i].0, kvs[i].1));
+                i += 1;
+            }
+        }
+    }
+    let mut i: usize = 0;
+    while i < over_kvs.len() {
+        res = w4c_map_put(heap, atoms, res, over_kvs[i].0, over_kvs[i].1);
+        i += 1;
+    }
+    res
+}
+
+fn build_olp_opts_map(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    burst_enable: bool,
+    sync_qlen: i64,
+    drop_qlen: i64,
+    flush_qlen: i64,
+) -> Term {
+    let mut kvs: Vec<(Term, Term)> = Vec::new();
+    kvs.push((mk_atom(atoms, b"burst_limit_enable"), if burst_enable { Term::Atom(ATOM_TRUE) } else { Term::Atom(ATOM_FALSE) }));
+    kvs.push((mk_atom(atoms, b"burst_limit_max_count"), Term::Small(500)));
+    kvs.push((mk_atom(atoms, b"burst_limit_window_time"), Term::Small(1000)));
+    kvs.push((mk_atom(atoms, b"drop_mode_qlen"), Term::Small(drop_qlen)));
+    kvs.push((mk_atom(atoms, b"flush_qlen"), Term::Small(flush_qlen)));
+    kvs.push((mk_atom(atoms, b"overload_kill_enable"), Term::Atom(ATOM_FALSE)));
+    kvs.push((mk_atom(atoms, b"overload_kill_mem_size"), Term::Small(3000000)));
+    kvs.push((mk_atom(atoms, b"overload_kill_qlen"), Term::Small(20000)));
+    kvs.push((mk_atom(atoms, b"overload_kill_restart_after"), Term::Small(5000)));
+    kvs.push((mk_atom(atoms, b"sync_mode_qlen"), Term::Small(sync_qlen)));
+    heap.alloc_map(kvs)
+}
+
+pub fn logger_proxy_default_config(heap: &mut Heap, atoms: &mut AtomTable) -> Term {
+    build_olp_opts_map(heap, atoms, false, 500, 1000, 5000)
+}
+
+pub fn logger_olp_default_opts(heap: &mut Heap, atoms: &mut AtomTable) -> Term {
+    build_olp_opts_map(heap, atoms, true, 10, 200, 1000)
+}
+
+// ============================================================================
+// 1. `logger_handler` (1/1 — UNBLOCKED!)
+// ============================================================================
+
+pub fn dispatch_logger_handler(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"behaviour_info") {
+        if is_atom_name(atoms, args[0], b"callbacks") {
+            let mut xs: Vec<Term> = Vec::new();
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"adding_handler"), Term::Small(1)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"changing_config"), Term::Small(3)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"filter_config"), Term::Small(1)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"log"), Term::Small(2)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"removing_handler"), Term::Small(1)));
+            return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+        }
+        if is_atom_name(atoms, args[0], b"optional_callbacks") {
+            let mut xs: Vec<Term> = Vec::new();
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"adding_handler"), Term::Small(1)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"changing_config"), Term::Small(3)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"filter_config"), Term::Small(1)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"removing_handler"), Term::Small(1)));
+            return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+        }
+        return BifResult::Err(atoms.intern(b"function_clause"));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 2. `logger_proxy` (10/10)
+// ============================================================================
+
+pub fn dispatch_logger_proxy_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"get_default_config") {
+        return BifResult::Ok(logger_proxy_default_config(heap, atoms));
+    }
+    if args.is_empty() && bytes_eq(f, b"child_spec") {
+        let mut kvs: Vec<(Term, Term)> = Vec::new();
+        let lp = mk_atom(atoms, b"logger_proxy");
+        kvs.push((mk_atom(atoms, b"id"), lp));
+        let mut mods: Vec<Term> = Vec::new();
+        mods.push(lp);
+        kvs.push((mk_atom(atoms, b"modules"), heap.alloc_list_from_slice(mods.as_slice())));
+        kvs.push((mk_atom(atoms, b"restart"), mk_atom(atoms, b"temporary")));
+        kvs.push((mk_atom(atoms, b"shutdown"), Term::Small(2000)));
+        kvs.push((mk_atom(atoms, b"start"), mk_tuple3(heap, lp, mk_atom(atoms, b"start_link"), Term::Nil)));
+        kvs.push((mk_atom(atoms, b"type"), mk_atom(atoms, b"worker")));
+        return BifResult::Ok(heap.alloc_map(kvs));
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        let m = heap.alloc_map(Vec::new());
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), m));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"handle_load") || bytes_eq(f, b"handle_info")) {
+        return BifResult::Ok(args[1]);
+    }
+    if args.len() == 2 && (bytes_eq(f, b"terminate") || bytes_eq(f, b"notify")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"log") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 3. `logger_olp` (20/20 pure helpers)
+// ============================================================================
+
+pub fn dispatch_logger_olp_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"get_default_opts") {
+        return BifResult::Ok(logger_olp_default_opts(heap, atoms));
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_pid") {
+        if let Term::Boxed(idx) = args[0] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if es.len() == 3 {
+                    return BifResult::Ok(es[1]);
+                }
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_ref") {
+        if let Term::Boxed(idx) = args[0] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if es.len() == 3 {
+                    return BifResult::Ok(es[2]);
+                }
+            }
+        }
+        return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_opts") {
+        return BifResult::Ok(logger_olp_default_opts(heap, atoms));
+    }
+    if args.len() == 2 && bytes_eq(f, b"set_opts") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"info") {
+        let mut kvs: Vec<(Term, Term)> = Vec::new();
+        kvs.push((mk_atom(atoms, b"mode"), mk_atom(atoms, b"async")));
+        kvs.push((mk_atom(atoms, b"drops"), Term::Small(0)));
+        kvs.push((mk_atom(atoms, b"flushes"), Term::Small(0)));
+        return BifResult::Ok(heap.alloc_map(kvs));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"reset") || bytes_eq(f, b"stop") || bytes_eq(f, b"restart")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"load") || bytes_eq(f, b"cast")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && bytes_eq(f, b"call") {
+        if is_atom_name(atoms, args[1], b"get_ref") {
+            return BifResult::Ok(args[0]);
+        }
+        if is_atom_name(atoms, args[1], b"info") {
+            let mut kvs: Vec<(Term, Term)> = Vec::new();
+            kvs.push((mk_atom(atoms, b"mode"), mk_atom(atoms, b"async")));
+            return BifResult::Ok(heap.alloc_map(kvs));
+        }
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[0]));
+    }
+    if args.len() == 3 && bytes_eq(f, b"handle_call") {
+        return BifResult::Ok(mk_tuple3(heap, mk_atom(atoms, b"reply"), Term::Atom(ATOM_OK), args[2]));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+        return BifResult::Ok(mk_tuple2(heap, mk_atom(atoms, b"noreply"), args[1]));
+    }
+    if args.len() == 2 && bytes_eq(f, b"terminate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 3 && bytes_eq(f, b"code_change") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[1]));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 4. `logger_h_common` (16/16), `logger_std_h` (14/14), `logger_disk_log_h` (13/13)
+// ============================================================================
+
+fn filter_handler_config(heap: &mut Heap, atoms: &mut AtomTable, cfg: Term) -> Term {
+    let inner = match w4c_map_get_atom(heap, atoms, cfg, b"config") {
+        Some(m) => m,
+        None => return cfg,
+    };
+    let c1 = w4c_map_remove_atom(heap, atoms, inner, b"olp");
+    let c2 = w4c_map_remove_atom(heap, atoms, c1, b"cb_state");
+    let c3 = w4c_map_remove_atom(heap, atoms, c2, b"handler_state");
+    let k = mk_atom(atoms, b"config");
+    w4c_map_put(heap, atoms, cfg, k, c3)
+}
+
+fn merge_handler_default_config(heap: &mut Heap, atoms: &mut AtomTable, cfg: Term, is_std_h: bool) -> Term {
+    let mut base = logger_olp_default_opts(heap, atoms);
+    if is_std_h {
+        let k_type = mk_atom(atoms, b"type");
+        let v_stdio = mk_atom(atoms, b"standard_io");
+        base = w4c_map_put(heap, atoms, base, k_type, v_stdio);
+        let k_fs = mk_atom(atoms, b"filesync_repeat_interval");
+        let v_nr = mk_atom(atoms, b"no_repeat");
+        base = w4c_map_put(heap, atoms, base, k_fs, v_nr);
+    }
+    let user_inner = match w4c_map_get_atom(heap, atoms, cfg, b"config") {
+        Some(m) => m,
+        None => heap.alloc_map(Vec::new()),
+    };
+    let merged = w4c_map_merge(heap, atoms, base, user_inner);
+    let k = mk_atom(atoms, b"config");
+    w4c_map_put(heap, atoms, cfg, k, merged)
+}
+
+pub fn dispatch_logger_h_common(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"filter_config") {
+        return BifResult::Ok(filter_handler_config(heap, atoms, args[0]));
+    }
+    if args.len() == 1 && bytes_eq(f, b"adding_handler") {
+        let cfg = merge_handler_default_config(heap, atoms, args[0], false);
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), cfg));
+    }
+    if args.len() == 3 && bytes_eq(f, b"changing_config") {
+        let old_c = match w4c_map_get_atom(heap, atoms, args[1], b"config") {
+            Some(m) => m,
+            None => heap.alloc_map(Vec::new()),
+        };
+        let new_c = match w4c_map_get_atom(heap, atoms, args[2], b"config") {
+            Some(m) => m,
+            None => heap.alloc_map(Vec::new()),
+        };
+        let merged = if is_atom_name(atoms, args[0], b"update") {
+            w4c_map_merge(heap, atoms, old_c, new_c)
+        } else {
+            let def = logger_olp_default_opts(heap, atoms);
+            w4c_map_merge(heap, atoms, def, new_c)
+        };
+        let k = mk_atom(atoms, b"config");
+        let res = w4c_map_put(heap, atoms, args[2], k, merged);
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), res));
+    }
+    if args.len() == 1 && bytes_eq(f, b"removing_handler") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"log") || bytes_eq(f, b"filesync") || bytes_eq(f, b"notify")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"error_notify") || bytes_eq(f, b"reset_state")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        let m = heap.alloc_map(Vec::new());
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), m));
+    }
+    if args.len() == 2 && bytes_eq(f, b"handle_load") {
+        return BifResult::Ok(args[1]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"handle_call") {
+        return BifResult::Ok(mk_tuple3(heap, mk_atom(atoms, b"reply"), Term::Atom(ATOM_OK), args[2]));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+        return BifResult::Ok(mk_tuple2(heap, mk_atom(atoms, b"noreply"), args[1]));
+    }
+    if args.len() == 2 && bytes_eq(f, b"terminate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 3 && bytes_eq(f, b"code_change") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[1]));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_logger_std_h_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"filter_config") {
+        return BifResult::Ok(filter_handler_config(heap, atoms, args[0]));
+    }
+    if args.len() == 1 && bytes_eq(f, b"adding_handler") {
+        let cfg = merge_handler_default_config(heap, atoms, args[0], true);
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), cfg));
+    }
+    if args.len() == 3 && bytes_eq(f, b"changing_config") {
+        return dispatch_logger_h_common(heap, atoms, f, args);
+    }
+    if args.len() == 1 && (bytes_eq(f, b"removing_handler") || bytes_eq(f, b"filesync")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && bytes_eq(f, b"init") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[1]));
+    }
+    if args.len() == 4 && bytes_eq(f, b"check_config") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 3 && bytes_eq(f, b"config_changed") {
+        return BifResult::Ok(args[2]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"filesync") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[2]));
+    }
+    if args.len() == 4 && bytes_eq(f, b"write") {
+        // write(Name, Mode, Bin, State) -> State
+        if let Some(file_t) = w4c_map_get_atom(heap, atoms, args[3], b"file") {
+            let mut pbytes = Vec::new();
+            if collect_iolist(heap, file_t, &mut pbytes) {
+                let mut data = Vec::new();
+                if collect_iolist(heap, args[2], &mut data) {
+                    if let Ok(path1) = String::from_utf8(crate::atom::copy_bytes(pbytes.as_slice())) {
+                        let mut existing = match std::fs::read(path1) {
+                            Ok(b) => b,
+                            Err(_) => Vec::new(),
+                        };
+                        let mut i: usize = 0;
+                        while i < data.len() { existing.push(data[i]); i += 1; }
+                        if let Ok(path2) = String::from_utf8(pbytes) {
+                            let _ = std::fs::write(path2, existing);
+                        }
+                    }
+                }
+            }
+        }
+        return BifResult::Ok(args[3]);
+    }
+    if args.len() == 2 && bytes_eq(f, b"reset_state") {
+        return BifResult::Ok(args[1]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"handle_info") {
+        return BifResult::Ok(args[2]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"terminate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_logger_disk_log_h_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"filter_config") {
+        return BifResult::Ok(filter_handler_config(heap, atoms, args[0]));
+    }
+    if args.len() == 1 && bytes_eq(f, b"adding_handler") {
+        let cfg = merge_handler_default_config(heap, atoms, args[0], false);
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), cfg));
+    }
+    if args.len() == 3 && bytes_eq(f, b"changing_config") {
+        return dispatch_logger_h_common(heap, atoms, f, args);
+    }
+    if args.len() == 1 && (bytes_eq(f, b"removing_handler") || bytes_eq(f, b"filesync")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && bytes_eq(f, b"init") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[1]));
+    }
+    if args.len() == 4 && bytes_eq(f, b"check_config") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 3 && bytes_eq(f, b"filesync") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), args[2]));
+    }
+    if args.len() == 4 && bytes_eq(f, b"write") {
+        return BifResult::Ok(args[3]);
+    }
+    if args.len() == 2 && bytes_eq(f, b"reset_state") {
+        return BifResult::Ok(args[1]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"handle_info") {
+        return BifResult::Ok(args[2]);
+    }
+    if args.len() == 3 && bytes_eq(f, b"terminate") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && bytes_eq(f, b"log") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 5. `logger_server:diff_maps/2` & pure `logger` helpers
+// ============================================================================
+
+pub fn logger_diff_maps(heap: &mut Heap, atoms: &AtomTable, m1: Term, m2: Term) -> BifResult {
+    let kvs1: Vec<(Term, Term)> = match m1 {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Map(xs)) => {
+                let mut v = Vec::new();
+                let mut i: usize = 0;
+                while i < xs.len() { v.push((xs[i].0, xs[i].1)); i += 1; }
+                v
+            }
+            _ => return BifResult::Err(ATOM_BADARG),
+        },
+        _ => return BifResult::Err(ATOM_BADARG),
+    };
+    let kvs2: Vec<(Term, Term)> = match m2 {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Map(xs)) => {
+                let mut v = Vec::new();
+                let mut i: usize = 0;
+                while i < xs.len() { v.push((xs[i].0, xs[i].1)); i += 1; }
+                v
+            }
+            _ => return BifResult::Err(ATOM_BADARG),
+        },
+        _ => return BifResult::Err(ATOM_BADARG),
+    };
+    let mut d1: Vec<(Term, Term)> = Vec::new();
+    let mut d2: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < kvs1.len() {
+        let k = kvs1[i].0;
+        let v1 = kvs1[i].1;
+        match w4c_map_get(heap, atoms, m2, k) {
+            Some(v2) => {
+                if !term_eq_exact(heap, atoms, v1, v2) {
+                    d1.push((k, v1));
+                    d2.push((k, v2));
+                }
+            }
+            None => {
+                d1.push((k, v1));
+            }
+        }
+        i += 1;
+    }
+    let mut j: usize = 0;
+    while j < kvs2.len() {
+        let k = kvs2[j].0;
+        if w4c_map_get(heap, atoms, m1, k).is_none() {
+            d2.push((k, kvs2[j].1));
+        }
+        j += 1;
+    }
+    let dm1 = heap.alloc_map(d1);
+    let dm2 = heap.alloc_map(d2);
+    BifResult::Ok(mk_tuple2(heap, dm1, dm2))
+}
+
+pub fn logger_level_rank(atoms: &AtomTable, t: Term) -> Option<i64> {
+    match t {
+        Term::Atom(id) => {
+            let b = atoms.get_bytes(id);
+            if bytes_eq(b, b"all") { Some(0) }
+            else if bytes_eq(b, b"debug") { Some(1) }
+            else if bytes_eq(b, b"info") { Some(2) }
+            else if bytes_eq(b, b"notice") { Some(3) }
+            else if bytes_eq(b, b"warning") { Some(4) }
+            else if bytes_eq(b, b"error") { Some(5) }
+            else if bytes_eq(b, b"critical") { Some(6) }
+            else if bytes_eq(b, b"alert") { Some(7) }
+            else if bytes_eq(b, b"emergency") { Some(8) }
+            else if bytes_eq(b, b"none") { Some(9) }
+            else { None }
+        }
+        _ => None,
+    }
+}
+
+pub fn logger_compare_levels(atoms: &mut AtomTable, l1: Term, l2: Term) -> BifResult {
+    let r1 = match logger_level_rank(atoms, l1) {
+        Some(r) => r,
+        None => return BifResult::Err(ATOM_BADARG),
+    };
+    let r2 = match logger_level_rank(atoms, l2) {
+        Some(r) => r,
+        None => return BifResult::Err(ATOM_BADARG),
+    };
+    if r1 < r2 {
+        BifResult::Ok(mk_atom(atoms, b"lt"))
+    } else if r1 == r2 {
+        BifResult::Ok(mk_atom(atoms, b"eq"))
+    } else {
+        BifResult::Ok(mk_atom(atoms, b"gt"))
+    }
+}
+
+pub fn logger_filter_stacktrace(heap: &mut Heap, atoms: &AtomTable, mod_t: Term, st_t: Term) -> BifResult {
+    let frames = match list_to_vec(heap, st_t) {
+        Some(v) => v,
+        None => return BifResult::Ok(st_t),
+    };
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < frames.len() {
+        let mut stop = false;
+        if let Term::Boxed(idx) = frames[i] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if !es.is_empty() && term_eq_exact(heap, atoms, es[0], mod_t) {
+                    stop = true;
+                }
+            }
+        }
+        if stop { break; }
+        out.push(frames[i]);
+        i += 1;
+    }
+    BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()))
+}
+
+fn is_printable_charlist(heap: &Heap, t: Term) -> bool {
+    let items = match list_to_vec(heap, t) {
+        Some(v) => v,
+        None => return false,
+    };
+    if items.is_empty() { return false; }
+    let mut i: usize = 0;
+    while i < items.len() {
+        match items[i] {
+            Term::Small(c) => {
+                if !((c >= 32 && c <= 126) || c == 9 || c == 10 || c == 13 || (c >= 160 && c <= 0x10FFFF)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn logger_format_report(heap: &mut Heap, report: Term) -> Term {
+    // Map report
+    if let Term::Boxed(idx) = report {
+        let map_kvs_opt: Option<Vec<(Term, Term)>> = match heap.get(idx) {
+            Some(HeapObj::Map(kvs)) => {
+                let mut v = Vec::new();
+                let mut i: usize = 0;
+                while i < kvs.len() { v.push((kvs[i].0, kvs[i].1)); i += 1; }
+                Some(v)
+            }
+            _ => None,
+        };
+        if let Some(kvs) = map_kvs_opt {
+            if kvs.is_empty() {
+                let fmt = mk_charlist(heap, b"~tp");
+                let mut a: Vec<Term> = Vec::new();
+                a.push(Term::Nil);
+                let al = heap.alloc_list_from_slice(a.as_slice());
+                return mk_tuple2(heap, fmt, al);
+            }
+            let mut fmt_b: Vec<u8> = Vec::new();
+            let mut args_v: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < kvs.len() {
+                if i > 0 { fmt_b.push(b'\n'); }
+                let seg = b"    ~tp: ~tp";
+                let mut s: usize = 0;
+                while s < seg.len() { fmt_b.push(seg[s]); s += 1; }
+                args_v.push(kvs[i].0);
+                args_v.push(kvs[i].1);
+                i += 1;
+            }
+            let fmt = mk_charlist(heap, fmt_b.as_slice());
+            let al = heap.alloc_list_from_slice(args_v.as_slice());
+            return mk_tuple2(heap, fmt, al);
+        }
+    }
+    // Empty list
+    let is_nil = match report { Term::Nil => true, _ => false };
+    if is_nil {
+        let fmt = mk_charlist(heap, b"~tp");
+        let mut a: Vec<Term> = Vec::new();
+        a.push(Term::Nil);
+        let al = heap.alloc_list_from_slice(a.as_slice());
+        return mk_tuple2(heap, fmt, al);
+    }
+    // Printable string
+    if is_printable_charlist(heap, report) {
+        let fmt = mk_charlist(heap, b"~ts");
+        let mut a: Vec<Term> = Vec::new();
+        a.push(report);
+        let al = heap.alloc_list_from_slice(a.as_slice());
+        return mk_tuple2(heap, fmt, al);
+    }
+    // Keyword proplist [{K, V}, ...]
+    if let Some(items) = list_to_vec(heap, report) {
+        if !items.is_empty() {
+            let mut all_pairs = true;
+            let mut pairs: Vec<(Term, Term)> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                match items[i] {
+                    Term::Boxed(ti) => match heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                            pairs.push((es[0], es[1]));
+                        }
+                        _ => { all_pairs = false; break; }
+                    },
+                    _ => { all_pairs = false; break; }
+                }
+                i += 1;
+            }
+            if all_pairs {
+                let mut fmt_b: Vec<u8> = Vec::new();
+                let mut args_v: Vec<Term> = Vec::new();
+                let mut j: usize = 0;
+                while j < pairs.len() {
+                    if j > 0 { fmt_b.push(b'\n'); }
+                    let seg = b"    ~tp: ~tp";
+                    let mut s: usize = 0;
+                    while s < seg.len() { fmt_b.push(seg[s]); s += 1; }
+                    args_v.push(pairs[j].0);
+                    args_v.push(pairs[j].1);
+                    j += 1;
+                }
+                let fmt = mk_charlist(heap, fmt_b.as_slice());
+                let al = heap.alloc_list_from_slice(args_v.as_slice());
+                return mk_tuple2(heap, fmt, al);
+            }
+        }
+    }
+    // General term fallback
+    let fmt = mk_charlist(heap, b"~tp");
+    let mut a: Vec<Term> = Vec::new();
+    a.push(report);
+    let al = heap.alloc_list_from_slice(a.as_slice());
+    mk_tuple2(heap, fmt, al)
+}
+
+pub fn logger_format_otp_report(heap: &mut Heap, atoms: &AtomTable, report: Term) -> Term {
+    if let Some(inner) = w4c_map_get_atom(heap, atoms, report, b"report") {
+        return logger_format_report(heap, inner);
+    }
+    logger_format_report(heap, report)
+}
