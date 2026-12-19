@@ -157,6 +157,7 @@ use crate::stdlib_w5c2::{
     unwrap_socket_ref, wrap_socket_handle,
 };
 use crate::beh_w5d1::{dispatch_wave5d1_vm, step_native_beh};
+use crate::beh_w5d2::{dispatch_wave5d2_vm, push_native_exports_w5d2};
 use crate::stdlib_w5d1::push_native_exports_w5d1;
 use crate::stdlib_w5e::{
     dispatch_edlin_expand_pure, dispatch_edlin_pure, dispatch_group_pure,
@@ -782,7 +783,7 @@ impl BeamVm {
         }
     }
 
-    fn pump_dist_events(&mut self) -> bool {
+    pub fn pump_dist_events(&mut self) -> bool {
         if !self.dist_tcp.active {
             return false;
         }
@@ -989,7 +990,7 @@ impl BeamVm {
         woke
     }
 
-    fn fire_ready_timers(&mut self) -> bool {
+    pub fn fire_ready_timers(&mut self) -> bool {
         let mut fired = false;
         let mut i: usize = 0;
         while i < self.timers.len() {
@@ -2202,6 +2203,8 @@ impl BeamVm {
         match w5e_r { BifResult::NotFound => {} other => return other }
         let w5d1_r = dispatch_wave5d1_vm(self, pidx, m, f, args);
         match w5d1_r { BifResult::NotFound => {} other => return other }
+        let w5d2_r = dispatch_wave5d2_vm(self, pidx, m, f, args);
+        match w5d2_r { BifResult::NotFound => {} other => return other }
         if bytes_eq(m, b"prim_net") {
             let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -20404,7 +20407,7 @@ impl BeamVm {
     }
 
     /// Executes a single BEAM instruction on process `pidx` (verbatim to `beam_emu.c`).
-    fn step_process(&mut self, pidx: usize) {
+    pub fn step_process(&mut self, pidx: usize) {
         let pos = self.procs[pidx].pc;
         if pos.mod_id == usize::MAX - 1 {
             if pos.ip >= 10 {
@@ -23514,12 +23517,13 @@ fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
     } else {
         push_native_exports_w5d1(mod_bytes, exps);
+        push_native_exports_w5d2(mod_bytes, exps);
     }
 }
 
 
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 184] = [
+    let mods: [&[u8]; 187] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -23556,6 +23560,7 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"erl_epmd", b"dist_ac", b"dist_util", b"net_adm", b"net_kernel",
         b"edlin_expand", b"edlin", b"group", b"shell_docs", b"shell", b"c", b"shell_default",
         b"proc_lib", b"sys", b"gen", b"gen_server", b"gen_event", b"gen_fsm",
+        b"supervisor", b"supervisor_bridge", b"gen_statem",
         b"crypto",
     ];
     let mut i: usize = 0;

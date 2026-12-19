@@ -9,6 +9,7 @@
 
 mod atom;
 mod beh_w5d1;
+mod beh_w5d2;
 mod bifs_data;
 mod bifs_extra;
 mod bifs_math;
