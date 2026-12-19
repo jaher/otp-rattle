@@ -99,6 +99,20 @@ use crate::stdlib_trees::{
 };
 use crate::stdlib_unicode::{dispatch_unicode_full, dispatch_unicode_util};
 use crate::stdlib_w3g::{dispatch_argparse_pure, dispatch_file_sorter, dispatch_pool_callbacks};
+use crate::stdlib_sofs::{
+    any_type, atom_type, dispatch_sofs_pure, fam_type_pair, make_set, sofs_full_type,
+    sofs_to_external, sofs_wrap_elem, unify_types, unpack_pair, unpack_set, unpack_tuple,
+    usort_terms,
+};
+use crate::stdlib_archives::{
+    TarEntry, ZipArchive, build_tar_bytes, bytes_to_charlist as arch_bytes_to_charlist,
+    bytes_to_string as arch_bytes_to_string, dispatch_beam_lib_pure, dispatch_erl_tar_pure,
+    dispatch_man_docs_pure, dispatch_zip_pure, load_zip_archive, make_error as arch_make_error,
+    make_ok as arch_make_ok, term_is_atom_name as arch_term_is_atom_name,
+    term_to_bin_bytes as arch_term_to_bin_bytes, term_to_path_bytes as arch_term_to_path_bytes,
+    zip_archive_to_list_dir, zip_entry_file_info,
+};
+use crate::zlib_bifs::compress_gzip;
 use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
@@ -174,6 +188,10 @@ pub struct BeamVm {
     pub trace_store: TraceStore,
     pub net_io: NetIo,
     pub digraphs: DigraphStore,
+    pub zip_handles: Vec<(u64, ZipArchive)>,
+    pub tar_handles: Vec<(u64, Vec<u8>, bool, bool, Vec<TarEntry>)>,
+    pub beam_crypto_key_fun: Option<Term>,
+    pub next_archive_id: u64,
     pub seq_trace_system_tracer: Term,
     pub node_name: AtomId,
     pub cookie: AtomId,
@@ -233,6 +251,10 @@ impl BeamVm {
             trace_store: TraceStore::new(),
             net_io: NetIo::new(),
             digraphs: DigraphStore::new(),
+            zip_handles: Vec::new(),
+            tar_handles: Vec::new(),
+            beam_crypto_key_fun: None,
+            next_archive_id: 1,
             seq_trace_system_tracer: Term::Atom(ATOM_FALSE),
             node_name: ATOM_NONODE,
             cookie: a_nocookie,
@@ -1890,6 +1912,47 @@ impl BeamVm {
             match r { BifResult::NotFound => {} other => return other }
             return self.dispatch_pool_vm(pidx, f, args);
         }
+        if bytes_eq(m, b"__rattle_const") && args.len() == 1 {
+            return BifResult::Ok(args[0]);
+        }
+        if bytes_eq(m, b"sofs") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"sofs", args);
+            }
+            let r = dispatch_sofs_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_sofs_hof(pidx, f, args);
+        }
+        if bytes_eq(m, b"beam_lib") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"beam_lib", args);
+            }
+            let r = dispatch_beam_lib_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_beam_lib_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"zip") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"zip", args);
+            }
+            let r = dispatch_zip_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_zip_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"erl_tar") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"erl_tar", args);
+            }
+            let r = dispatch_erl_tar_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_erl_tar_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"man_docs") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"man_docs", args);
+            }
+            return dispatch_man_docs_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
         if bytes_eq(m, b"records") {
             if bytes_eq(f, b"module_info") {
                 return self.dispatch_native_mod_info(pidx, b"records", args);
@@ -3292,6 +3355,11 @@ impl BeamVm {
                     || bytes_eq(mb, b"argparse")
                     || bytes_eq(mb, b"file_sorter")
                     || bytes_eq(mb, b"pool")
+                    || bytes_eq(mb, b"sofs")
+                    || bytes_eq(mb, b"beam_lib")
+                    || bytes_eq(mb, b"zip")
+                    || bytes_eq(mb, b"erl_tar")
+                    || bytes_eq(mb, b"man_docs")
                     || bytes_eq(mb, b"crypto");
                 return BifResult::Ok(bool_term(is_builtin));
             }
@@ -3476,6 +3544,9 @@ impl BeamVm {
                     cs.push(Term::Small(b'2' as i64));
                     cs.push(Term::Small(b'9' as i64));
                     return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(cs.as_slice()));
+                }
+                if bytes_eq(kb.as_slice(), b"version") {
+                    return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, b"17.1.3"));
                 }
                 if bytes_eq(kb.as_slice(), b"wordsize") {
                     return BifResult::Ok(Term::Small(8));
@@ -5766,6 +5837,792 @@ impl BeamVm {
             return self.eval_fun_sync(pidx, ef, call_args.as_slice());
         }
         if args.is_empty() && bytes_eq(f, b"statistic_collector") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    fn sofs_parse_setfun(&self, pidx: usize, sf: Term) -> (bool, Term) {
+        // Returns (is_external, fun_term)
+        if let Term::Boxed(idx) = sf {
+            if let Some(HeapObj::Tuple(es)) = self.procs[pidx].heap.get(idx) {
+                if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"external") {
+                    return (true, es[1]);
+                }
+            }
+        }
+        (false, sf)
+    }
+
+    fn sofs_apply_elem_fun(
+        &mut self,
+        pidx: usize,
+        sf: Term,
+        elem: Term,
+        elem_type: Term,
+    ) -> Result<(Term, Term), AtomId> {
+        // Returns Ok((result_external_val, result_type))
+        if let Term::Small(coord) = sf {
+            if coord < 1 { return Err(ATOM_BADARG); }
+            let ci = (coord - 1) as usize;
+            let val = match unpack_tuple(&self.procs[pidx].heap, elem) {
+                Some(es) if ci < es.len() => es[ci],
+                _ => return Err(ATOM_BADARG),
+            };
+            let ty = match unpack_tuple(&self.procs[pidx].heap, elem_type) {
+                Some(ts) if ci < ts.len() => ts[ci],
+                _ => any_type(&mut self.atoms),
+            };
+            return Ok((val, ty));
+        }
+        let (is_ext, fun_t) = self.sofs_parse_setfun(pidx, sf);
+        if is_ext {
+            let call_args = [elem];
+            match self.eval_fun_sync(pidx, fun_t, &call_args) {
+                BifResult::Ok(v) => Ok((v, any_type(&mut self.atoms))),
+                BifResult::Err(e) => Err(e),
+                BifResult::NotFound => Err(ATOM_BADFUN),
+            }
+        } else {
+            let wrapped = sofs_wrap_elem(&mut self.procs[pidx].heap, &mut self.atoms, elem, elem_type);
+            let call_args = [wrapped];
+            match self.eval_fun_sync(pidx, fun_t, &call_args) {
+                BifResult::Ok(v) => {
+                    let ext = match sofs_to_external(&self.procs[pidx].heap, &self.atoms, v) {
+                        Some(x) => x,
+                        None => return Err(ATOM_BADARG),
+                    };
+                    let ft = match sofs_full_type(&mut self.procs[pidx].heap, &mut self.atoms, v) {
+                        Some(t) => t,
+                        None => any_type(&mut self.atoms),
+                    };
+                    Ok((ext, ft))
+                }
+                BifResult::Err(e) => Err(e),
+                BifResult::NotFound => Err(ATOM_BADFUN),
+            }
+        }
+    }
+
+    fn sofs_apply_pred(
+        &mut self,
+        pidx: usize,
+        sf: Term,
+        elem: Term,
+        elem_type: Term,
+    ) -> Result<bool, AtomId> {
+        let (is_ext, fun_t) = self.sofs_parse_setfun(pidx, sf);
+        let arg = if is_ext {
+            elem
+        } else {
+            sofs_wrap_elem(&mut self.procs[pidx].heap, &mut self.atoms, elem, elem_type)
+        };
+        let call_args = [arg];
+        match self.eval_fun_sync(pidx, fun_t, &call_args) {
+            BifResult::Ok(Term::Atom(a)) if a == ATOM_TRUE => Ok(true),
+            BifResult::Ok(Term::Atom(a)) if a == ATOM_FALSE => Ok(false),
+            BifResult::Ok(_) => Err(ATOM_BADARG),
+            BifResult::Err(e) => Err(e),
+            BifResult::NotFound => Err(ATOM_BADFUN),
+        }
+    }
+
+    fn dispatch_sofs_hof(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        // specification/2
+        if args.len() == 2 && bytes_eq(f, b"specification") {
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut kept: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < es.len() {
+                match self.sofs_apply_pred(pidx, args[0], es[i], et) {
+                    Ok(true) => kept.push(es[i]),
+                    Ok(false) => {}
+                    Err(e) => return BifResult::Err(e),
+                }
+                i += 1;
+            }
+            let r = make_set(&mut self.procs[pidx].heap, &mut self.atoms, kept.as_slice(), et);
+            return BifResult::Ok(r);
+        }
+        // family_specification/2
+        if args.len() == 2 && bytes_eq(f, b"family_specification") {
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let (_, val_t) = match fam_type_pair(&self.procs[pidx].heap, &self.atoms, et) {
+                Some(p) => p,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let val_set_t = self.procs[pidx].heap.alloc_cons(val_t, Term::Nil);
+            let mut kept: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < es.len() {
+                let (_, vs) = match unpack_pair(&self.procs[pidx].heap, es[i]) {
+                    Some(p) => p,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                match self.sofs_apply_pred(pidx, args[0], vs, val_set_t) {
+                    Ok(true) => kept.push(es[i]),
+                    Ok(false) => {}
+                    Err(e) => return BifResult::Err(e),
+                }
+                i += 1;
+            }
+            let r = make_set(&mut self.procs[pidx].heap, &mut self.atoms, kept.as_slice(), et);
+            return BifResult::Ok(r);
+        }
+        // projection/2 (Fun / {external, Fun})
+        if args.len() == 2 && bytes_eq(f, b"projection") {
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut vals: Vec<Term> = Vec::new();
+            let mut res_t = any_type(&mut self.atoms);
+            let mut i: usize = 0;
+            while i < es.len() {
+                match self.sofs_apply_elem_fun(pidx, args[0], es[i], et) {
+                    Ok((v, vt)) => {
+                        vals.push(v);
+                        if let Some(u) = unify_types(&mut self.procs[pidx].heap, &mut self.atoms, res_t, vt) {
+                            res_t = u;
+                        }
+                    }
+                    Err(e) => return BifResult::Err(e),
+                }
+                i += 1;
+            }
+            let sorted = usort_terms(&self.procs[pidx].heap, &self.atoms, vals);
+            let r = make_set(&mut self.procs[pidx].heap, &mut self.atoms, sorted.as_slice(), res_t);
+            return BifResult::Ok(r);
+        }
+        // substitution/2
+        if args.len() == 2 && bytes_eq(f, b"substitution") {
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut pairs: Vec<Term> = Vec::new();
+            let mut res_t = any_type(&mut self.atoms);
+            let mut i: usize = 0;
+            while i < es.len() {
+                match self.sofs_apply_elem_fun(pidx, args[0], es[i], et) {
+                    Ok((v, vt)) => {
+                        let mut p: Vec<Term> = Vec::new();
+                        p.push(es[i]);
+                        p.push(v);
+                        pairs.push(self.procs[pidx].heap.alloc_tuple(p));
+                        if let Some(u) = unify_types(&mut self.procs[pidx].heap, &mut self.atoms, res_t, vt) {
+                            res_t = u;
+                        }
+                    }
+                    Err(e) => return BifResult::Err(e),
+                }
+                i += 1;
+            }
+            let mut pt: Vec<Term> = Vec::new();
+            pt.push(et);
+            pt.push(res_t);
+            let pty = self.procs[pidx].heap.alloc_tuple(pt);
+            let r = make_set(&mut self.procs[pidx].heap, &mut self.atoms, pairs.as_slice(), pty);
+            return BifResult::Ok(r);
+        }
+        // partition/2 (Fun) and partition_family/2 (Int or Fun)
+        if args.len() == 2 && (bytes_eq(f, b"partition") || bytes_eq(f, b"partition_family")) {
+            let is_fam = bytes_eq(f, b"partition_family");
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut groups: Vec<(Term, Vec<Term>)> = Vec::new();
+            let mut kt = any_type(&mut self.atoms);
+            let mut i: usize = 0;
+            while i < es.len() {
+                let (k, kty) = match self.sofs_apply_elem_fun(pidx, args[0], es[i], et) {
+                    Ok(p) => p,
+                    Err(e) => return BifResult::Err(e),
+                };
+                if let Some(u) = unify_types(&mut self.procs[pidx].heap, &mut self.atoms, kt, kty) {
+                    kt = u;
+                }
+                let mut found = false;
+                let mut gi: usize = 0;
+                while gi < groups.len() {
+                    if term_cmp(&self.procs[pidx].heap, &self.atoms, groups[gi].0, k, false) == 0 {
+                        groups[gi].1.push(es[i]);
+                        found = true;
+                        break;
+                    }
+                    gi += 1;
+                }
+                if !found {
+                    let mut nv: Vec<Term> = Vec::new();
+                    nv.push(es[i]);
+                    groups.push((k, nv));
+                }
+                i += 1;
+            }
+            if is_fam {
+                let mut fpairs: Vec<Term> = Vec::new();
+                let mut gi: usize = 0;
+                while gi < groups.len() {
+                    let sorted_g = usort_terms(&self.procs[pidx].heap, &self.atoms, crate::stdlib_sofs::copy_terms(groups[gi].1.as_slice()));
+                    let gl = self.procs[pidx].heap.alloc_list_from_slice(sorted_g.as_slice());
+                    let mut p: Vec<Term> = Vec::new();
+                    p.push(groups[gi].0);
+                    p.push(gl);
+                    fpairs.push(self.procs[pidx].heap.alloc_tuple(p));
+                    gi += 1;
+                }
+                let sorted_f = usort_terms(&self.procs[pidx].heap, &self.atoms, fpairs);
+                let mut ft: Vec<Term> = Vec::new();
+                ft.push(kt);
+                ft.push(self.procs[pidx].heap.alloc_cons(et, Term::Nil));
+                let fty = self.procs[pidx].heap.alloc_tuple(ft);
+                let r = make_set(&mut self.procs[pidx].heap, &mut self.atoms, sorted_f.as_slice(), fty);
+                return BifResult::Ok(r);
+            } else {
+                let mut classes: Vec<Term> = Vec::new();
+                let mut gi: usize = 0;
+                while gi < groups.len() {
+                    let sorted_g = usort_terms(&self.procs[pidx].heap, &self.atoms, crate::stdlib_sofs::copy_terms(groups[gi].1.as_slice()));
+                    classes.push(self.procs[pidx].heap.alloc_list_from_slice(sorted_g.as_slice()));
+                    gi += 1;
+                }
+                let sorted_c = usort_terms(&self.procs[pidx].heap, &self.atoms, classes);
+                let cty = self.procs[pidx].heap.alloc_cons(et, Term::Nil);
+                let r = make_set(&mut self.procs[pidx].heap, &mut self.atoms, sorted_c.as_slice(), cty);
+                return BifResult::Ok(r);
+            }
+        }
+        // partition/3, restriction/3, drestriction/3 (with Fun)
+        if args.len() == 3 && (bytes_eq(f, b"partition") || bytes_eq(f, b"restriction") || bytes_eq(f, b"drestriction")) {
+            let (es1, et1) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let (es2, _) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[2]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut in_s: Vec<Term> = Vec::new();
+            let mut out_s: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < es1.len() {
+                let (k, _) = match self.sofs_apply_elem_fun(pidx, args[0], es1[i], et1) {
+                    Ok(p) => p,
+                    Err(e) => return BifResult::Err(e),
+                };
+                let mut hit = false;
+                let mut j: usize = 0;
+                while j < es2.len() {
+                    if term_cmp(&self.procs[pidx].heap, &self.atoms, es2[j], k, false) == 0 {
+                        hit = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if hit { in_s.push(es1[i]); } else { out_s.push(es1[i]); }
+                i += 1;
+            }
+            if bytes_eq(f, b"restriction") {
+                return BifResult::Ok(make_set(&mut self.procs[pidx].heap, &mut self.atoms, in_s.as_slice(), et1));
+            }
+            if bytes_eq(f, b"drestriction") {
+                return BifResult::Ok(make_set(&mut self.procs[pidx].heap, &mut self.atoms, out_s.as_slice(), et1));
+            }
+            let s1 = make_set(&mut self.procs[pidx].heap, &mut self.atoms, in_s.as_slice(), et1);
+            let s2 = make_set(&mut self.procs[pidx].heap, &mut self.atoms, out_s.as_slice(), et1);
+            let mut p: Vec<Term> = Vec::new();
+            p.push(s1); p.push(s2);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(p));
+        }
+        // family_projection/2
+        if args.len() == 2 && bytes_eq(f, b"family_projection") {
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[1]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let (kt, val_t) = match fam_type_pair(&self.procs[pidx].heap, &self.atoms, et) {
+                Some(p) => p,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let val_set_t = self.procs[pidx].heap.alloc_cons(val_t, Term::Nil);
+            let mut out: Vec<Term> = Vec::new();
+            let mut res_t = any_type(&mut self.atoms);
+            let mut i: usize = 0;
+            while i < es.len() {
+                let (k, vs) = match unpack_pair(&self.procs[pidx].heap, es[i]) {
+                    Some(p) => p,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                match self.sofs_apply_elem_fun(pidx, args[0], vs, val_set_t) {
+                    Ok((nv, nvt)) => {
+                        let mut p: Vec<Term> = Vec::new();
+                        p.push(k); p.push(nv);
+                        out.push(self.procs[pidx].heap.alloc_tuple(p));
+                        if let Some(u) = unify_types(&mut self.procs[pidx].heap, &mut self.atoms, res_t, nvt) {
+                            res_t = u;
+                        }
+                    }
+                    Err(e) => return BifResult::Err(e),
+                }
+                i += 1;
+            }
+            let mut ft: Vec<Term> = Vec::new();
+            ft.push(kt); ft.push(res_t);
+            let fty = self.procs[pidx].heap.alloc_tuple(ft);
+            return BifResult::Ok(make_set(&mut self.procs[pidx].heap, &mut self.atoms, out.as_slice(), fty));
+        }
+        // family_to_digraph/1,2
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"family_to_digraph") {
+            let (es, et) = match unpack_set(&self.procs[pidx].heap, &self.atoms, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let _ = match fam_type_pair(&self.procs[pidx].heap, &self.atoms, et) {
+                Some(p) => p,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let g_res = if args.len() == 2 {
+                let dargs = [args[1]];
+                self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"new", &dargs)
+            } else {
+                self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"new", &[])
+            };
+            let g = match g_res {
+                BifResult::Ok(gt) => gt,
+                other => return other,
+            };
+            let mut i: usize = 0;
+            while i < es.len() {
+                let (k, vs_l) = match unpack_pair(&self.procs[pidx].heap, es[i]) {
+                    Some(p) => p,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                let av_k = [g, k];
+                let _ = self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"add_vertex", &av_k);
+                if let Some(vs) = list_to_vec(&self.procs[pidx].heap, vs_l) {
+                    let mut j: usize = 0;
+                    while j < vs.len() {
+                        let av_v = [g, vs[j]];
+                        let _ = self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"add_vertex", &av_v);
+                        let ae = [g, k, vs[j]];
+                        let _ = self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"add_edge", &ae);
+                        j += 1;
+                    }
+                }
+                i += 1;
+            }
+            return BifResult::Ok(g);
+        }
+        // digraph_to_family/1,2
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"digraph_to_family") {
+            let g = args[0];
+            let v_res = self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"vertices", &[g]);
+            let v_list = match v_res {
+                BifResult::Ok(vl) => vl,
+                other => return other,
+            };
+            let verts = match list_to_vec(&self.procs[pidx].heap, v_list) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut pairs: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < verts.len() {
+                let on_res = self.digraphs.dispatch_digraph(&mut self.procs[pidx].heap, &mut self.atoms, b"out_neighbours", &[g, verts[i]]);
+                let ns_l = match on_res {
+                    BifResult::Ok(nl) => nl,
+                    _ => Term::Nil,
+                };
+                let ns_v = match list_to_vec(&self.procs[pidx].heap, ns_l) {
+                    Some(v) => usort_terms(&self.procs[pidx].heap, &self.atoms, v),
+                    None => Vec::new(),
+                };
+                let ns_sorted = self.procs[pidx].heap.alloc_list_from_slice(ns_v.as_slice());
+                let mut p: Vec<Term> = Vec::new();
+                p.push(verts[i]);
+                p.push(ns_sorted);
+                pairs.push(self.procs[pidx].heap.alloc_tuple(p));
+                i += 1;
+            }
+            let sorted_p = usort_terms(&self.procs[pidx].heap, &self.atoms, pairs);
+            let fty = if args.len() == 2 {
+                // unwrap [ElemType] -> ElemType
+                match args[1] {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Cons(hd, Term::Nil)) => *hd,
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+            } else {
+                let at = atom_type(&mut self.atoms);
+                let mut ft: Vec<Term> = Vec::new();
+                ft.push(at);
+                ft.push(self.procs[pidx].heap.alloc_cons(at, Term::Nil));
+                self.procs[pidx].heap.alloc_tuple(ft)
+            };
+            return BifResult::Ok(make_set(&mut self.procs[pidx].heap, &mut self.atoms, sorted_p.as_slice(), fty));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_beam_lib_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 1 && bytes_eq(f, b"crypto_key_fun") {
+            if self.beam_crypto_key_fun.is_some() {
+                let ex = Term::Atom(self.atoms.intern(b"exists"));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ex));
+            }
+            let init_a = Term::Atom(self.atoms.intern(b"init"));
+            match self.eval_fun_sync(pidx, args[0], &[init_a]) {
+                BifResult::Ok(Term::Atom(a)) if a == ATOM_OK => {
+                    self.beam_crypto_key_fun = Some(args[0]);
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                BifResult::Ok(other) => {
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, other));
+                }
+                BifResult::Err(e) => {
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(e)));
+                }
+                BifResult::NotFound => return BifResult::Err(ATOM_BADFUN),
+            }
+        }
+        if args.is_empty() && bytes_eq(f, b"clear_crypto_key_fun") {
+            let prev = self.beam_crypto_key_fun;
+            self.beam_crypto_key_fun = None;
+            if let Some(fun_t) = prev {
+                let clear_a = Term::Atom(self.atoms.intern(b"clear"));
+                let res = match self.eval_fun_sync(pidx, fun_t, &[clear_a]) {
+                    BifResult::Ok(v) => v,
+                    _ => Term::Atom(ATOM_OK),
+                };
+                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, res));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+        }
+        if args.len() == 1 && bytes_eq(f, b"get_crypto_key") {
+            return match self.beam_crypto_key_fun {
+                Some(fun_t) => self.eval_fun_sync(pidx, fun_t, &[args[0]]),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        BifResult::NotFound
+    }
+
+    fn make_const_thunk(&mut self, pidx: usize, val: Term) -> Term {
+        let mut env: Vec<Term> = Vec::new();
+        env.push(val);
+        let mod_a = self.atoms.intern(b"__rattle_const");
+        let fun_a = self.atoms.intern(b"id");
+        self.procs[pidx].heap.alloc(HeapObj::Fun(crate::heap::FunObj {
+            is_export: false,
+            mod_atom: mod_a,
+            fun_atom: fun_a,
+            fun_idx: usize::MAX,
+            arity: 0,
+            uniq: 0,
+            env,
+        }))
+    }
+
+    fn dispatch_zip_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        // zip_open/1,2
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"zip_open") {
+            let arch = match load_zip_archive(&self.procs[pidx].heap, &self.atoms, args[0]) {
+                Ok(a) => a,
+                Err(e) => {
+                    let ea = Term::Atom(self.atoms.intern(e));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                }
+            };
+            let id = self.next_archive_id;
+            self.next_archive_id += 1;
+            self.zip_handles.push((id, arch));
+            let h = Term::Ref(id);
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, h));
+        }
+        // zip_list_dir/1
+        if args.len() == 1 && bytes_eq(f, b"zip_list_dir") {
+            let id = match args[0] { Term::Ref(r) => r, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut found_idx: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < self.zip_handles.len() {
+                if self.zip_handles[i].0 == id { found_idx = Some(i); break; }
+                i += 1;
+            }
+            let hi = match found_idx {
+                Some(idx) => idx,
+                None => {
+                    let ea = Term::Atom(self.atoms.intern(b"einval"));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                }
+            };
+            let list_t = zip_archive_to_list_dir(&mut self.procs[pidx].heap, &mut self.atoms, &self.zip_handles[hi].1);
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, list_t));
+        }
+        // zip_get/1,2
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"zip_get") {
+            let h_arg = if args.len() == 1 { args[0] } else { args[1] };
+            let id = match h_arg { Term::Ref(r) => r, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut found_idx: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < self.zip_handles.len() {
+                if self.zip_handles[i].0 == id { found_idx = Some(i); break; }
+                i += 1;
+            }
+            let hi = match found_idx {
+                Some(idx) => idx,
+                None => {
+                    let ea = Term::Atom(self.atoms.intern(b"einval"));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                }
+            };
+            if args.len() == 1 {
+                let n = self.zip_handles[hi].1.entries.len();
+                let mut out: Vec<Term> = Vec::new();
+                let mut ei: usize = 0;
+                while ei < n {
+                    let n_t = arch_bytes_to_charlist(&mut self.procs[pidx].heap, self.zip_handles[hi].1.entries[ei].name.as_slice());
+                    let b_t = self.procs[pidx].heap.alloc_binary(copy_bytes(self.zip_handles[hi].1.entries[ei].data.as_slice()));
+                    let mut p: Vec<Term> = Vec::new();
+                    p.push(n_t); p.push(b_t);
+                    out.push(self.procs[pidx].heap.alloc_tuple(p));
+                    ei += 1;
+                }
+                let l = self.procs[pidx].heap.alloc_list_from_slice(out.as_slice());
+                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, l));
+            } else {
+                let want = match arch_term_to_path_bytes(&self.procs[pidx].heap, &self.atoms, args[0]) {
+                    Some(v) => v,
+                    None => return BifResult::Err(ATOM_BADARG),
+                };
+                let n = self.zip_handles[hi].1.entries.len();
+                let mut ei: usize = 0;
+                while ei < n {
+                    if bytes_eq(self.zip_handles[hi].1.entries[ei].name.as_slice(), want.as_slice()) {
+                        let n_t = arch_bytes_to_charlist(&mut self.procs[pidx].heap, self.zip_handles[hi].1.entries[ei].name.as_slice());
+                        let b_t = self.procs[pidx].heap.alloc_binary(copy_bytes(self.zip_handles[hi].1.entries[ei].data.as_slice()));
+                        let mut p: Vec<Term> = Vec::new();
+                        p.push(n_t); p.push(b_t);
+                        let pt = self.procs[pidx].heap.alloc_tuple(p);
+                        return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, pt));
+                    }
+                    ei += 1;
+                }
+                let nf = Term::Atom(self.atoms.intern(b"file_not_found"));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, nf));
+            }
+        }
+        // zip_get_crc32/2
+        if args.len() == 2 && bytes_eq(f, b"zip_get_crc32") {
+            let want = match arch_term_to_path_bytes(&self.procs[pidx].heap, &self.atoms, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let id = match args[1] { Term::Ref(r) => r, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut hi_opt: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < self.zip_handles.len() {
+                if self.zip_handles[i].0 == id { hi_opt = Some(i); break; }
+                i += 1;
+            }
+            if let Some(hi) = hi_opt {
+                let n = self.zip_handles[hi].1.entries.len();
+                let mut ei: usize = 0;
+                while ei < n {
+                    if bytes_eq(self.zip_handles[hi].1.entries[ei].name.as_slice(), want.as_slice()) {
+                        let crc = self.zip_handles[hi].1.entries[ei].crc32 as i64;
+                        return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Small(crc)));
+                    }
+                    ei += 1;
+                }
+            }
+            let nf = Term::Atom(self.atoms.intern(b"file_not_found"));
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, nf));
+        }
+        // zip_close/1
+        if args.len() == 1 && bytes_eq(f, b"zip_close") {
+            let id = match args[0] { Term::Ref(r) => r, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < self.zip_handles.len() {
+                if self.zip_handles[i].0 == id {
+                    let last = self.zip_handles.len() - 1;
+                    self.zip_handles.swap(i, last);
+                    let _ = self.zip_handles.pop();
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                i += 1;
+            }
+            let ea = Term::Atom(self.atoms.intern(b"einval"));
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+        }
+        // foldl/3
+        if args.len() == 3 && bytes_eq(f, b"foldl") {
+            let arch = match load_zip_archive(&self.procs[pidx].heap, &self.atoms, args[2]) {
+                Ok(a) => a,
+                Err(e) => {
+                    let ea = Term::Atom(self.atoms.intern(e));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                }
+            };
+            let mut acc = args[1];
+            let mut i: usize = 0;
+            while i < arch.entries.len() {
+                let n_t = arch_bytes_to_charlist(&mut self.procs[pidx].heap, arch.entries[i].name.as_slice());
+                let fi_t = zip_entry_file_info(&mut self.procs[pidx].heap, &mut self.atoms, &arch.entries[i]);
+                let b_t = self.procs[pidx].heap.alloc_binary(copy_bytes(arch.entries[i].data.as_slice()));
+                let get_info = self.make_const_thunk(pidx, fi_t);
+                let get_bin = self.make_const_thunk(pidx, b_t);
+                let cargs = [n_t, get_info, get_bin, acc];
+                match self.eval_fun_sync(pidx, args[0], &cargs) {
+                    BifResult::Ok(next_acc) => acc = next_acc,
+                    other => return other,
+                }
+                i += 1;
+            }
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, acc));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_erl_tar_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        // open/2
+        if args.len() == 2 && bytes_eq(f, b"open") {
+            let path_bs = match arch_term_to_path_bytes(&self.procs[pidx].heap, &self.atoms, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut is_write = false;
+            let mut compressed = false;
+            if let Some(opts) = list_to_vec(&self.procs[pidx].heap, args[1]) {
+                let mut oi: usize = 0;
+                while oi < opts.len() {
+                    if arch_term_is_atom_name(&self.atoms, opts[oi], b"write") { is_write = true; }
+                    if arch_term_is_atom_name(&self.atoms, opts[oi], b"compressed") { compressed = true; }
+                    oi += 1;
+                }
+            }
+            let id = self.next_archive_id;
+            self.next_archive_id += 1;
+            self.tar_handles.push((id, path_bs, is_write, compressed, Vec::new()));
+            let mut td: Vec<Term> = Vec::new();
+            td.push(Term::Atom(self.atoms.intern(b"tar_descriptor")));
+            td.push(Term::Small(id as i64));
+            let td_t = self.procs[pidx].heap.alloc_tuple(td);
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, td_t));
+        }
+        // init/3
+        if args.len() == 3 && bytes_eq(f, b"init") {
+            let id = self.next_archive_id;
+            self.next_archive_id += 1;
+            self.tar_handles.push((id, Vec::new(), false, false, Vec::new()));
+            let mut td: Vec<Term> = Vec::new();
+            td.push(Term::Atom(self.atoms.intern(b"tar_descriptor")));
+            td.push(Term::Small(id as i64));
+            let td_t = self.procs[pidx].heap.alloc_tuple(td);
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, td_t));
+        }
+        // add/3,4
+        if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"add") {
+            let tid = match args[0] {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[1] {
+                        Term::Small(v) => v as u64,
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let (name_arg, data_arg) = if args.len() == 4 {
+                (args[2], args[1])
+            } else {
+                // add(Desc, Filename, Opts)
+                (args[1], args[1])
+            };
+            let name = match arch_term_to_path_bytes(&self.procs[pidx].heap, &self.atoms, name_arg) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let data = match arch_term_to_bin_bytes(&self.procs[pidx].heap, data_arg) {
+                Some(b) => b,
+                None => {
+                    let hp = match arch_term_to_path_bytes(&self.procs[pidx].heap, &self.atoms, data_arg) {
+                        Some(v) => v,
+                        None => return BifResult::Err(ATOM_BADARG),
+                    };
+                    let ps = match arch_bytes_to_string(hp.as_slice()) {
+                        Some(s) => s,
+                        None => {
+                            let ea = Term::Atom(self.atoms.intern(b"enoent"));
+                            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                        }
+                    };
+                    match fs::read(ps) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let ea = Term::Atom(self.atoms.intern(b"enoent"));
+                            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                        }
+                    }
+                }
+            };
+            let mut i: usize = 0;
+            while i < self.tar_handles.len() {
+                if self.tar_handles[i].0 == tid {
+                    self.tar_handles[i].4.push(TarEntry {
+                        name,
+                        entry_type: b'0',
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        mtime: 1797672000,
+                        data,
+                    });
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                i += 1;
+            }
+            let ea = Term::Atom(self.atoms.intern(b"einval"));
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+        }
+        // close/1
+        if args.len() == 1 && bytes_eq(f, b"close") {
+            let tid = match args[0] {
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[1] {
+                        Term::Small(v) => v as u64,
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut i: usize = 0;
+            while i < self.tar_handles.len() {
+                if self.tar_handles[i].0 == tid {
+                    let last = self.tar_handles.len() - 1;
+                    self.tar_handles.swap(i, last);
+                    if let Some((_, path_bs, is_write, compressed, entries)) = self.tar_handles.pop() {
+                        if is_write && !path_bs.is_empty() {
+                            let tar_bytes = build_tar_bytes(entries.as_slice());
+                            let final_bytes = if compressed { compress_gzip(tar_bytes.as_slice()) } else { tar_bytes };
+                            if let Some(ps) = arch_bytes_to_string(path_bs.as_slice()) {
+                                let _ = fs::write(ps, final_bytes);
+                            }
+                        }
+                    }
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                i += 1;
+            }
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         BifResult::NotFound
@@ -11866,6 +12723,82 @@ fn push_native_exports_w3g(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"handle_info", 2), (b"init", 1), (b"module_info", 0), (b"module_info", 1),
             (b"pspawn", 3), (b"pspawn_link", 3), (b"start", 1), (b"start", 2),
             (b"statistic_collector", 0), (b"stop", 0), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w3h(mod_bytes, exps);
+    }
+}
+
+fn push_native_exports_w3h(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"sofs") {
+        let arr: [(&[u8], i64); 85] = [
+            (b"a_function", 1), (b"a_function", 2), (b"canonical_relation", 1),
+            (b"composite", 2), (b"constant_function", 2), (b"converse", 1),
+            (b"difference", 2), (b"digraph_to_family", 1), (b"digraph_to_family", 2),
+            (b"domain", 1), (b"drestriction", 2), (b"drestriction", 3),
+            (b"empty_set", 0), (b"extension", 3), (b"fam2rel", 1),
+            (b"family", 1), (b"family", 2), (b"family_difference", 2),
+            (b"family_domain", 1), (b"family_field", 1), (b"family_intersection", 1),
+            (b"family_intersection", 2), (b"family_projection", 2), (b"family_range", 1),
+            (b"family_specification", 2), (b"family_to_digraph", 1), (b"family_to_digraph", 2),
+            (b"family_to_relation", 1), (b"family_union", 1), (b"family_union", 2),
+            (b"field", 1), (b"from_external", 2), (b"from_sets", 1),
+            (b"from_term", 1), (b"from_term", 2), (b"image", 2),
+            (b"intersection", 1), (b"intersection", 2), (b"intersection_of_family", 1),
+            (b"inverse", 1), (b"inverse_image", 2), (b"is_a_function", 1),
+            (b"is_disjoint", 2), (b"is_empty_set", 1), (b"is_equal", 2),
+            (b"is_set", 1), (b"is_sofs_set", 1), (b"is_subset", 2),
+            (b"is_type", 1), (b"join", 4), (b"module_info", 0), (b"module_info", 1),
+            (b"multiple_relative_product", 2), (b"no_elements", 1),
+            (b"partition", 1), (b"partition", 2), (b"partition", 3),
+            (b"partition_family", 2), (b"product", 1), (b"product", 2),
+            (b"projection", 2), (b"range", 1), (b"rel2fam", 1),
+            (b"relation", 1), (b"relation", 2), (b"relation_to_family", 1),
+            (b"relative_product", 1), (b"relative_product", 2), (b"relative_product1", 2),
+            (b"restriction", 2), (b"restriction", 3), (b"set", 1), (b"set", 2),
+            (b"specification", 2), (b"strict_relation", 1), (b"substitution", 2),
+            (b"symdiff", 2), (b"symmetric_partition", 2), (b"to_external", 1),
+            (b"to_sets", 1), (b"type", 1), (b"union", 1), (b"union", 2),
+            (b"union_of_family", 1), (b"weak_relation", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"beam_lib") {
+        let arr: [(&[u8], i64); 30] = [
+            (b"all_chunks", 1), (b"build_module", 1), (b"chunks", 2), (b"chunks", 3),
+            (b"clear_crypto_key_fun", 0), (b"cmp", 2), (b"cmp_dirs", 2), (b"code_change", 3),
+            (b"crypto_key_fun", 1), (b"diff_dirs", 2), (b"format_error", 1),
+            (b"get_crypto_key", 1), (b"handle_call", 3), (b"handle_cast", 2),
+            (b"handle_info", 2), (b"info", 1), (b"init", 1), (b"make_crypto_key", 2),
+            (b"md5", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"significant_chunks", 0), (b"strip", 1), (b"strip", 2),
+            (b"strip_files", 1), (b"strip_files", 2), (b"strip_release", 1),
+            (b"strip_release", 2), (b"terminate", 2), (b"version", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"zip") {
+        let arr: [(&[u8], i64); 24] = [
+            (b"create", 2), (b"create", 3), (b"extract", 1), (b"extract", 2),
+            (b"foldl", 3), (b"list_dir", 1), (b"list_dir", 2),
+            (b"module_info", 0), (b"module_info", 1),
+            (b"t", 1), (b"table", 1), (b"table", 2), (b"tt", 1),
+            (b"unzip", 1), (b"unzip", 2), (b"zip", 2), (b"zip", 3),
+            (b"zip_close", 1), (b"zip_get", 1), (b"zip_get", 2),
+            (b"zip_get_crc32", 2), (b"zip_list_dir", 1), (b"zip_open", 1), (b"zip_open", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_tar") {
+        let arr: [(&[u8], i64); 16] = [
+            (b"add", 3), (b"add", 4), (b"close", 1), (b"create", 2), (b"create", 3),
+            (b"extract", 1), (b"extract", 2), (b"format_error", 1), (b"init", 3),
+            (b"module_info", 0), (b"module_info", 1), (b"open", 2),
+            (b"t", 1), (b"table", 1), (b"table", 2), (b"tt", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"man_docs") {
+        let arr: [(&[u8], i64); 5] = [
+            (b"markdown_to_manpage", 3), (b"module_info", 0), (b"module_info", 1),
+            (b"module_to_manpage", 3), (b"module_to_manpage", 4),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
     }

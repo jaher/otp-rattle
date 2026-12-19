@@ -100,7 +100,7 @@ fn host_file_size(path: &[u8]) -> i64 {
     }
 }
 
-fn host_list_dir_entries(path: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn host_list_dir_entries(path: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut cpath = copy_bytes(path);
     if cpath.is_empty() { cpath.push(b'.'); }
     cpath.push(0u8);
@@ -166,7 +166,7 @@ fn dedup_sorted_byte_vecs(vs: &mut Vec<Vec<u8>>) {
     }
 }
 
-fn ensure_path_bytes(path: &[u8]) -> bool {
+pub fn ensure_path_bytes(path: &[u8]) -> bool {
     if path.is_empty() { return true; }
     if host_is_dir(path) { return true; }
     let mut cur: Vec<u8> = Vec::new();

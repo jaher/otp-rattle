@@ -1,0 +1,1716 @@
+//! Phase J(12) Wave 3h: Pure-Rattle Native Implementation of OTP 29.2 `sofs` (all 83 exports).
+//!
+//! Maps verbatim to `lib/stdlib/src/sofs.erl`.
+//! Exact OTP representation:
+//!   - Unordered set: `{'Set', SortedUniqueList, ElemType}`
+//!   - Ordered/atomic set: `{'OrdSet', TupleOrTermData, Type}`
+//!   - Empty set: `{'Set', [], '_'}`
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_FALSE, ATOM_TRUE, AtomTable, bytes_eq,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::term_cmp;
+
+// ── Core `sofs` representation & sorting helpers ────────────────────────────
+
+pub fn copy_terms(es: &[Term]) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < es.len() { out.push(es[i]); i += 1; }
+    out
+}
+
+pub fn usort_terms(heap: &Heap, atoms: &AtomTable, mut v: Vec<Term>) -> Vec<Term> {
+    let mut i: usize = 1;
+    while i < v.len() {
+        let mut j = i;
+        while j > 0 && term_cmp(heap, atoms, v[j - 1], v[j], false) > 0 {
+            v.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut out: Vec<Term> = Vec::new();
+    let mut k: usize = 0;
+    while k < v.len() {
+        if out.is_empty() || term_cmp(heap, atoms, out[out.len() - 1], v[k], false) != 0 {
+            out.push(v[k]);
+        }
+        k += 1;
+    }
+    out
+}
+
+pub fn make_set(heap: &mut Heap, atoms: &mut AtomTable, elems: &[Term], elem_type: Term) -> Term {
+    let list_t = heap.alloc_list_from_slice(elems);
+    let mut tup: Vec<Term> = Vec::new();
+    tup.push(Term::Atom(atoms.intern(b"Set")));
+    tup.push(list_t);
+    tup.push(elem_type);
+    heap.alloc_tuple(tup)
+}
+
+pub fn make_ordset(heap: &mut Heap, atoms: &mut AtomTable, data: Term, ty: Term) -> Term {
+    let mut tup: Vec<Term> = Vec::new();
+    tup.push(Term::Atom(atoms.intern(b"OrdSet")));
+    tup.push(data);
+    tup.push(ty);
+    heap.alloc_tuple(tup)
+}
+
+pub fn unpack_set(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<(Vec<Term>, Term)> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => match es[0] {
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"Set") => {
+                    let elems = list_to_vec(heap, es[1])?;
+                    Some((elems, es[2]))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn unpack_ordset(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<(Term, Term)> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => match es[0] {
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"OrdSet") => {
+                    Some((es[1], es[2]))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn is_sofs_any(heap: &Heap, atoms: &AtomTable, t: Term) -> bool {
+    unpack_set(heap, atoms, t).is_some() || unpack_ordset(heap, atoms, t).is_some()
+}
+
+pub fn sofs_to_external(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<Term> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => match es[0] {
+                Term::Atom(a) => {
+                    let ab = atoms.get_bytes(a);
+                    if bytes_eq(ab, b"Set") || bytes_eq(ab, b"OrdSet") {
+                        Some(es[1])
+                    } else { None }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn sofs_elem_type(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<Term> {
+    if let Some((_, et)) = unpack_set(heap, atoms, t) { return Some(et); }
+    if let Some((_, ty)) = unpack_ordset(heap, atoms, t) { return Some(ty); }
+    None
+}
+
+pub fn sofs_full_type(heap: &mut Heap, atoms: &mut AtomTable, t: Term) -> Option<Term> {
+    if let Some((_, et)) = unpack_set(heap, atoms, t) {
+        return Some(heap.alloc_cons(et, Term::Nil));
+    }
+    if let Some((_, ty)) = unpack_ordset(heap, atoms, t) {
+        return Some(ty);
+    }
+    None
+}
+
+fn is_valid_type(heap: &Heap, atoms: &AtomTable, t: Term) -> bool {
+    match t {
+        Term::Atom(a) => !bytes_eq(atoms.get_bytes(a), b"_"),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Cons(hd, tl)) => match *tl {
+                Term::Nil => {
+                    match *hd {
+                        Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"_") => true,
+                        _ => is_valid_type(heap, atoms, *hd),
+                    }
+                }
+                _ => false,
+            },
+            Some(HeapObj::Tuple(es)) => {
+                let mut i: usize = 0;
+                while i < es.len() {
+                    if !is_valid_type(heap, atoms, es[i]) { return false; }
+                    i += 1;
+                }
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn atom_type(atoms: &mut AtomTable) -> Term {
+    Term::Atom(atoms.intern(b"atom"))
+}
+
+pub fn any_type(atoms: &mut AtomTable) -> Term {
+    Term::Atom(atoms.intern(b"_"))
+}
+
+fn is_any_type(atoms: &AtomTable, t: Term) -> bool {
+    match t {
+        Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"_"),
+        _ => false,
+    }
+}
+
+pub fn unify_types(heap: &mut Heap, atoms: &mut AtomTable, t1: Term, t2: Term) -> Option<Term> {
+    if is_any_type(atoms, t1) { return Some(t2); }
+    if is_any_type(atoms, t2) { return Some(t1); }
+    if term_cmp(heap, atoms, t1, t2, true) == 0 { return Some(t1); }
+    // List type [A] vs [B]
+    let l1 = match t1 { Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Cons(h, Term::Nil)) => Some(*h), _ => None }, _ => None };
+    let l2 = match t2 { Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Cons(h, Term::Nil)) => Some(*h), _ => None }, _ => None };
+    if let (Some(a), Some(b)) = (l1, l2) {
+        let u = unify_types(heap, atoms, a, b)?;
+        return Some(heap.alloc_cons(u, Term::Nil));
+    }
+    // Tuple type {A1..An} vs {B1..Bn}
+    let tp1 = match t1 { Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Tuple(es)) => Some(copy_terms(es.as_slice())), _ => None }, _ => None };
+    let tp2 = match t2 { Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Tuple(es)) => Some(copy_terms(es.as_slice())), _ => None }, _ => None };
+    if let (Some(v1), Some(v2)) = (tp1, tp2) {
+        if v1.len() != v2.len() { return None; }
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < v1.len() {
+            out.push(unify_types(heap, atoms, v1[i], v2[i])?);
+            i += 1;
+        }
+        return Some(heap.alloc_tuple(out));
+    }
+    None
+}
+
+fn infer_and_normalize_term(heap: &mut Heap, atoms: &mut AtomTable, t: Term) -> Option<(Term, Term)> {
+    // Returns (normalized_data, inferred_type)
+    match t {
+        Term::Nil => Some((Term::Nil, heap.alloc_cons(any_type(atoms), Term::Nil))),
+        Term::Boxed(idx) => {
+            let kind: u8 = match heap.get(idx) {
+                Some(HeapObj::Cons(_, _)) => 1,
+                Some(HeapObj::Tuple(_)) => 2,
+                _ => 0,
+            };
+            if kind == 1 {
+                let items = list_to_vec(heap, t)?;
+                let mut norm_items: Vec<Term> = Vec::new();
+                let mut et = any_type(atoms);
+                let mut i: usize = 0;
+                while i < items.len() {
+                    let (nd, nt) = infer_and_normalize_term(heap, atoms, items[i])?;
+                    et = unify_types(heap, atoms, et, nt)?;
+                    norm_items.push(nd);
+                    i += 1;
+                }
+                let sorted = usort_terms(heap, atoms, norm_items);
+                let lt = heap.alloc_list_from_slice(sorted.as_slice());
+                let ty = heap.alloc_cons(et, Term::Nil);
+                return Some((lt, ty));
+            }
+            if kind == 2 {
+                let es = match heap.get(idx) {
+                    Some(HeapObj::Tuple(v)) => copy_terms(v.as_slice()),
+                    _ => return None,
+                };
+                let mut nds: Vec<Term> = Vec::new();
+                let mut nts: Vec<Term> = Vec::new();
+                let mut i: usize = 0;
+                while i < es.len() {
+                    let (nd, nt) = infer_and_normalize_term(heap, atoms, es[i])?;
+                    nds.push(nd);
+                    nts.push(nt);
+                    i += 1;
+                }
+                return Some((heap.alloc_tuple(nds), heap.alloc_tuple(nts)));
+            }
+            Some((t, atom_type(atoms)))
+        }
+        _ => Some((t, atom_type(atoms))),
+    }
+}
+
+fn normalize_with_type(heap: &mut Heap, atoms: &mut AtomTable, t: Term, ty: Term) -> Option<Term> {
+    if is_any_type(atoms, ty) {
+        let (nd, _) = infer_and_normalize_term(heap, atoms, t)?;
+        return Some(nd);
+    }
+    // List type [ET]
+    let et_opt = match ty {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Cons(hd, Term::Nil)) => Some(*hd),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(et) = et_opt {
+        let items = list_to_vec(heap, t)?;
+        let mut norm: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            norm.push(normalize_with_type(heap, atoms, items[i], et)?);
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, norm);
+        return Some(heap.alloc_list_from_slice(sorted.as_slice()));
+    }
+    // Tuple type {T1..Tn}
+    let tp_opt = match ty {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Tuple(es)) => Some(copy_terms(es.as_slice())),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(tvec) = tp_opt {
+        let es = match t {
+            Term::Boxed(i) => match heap.get(i) {
+                Some(HeapObj::Tuple(v)) => copy_terms(v.as_slice()),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if es.len() != tvec.len() { return None; }
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            out.push(normalize_with_type(heap, atoms, es[i], tvec[i])?);
+            i += 1;
+        }
+        return Some(heap.alloc_tuple(out));
+    }
+    // Atomic type
+    Some(t)
+}
+
+fn build_from_term(heap: &mut Heap, atoms: &mut AtomTable, t: Term, ty_opt: Option<Term>) -> Option<Term> {
+    let (data, ty) = match ty_opt {
+        None => infer_and_normalize_term(heap, atoms, t)?,
+        Some(ty) => {
+            if !is_valid_type(heap, atoms, ty) { return None; }
+            let nd = normalize_with_type(heap, atoms, t, ty)?;
+            (nd, ty)
+        }
+    };
+    // If ty is [ET], return {'Set', data, ET}, else {'OrdSet', data, ty}
+    let et_opt = match ty {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Cons(hd, Term::Nil)) => Some(*hd),
+            _ => None,
+        },
+        _ => None,
+    };
+    match et_opt {
+        Some(et) => {
+            let mut tup: Vec<Term> = Vec::new();
+            tup.push(Term::Atom(atoms.intern(b"Set")));
+            tup.push(data);
+            tup.push(et);
+            Some(heap.alloc_tuple(tup))
+        }
+        None => Some(make_ordset(heap, atoms, data, ty)),
+    }
+}
+
+fn make_n_atom_tuple_type(heap: &mut Heap, atoms: &mut AtomTable, n: usize) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    let at = atom_type(atoms);
+    let mut i: usize = 0;
+    while i < n { v.push(at); i += 1; }
+    heap.alloc_tuple(v)
+}
+
+pub fn unpack_pair(heap: &Heap, t: Term) -> Option<(Term, Term)> {
+    match t {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn unpack_tuple(heap: &Heap, t: Term) -> Option<Vec<Term>> {
+    match t {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Tuple(es)) => Some(copy_terms(es.as_slice())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn check_is_function_elems(heap: &Heap, atoms: &AtomTable, elems: &[Term]) -> bool {
+    let mut i: usize = 0;
+    let mut prev_k: Option<Term> = None;
+    while i < elems.len() {
+        let (k, _) = match unpack_pair(heap, elems[i]) { Some(p) => p, None => return false };
+        if let Some(pk) = prev_k {
+            if term_cmp(heap, atoms, pk, k, false) == 0 {
+                return false;
+            }
+        }
+        prev_k = Some(k);
+        i += 1;
+    }
+    true
+}
+
+fn set_union_vecs(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c < 0 { out.push(a[i]); i += 1; }
+        else if c > 0 { out.push(b[j]); j += 1; }
+        else { out.push(a[i]); i += 1; j += 1; }
+    }
+    while i < a.len() { out.push(a[i]); i += 1; }
+    while j < b.len() { out.push(b[j]); j += 1; }
+    out
+}
+
+fn set_inter_vecs(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c < 0 { i += 1; }
+        else if c > 0 { j += 1; }
+        else { out.push(a[i]); i += 1; j += 1; }
+    }
+    out
+}
+
+fn set_diff_vecs(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c < 0 { out.push(a[i]); i += 1; }
+        else if c > 0 { j += 1; }
+        else { i += 1; j += 1; }
+    }
+    while i < a.len() { out.push(a[i]); i += 1; }
+    out
+}
+
+fn set_contains(heap: &Heap, atoms: &AtomTable, sorted: &[Term], x: Term) -> bool {
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = term_cmp(heap, atoms, sorted[mid], x, false);
+        if c == 0 { return true; }
+        if c < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    false
+}
+
+fn set_is_subset(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> bool {
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c < 0 { return false; }
+        if c == 0 { i += 1; j += 1; }
+        else { j += 1; }
+    }
+    i == a.len()
+}
+
+fn set_is_disjoint(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> bool {
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c == 0 { return false; }
+        if c < 0 { i += 1; } else { j += 1; }
+    }
+    true
+}
+
+fn rel_type_pair(heap: &Heap, atoms: &AtomTable, et: Term) -> Option<(Term, Term)> {
+    if is_any_type(atoms, et) {
+        return Some((et, et));
+    }
+    unpack_pair(heap, et)
+}
+
+pub fn fam_type_pair(heap: &Heap, atoms: &AtomTable, et: Term) -> Option<(Term, Term)> {
+    if is_any_type(atoms, et) {
+        return Some((et, et));
+    }
+    let (kt, vt) = unpack_pair(heap, et)?;
+    let inner = match vt {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Cons(hd, Term::Nil)) => *hd,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((kt, inner))
+}
+
+fn wrap_elem_as_sofs(heap: &mut Heap, atoms: &mut AtomTable, elem: Term, et: Term) -> Term {
+    let inner_opt = match et {
+        Term::Boxed(i) => match heap.get(i) {
+            Some(HeapObj::Cons(hd, Term::Nil)) => Some(*hd),
+            _ => None,
+        },
+        _ => None,
+    };
+    match inner_opt {
+        Some(inner_t) => {
+            let mut tup: Vec<Term> = Vec::new();
+            tup.push(Term::Atom(atoms.intern(b"Set")));
+            tup.push(elem);
+            tup.push(inner_t);
+            heap.alloc_tuple(tup)
+        }
+        None => make_ordset(heap, atoms, elem, et),
+    }
+}
+
+pub fn sofs_wrap_elem(heap: &mut Heap, atoms: &mut AtomTable, elem: Term, et: Term) -> Term {
+    wrap_elem_as_sofs(heap, atoms, elem, et)
+}
+
+fn rel_to_fam_impl(heap: &mut Heap, atoms: &mut AtomTable, r_term: Term) -> Option<Term> {
+    let (elems, et) = unpack_set(heap, atoms, r_term)?;
+    if elems.is_empty() {
+        return Some(make_set(heap, atoms, &[], any_type(atoms)));
+    }
+    let (kt, vt) = rel_type_pair(heap, atoms, et)?;
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < elems.len() {
+        let (k, v) = unpack_pair(heap, elems[i])?;
+        let mut vs: Vec<Term> = Vec::new();
+        vs.push(v);
+        i += 1;
+        while i < elems.len() {
+            let (nk, nv) = unpack_pair(heap, elems[i])?;
+            if term_cmp(heap, atoms, nk, k, false) == 0 {
+                vs.push(nv);
+                i += 1;
+            } else { break; }
+        }
+        let vs_u = usort_terms(heap, atoms, vs);
+        let vl = heap.alloc_list_from_slice(vs_u.as_slice());
+        let mut pair: Vec<Term> = Vec::new();
+        pair.push(k); pair.push(vl);
+        out.push(heap.alloc_tuple(pair));
+    }
+    let mut ft: Vec<Term> = Vec::new();
+    ft.push(kt);
+    ft.push(heap.alloc_cons(vt, Term::Nil));
+    let fam_ty = heap.alloc_tuple(ft);
+    Some(make_set(heap, atoms, out.as_slice(), fam_ty))
+}
+
+fn fam_to_rel_impl(heap: &mut Heap, atoms: &mut AtomTable, f_term: Term) -> Option<Term> {
+    let (elems, et) = unpack_set(heap, atoms, f_term)?;
+    if elems.is_empty() {
+        return Some(make_set(heap, atoms, &[], any_type(atoms)));
+    }
+    let (kt, vt) = fam_type_pair(heap, atoms, et)?;
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < elems.len() {
+        let (k, vl) = unpack_pair(heap, elems[i])?;
+        let vs = list_to_vec(heap, vl)?;
+        let mut j: usize = 0;
+        while j < vs.len() {
+            let mut pair: Vec<Term> = Vec::new();
+            pair.push(k); pair.push(vs[j]);
+            out.push(heap.alloc_tuple(pair));
+            j += 1;
+        }
+        i += 1;
+    }
+    let sorted = usort_terms(heap, atoms, out);
+    let mut rt: Vec<Term> = Vec::new();
+    rt.push(kt); rt.push(vt);
+    let rel_ty = heap.alloc_tuple(rt);
+    Some(make_set(heap, atoms, sorted.as_slice(), rel_ty))
+}
+
+fn fam_binop_impl(heap: &mut Heap, atoms: &mut AtomTable, f1: Term, f2: Term, op: u8) -> Option<Term> {
+    // op: 0 = union, 1 = intersection, 2 = difference
+    let (e1, t1) = unpack_set(heap, atoms, f1)?;
+    let (e2, t2) = unpack_set(heap, atoms, f2)?;
+    let ut = unify_types(heap, atoms, t1, t2)?;
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < e1.len() && j < e2.len() {
+        let (k1, v1) = unpack_pair(heap, e1[i])?;
+        let (k2, v2) = unpack_pair(heap, e2[j])?;
+        let c = term_cmp(heap, atoms, k1, k2, false);
+        if c < 0 {
+            if op == 0 || op == 2 { out.push(e1[i]); }
+            i += 1;
+        } else if c > 0 {
+            if op == 0 { out.push(e2[j]); }
+            j += 1;
+        } else {
+            let s1 = list_to_vec(heap, v1)?;
+            let s2 = list_to_vec(heap, v2)?;
+            let res = if op == 0 {
+                set_union_vecs(heap, atoms, s1.as_slice(), s2.as_slice())
+            } else if op == 1 {
+                set_inter_vecs(heap, atoms, s1.as_slice(), s2.as_slice())
+            } else {
+                set_diff_vecs(heap, atoms, s1.as_slice(), s2.as_slice())
+            };
+            let rl = heap.alloc_list_from_slice(res.as_slice());
+            let mut p: Vec<Term> = Vec::new();
+            p.push(k1); p.push(rl);
+            out.push(heap.alloc_tuple(p));
+            i += 1; j += 1;
+        }
+    }
+    if op == 0 || op == 2 {
+        while i < e1.len() { out.push(e1[i]); i += 1; }
+    }
+    if op == 0 {
+        while j < e2.len() { out.push(e2[j]); j += 1; }
+    }
+    Some(make_set(heap, atoms, out.as_slice(), ut))
+}
+
+fn product_tuple_sets(heap: &mut Heap, atoms: &mut AtomTable, sets: &[Term]) -> Option<Term> {
+    let mut all_elems: Vec<Vec<Term>> = Vec::new();
+    let mut all_types: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < sets.len() {
+        let (es, et) = unpack_set(heap, atoms, sets[i])?;
+        all_elems.push(es);
+        all_types.push(et);
+        i += 1;
+    }
+    let tup_ty = heap.alloc_tuple(all_types);
+    if sets.is_empty() {
+        let empty_t = heap.alloc_tuple(Vec::new());
+        return Some(make_set(heap, atoms, &[empty_t], tup_ty));
+    }
+    let mut acc: Vec<Vec<Term>> = Vec::new();
+    acc.push(Vec::new());
+    i = 0;
+    while i < all_elems.len() {
+        let mut next_acc: Vec<Vec<Term>> = Vec::new();
+        let mut a: usize = 0;
+        while a < acc.len() {
+            let mut b: usize = 0;
+            while b < all_elems[i].len() {
+                let mut row = copy_terms(acc[a].as_slice());
+                row.push(all_elems[i][b]);
+                next_acc.push(row);
+                b += 1;
+            }
+            a += 1;
+        }
+        acc = next_acc;
+        i += 1;
+    }
+    let mut tuples: Vec<Term> = Vec::new();
+    i = 0;
+    while i < acc.len() {
+        tuples.push(heap.alloc_tuple(copy_terms(acc[i].as_slice())));
+        i += 1;
+    }
+    let sorted = usort_terms(heap, atoms, tuples);
+    Some(make_set(heap, atoms, sorted.as_slice(), tup_ty))
+}
+
+fn relative_product_core(heap: &mut Heap, atoms: &mut AtomTable, rels: &[Term], r_opt: Option<Term>) -> Option<Term> {
+    // Given tuple of binary relations {R1, ..., Rn} (and optional binary relation R):
+    // For each key K present in all R_i, form tuples {V1, ..., Vn} from R1[K] x ... x Rn[K].
+    // If R is None: result is [{K, {V1, ..., Vn}}]
+    // If R is Some(R): for each {K, W} in R, emit {{V1, ..., Vn}, W}
+    if rels.is_empty() { return None; }
+    let mut rel_vecs: Vec<Vec<(Term, Term)>> = Vec::new();
+    let mut val_types: Vec<Term> = Vec::new();
+    let mut dom_type = any_type(atoms);
+    let mut i: usize = 0;
+    while i < rels.len() {
+        let (es, et) = unpack_set(heap, atoms, rels[i])?;
+        let (kt, vt) = rel_type_pair(heap, atoms, et)?;
+        dom_type = unify_types(heap, atoms, dom_type, kt)?;
+        val_types.push(vt);
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let mut j: usize = 0;
+        while j < es.len() {
+            pairs.push(unpack_pair(heap, es[j])?);
+            j += 1;
+        }
+        rel_vecs.push(pairs);
+        i += 1;
+    }
+    let v_tup_ty = heap.alloc_tuple(val_types);
+
+    // Collect candidate keys from rel_vecs[0]
+    let mut keys: Vec<Term> = Vec::new();
+    i = 0;
+    while i < rel_vecs[0].len() {
+        keys.push(rel_vecs[0][i].0);
+        i += 1;
+    }
+    keys = usort_terms(heap, atoms, keys);
+
+    let r_pairs_opt: Option<(Vec<(Term, Term)>, Term)> = match r_opt {
+        None => None,
+        Some(rt) => {
+            let (es, et) = unpack_set(heap, atoms, rt)?;
+            let (rkt, rvt) = rel_type_pair(heap, atoms, et)?;
+            dom_type = unify_types(heap, atoms, dom_type, rkt)?;
+            let mut ps: Vec<(Term, Term)> = Vec::new();
+            let mut j: usize = 0;
+            while j < es.len() { ps.push(unpack_pair(heap, es[j])?); j += 1; }
+            Some((ps, rvt))
+        }
+    };
+
+    let mut out: Vec<Term> = Vec::new();
+    let mut ki: usize = 0;
+    while ki < keys.len() {
+        let k = keys[ki];
+        let mut prod: Vec<Vec<Term>> = Vec::new();
+        prod.push(Vec::new());
+        let mut ri: usize = 0;
+        while ri < rel_vecs.len() {
+            let mut vals_for_k: Vec<Term> = Vec::new();
+            let mut j: usize = 0;
+            while j < rel_vecs[ri].len() {
+                if term_cmp(heap, atoms, rel_vecs[ri][j].0, k, false) == 0 {
+                    vals_for_k.push(rel_vecs[ri][j].1);
+                }
+                j += 1;
+            }
+            let mut next_p: Vec<Vec<Term>> = Vec::new();
+            let mut a: usize = 0;
+            while a < prod.len() {
+                let mut b: usize = 0;
+                while b < vals_for_k.len() {
+                    let mut row = copy_terms(prod[a].as_slice());
+                    row.push(vals_for_k[b]);
+                    next_p.push(row);
+                    b += 1;
+                }
+                a += 1;
+            }
+            prod = next_p;
+            if prod.is_empty() { break; }
+            ri += 1;
+        }
+        if !prod.is_empty() {
+            match &r_pairs_opt {
+                None => {
+                    let mut pi: usize = 0;
+                    while pi < prod.len() {
+                        let vt = heap.alloc_tuple(copy_terms(prod[pi].as_slice()));
+                        let mut p: Vec<Term> = Vec::new();
+                        p.push(k); p.push(vt);
+                        out.push(heap.alloc_tuple(p));
+                        pi += 1;
+                    }
+                }
+                Some((rps, _)) => {
+                    let mut rj: usize = 0;
+                    while rj < rps.len() {
+                        if term_cmp(heap, atoms, rps[rj].0, k, false) == 0 {
+                            let w = rps[rj].1;
+                            let mut pi: usize = 0;
+                            while pi < prod.len() {
+                                let vt = heap.alloc_tuple(copy_terms(prod[pi].as_slice()));
+                                let mut p: Vec<Term> = Vec::new();
+                                p.push(vt); p.push(w);
+                                out.push(heap.alloc_tuple(p));
+                                pi += 1;
+                            }
+                        }
+                        rj += 1;
+                    }
+                }
+            }
+        }
+        ki += 1;
+    }
+    let sorted = usort_terms(heap, atoms, out);
+    let res_et = match r_pairs_opt {
+        None => {
+            let mut tp: Vec<Term> = Vec::new();
+            tp.push(dom_type); tp.push(v_tup_ty);
+            heap.alloc_tuple(tp)
+        }
+        Some((_, rvt)) => {
+            let mut tp: Vec<Term> = Vec::new();
+            tp.push(v_tup_ty); tp.push(rvt);
+            heap.alloc_tuple(tp)
+        }
+    };
+    Some(make_set(heap, atoms, sorted.as_slice(), res_et))
+}
+
+// ── Main pure `sofs` dispatcher (all pure exports; HOFs & digraph routed via vm.rt) ──
+
+pub fn dispatch_sofs_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    // empty_set/0
+    if args.is_empty() && bytes_eq(f, b"empty_set") {
+        let u = any_type(atoms);
+        return BifResult::Ok(make_set(heap, atoms, &[], u));
+    }
+    // is_type/1
+    if args.len() == 1 && bytes_eq(f, b"is_type") {
+        return BifResult::Ok(bool_term(is_valid_type(heap, atoms, args[0])));
+    }
+    // is_sofs_set/1, is_set/1, is_empty_set/1
+    if args.len() == 1 && bytes_eq(f, b"is_sofs_set") {
+        return BifResult::Ok(bool_term(is_sofs_any(heap, atoms, args[0])));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_set") {
+        return BifResult::Ok(bool_term(unpack_set(heap, atoms, args[0]).is_some()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_empty_set") {
+        return match unpack_set(heap, atoms, args[0]) {
+            Some((es, _)) => BifResult::Ok(bool_term(es.is_empty())),
+            None => match unpack_ordset(heap, atoms, args[0]) {
+                Some(_) => BifResult::Ok(Term::Atom(ATOM_FALSE)),
+                None => BifResult::Err(ATOM_BADARG),
+            },
+        };
+    }
+    // from_term/1,2
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"from_term") {
+        let ty_opt = if args.len() == 2 { Some(args[1]) } else { None };
+        return match build_from_term(heap, atoms, args[0], ty_opt) {
+            Some(s) => BifResult::Ok(s),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    // from_external/2
+    if args.len() == 2 && bytes_eq(f, b"from_external") {
+        let et_opt = match args[1] {
+            Term::Boxed(i) => match heap.get(i) {
+                Some(HeapObj::Cons(hd, Term::Nil)) => Some(*hd),
+                _ => None,
+            },
+            _ => None,
+        };
+        return match et_opt {
+            Some(et) => {
+                let mut tup: Vec<Term> = Vec::new();
+                tup.push(Term::Atom(atoms.intern(b"Set")));
+                tup.push(args[0]);
+                tup.push(et);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => BifResult::Ok(make_ordset(heap, atoms, args[0], args[1])),
+        };
+    }
+    // to_external/1, type/1, no_elements/1
+    if args.len() == 1 && bytes_eq(f, b"to_external") {
+        return match sofs_to_external(heap, atoms, args[0]) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"type") {
+        return match sofs_full_type(heap, atoms, args[0]) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"no_elements") {
+        if let Some((es, _)) = unpack_set(heap, atoms, args[0]) {
+            return BifResult::Ok(Term::Small(es.len() as i64));
+        }
+        if let Some((data, _)) = unpack_ordset(heap, atoms, args[0]) {
+            if let Some(es) = unpack_tuple(heap, data) {
+                return BifResult::Ok(Term::Small(es.len() as i64));
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    // set/1,2
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"set") {
+        let ty = if args.len() == 2 {
+            args[1]
+        } else {
+            let at = atom_type(atoms);
+            heap.alloc_cons(at, Term::Nil)
+        };
+        return match build_from_term(heap, atoms, args[0], Some(ty)) {
+            Some(s) => BifResult::Ok(s),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    // relation/1,2
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"relation") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let ty = if args.len() == 2 {
+            match args[1] {
+                Term::Small(n) if n >= 0 => {
+                    let tt = make_n_atom_tuple_type(heap, atoms, n as usize);
+                    heap.alloc_cons(tt, Term::Nil)
+                }
+                _ => args[1],
+            }
+        } else if items.is_empty() {
+            let tt = make_n_atom_tuple_type(heap, atoms, 2);
+            heap.alloc_cons(tt, Term::Nil)
+        } else {
+            let arity = match unpack_tuple(heap, items[0]) { Some(v) => v.len(), None => return BifResult::Err(ATOM_BADARG) };
+            let tt = make_n_atom_tuple_type(heap, atoms, arity);
+            heap.alloc_cons(tt, Term::Nil)
+        };
+        return match build_from_term(heap, atoms, args[0], Some(ty)) {
+            Some(s) => BifResult::Ok(s),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    // a_function/1,2
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"a_function") {
+        let ty = if args.len() == 2 {
+            args[1]
+        } else {
+            let tt = make_n_atom_tuple_type(heap, atoms, 2);
+            heap.alloc_cons(tt, Term::Nil)
+        };
+        let s = match build_from_term(heap, atoms, args[0], Some(ty)) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if let Some((es, _)) = unpack_set(heap, atoms, s) {
+            if !check_is_function_elems(heap, atoms, es.as_slice()) {
+                return BifResult::Err(atoms.intern(b"bad_function"));
+            }
+        }
+        return BifResult::Ok(s);
+    }
+    // family/1,2
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"family") {
+        let ty = if args.len() == 2 {
+            args[1]
+        } else {
+            let at = atom_type(atoms);
+            let mut p: Vec<Term> = Vec::new();
+            p.push(at);
+            p.push(heap.alloc_cons(at, Term::Nil));
+            let pt = heap.alloc_tuple(p);
+            heap.alloc_cons(pt, Term::Nil)
+        };
+        let s = match build_from_term(heap, atoms, args[0], Some(ty)) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if let Some((es, _)) = unpack_set(heap, atoms, s) {
+            if !check_is_function_elems(heap, atoms, es.as_slice()) {
+                return BifResult::Err(atoms.intern(b"bad_function"));
+            }
+        }
+        return BifResult::Ok(s);
+    }
+    // from_sets/1, to_sets/1
+    if args.len() == 1 && bytes_eq(f, b"from_sets") {
+        if let Some(items) = list_to_vec(heap, args[0]) {
+            let mut exts: Vec<Term> = Vec::new();
+            let mut et = any_type(atoms);
+            let mut i: usize = 0;
+            while i < items.len() {
+                let d = match sofs_to_external(heap, atoms, items[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let ft = match sofs_full_type(heap, atoms, items[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                et = match unify_types(heap, atoms, et, ft) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+                exts.push(d);
+                i += 1;
+            }
+            let sorted = usort_terms(heap, atoms, exts);
+            return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), et));
+        }
+        if let Some(items) = unpack_tuple(heap, args[0]) {
+            let mut exts: Vec<Term> = Vec::new();
+            let mut tys: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                let d = match sofs_to_external(heap, atoms, items[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let ft = match sofs_full_type(heap, atoms, items[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                exts.push(d);
+                tys.push(ft);
+                i += 1;
+            }
+            let dt = heap.alloc_tuple(exts);
+            let tt = heap.alloc_tuple(tys);
+            return BifResult::Ok(make_ordset(heap, atoms, dt, tt));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 1 && bytes_eq(f, b"to_sets") {
+        if let Some((es, et)) = unpack_set(heap, atoms, args[0]) {
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < es.len() {
+                out.push(wrap_elem_as_sofs(heap, atoms, es[i], et));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if let Some((data, ty)) = unpack_ordset(heap, atoms, args[0]) {
+            let ds = match unpack_tuple(heap, data) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let ts = match unpack_tuple(heap, ty) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if ds.len() != ts.len() { return BifResult::Err(ATOM_BADARG); }
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < ds.len() {
+                out.push(wrap_elem_as_sofs(heap, atoms, ds[i], ts[i]));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_tuple(out));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    // is_equal/2, is_subset/2, is_disjoint/2
+    if args.len() == 2 && bytes_eq(f, b"is_equal") {
+        if let (Some((e1, t1)), Some((e2, t2))) = (unpack_set(heap, atoms, args[0]), unpack_set(heap, atoms, args[1])) {
+            if unify_types(heap, atoms, t1, t2).is_none() { return BifResult::Err(atoms.intern(b"type_mismatch")); }
+            if e1.len() != e2.len() { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+            let mut i: usize = 0;
+            while i < e1.len() {
+                if term_cmp(heap, atoms, e1[i], e2[i], false) != 0 { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if let (Some((d1, t1)), Some((d2, t2))) = (unpack_ordset(heap, atoms, args[0]), unpack_ordset(heap, atoms, args[1])) {
+            if unify_types(heap, atoms, t1, t2).is_none() { return BifResult::Err(atoms.intern(b"type_mismatch")); }
+            return BifResult::Ok(bool_term(term_cmp(heap, atoms, d1, d2, false) == 0));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_subset") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if unify_types(heap, atoms, t1, t2).is_none() { return BifResult::Err(atoms.intern(b"type_mismatch")); }
+        return BifResult::Ok(bool_term(set_is_subset(heap, atoms, e1.as_slice(), e2.as_slice())));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_disjoint") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if unify_types(heap, atoms, t1, t2).is_none() { return BifResult::Err(atoms.intern(b"type_mismatch")); }
+        return BifResult::Ok(bool_term(set_is_disjoint(heap, atoms, e1.as_slice(), e2.as_slice())));
+    }
+    // union/2, intersection/2, difference/2, symdiff/2, symmetric_partition/2
+    if args.len() == 2 && bytes_eq(f, b"union") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let ut = match unify_types(heap, atoms, t1, t2) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let res = set_union_vecs(heap, atoms, e1.as_slice(), e2.as_slice());
+        return BifResult::Ok(make_set(heap, atoms, res.as_slice(), ut));
+    }
+    if args.len() == 2 && bytes_eq(f, b"intersection") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let ut = match unify_types(heap, atoms, t1, t2) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let res = set_inter_vecs(heap, atoms, e1.as_slice(), e2.as_slice());
+        return BifResult::Ok(make_set(heap, atoms, res.as_slice(), ut));
+    }
+    if args.len() == 2 && bytes_eq(f, b"difference") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let ut = match unify_types(heap, atoms, t1, t2) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let res = set_diff_vecs(heap, atoms, e1.as_slice(), e2.as_slice());
+        return BifResult::Ok(make_set(heap, atoms, res.as_slice(), ut));
+    }
+    if args.len() == 2 && bytes_eq(f, b"symdiff") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let ut = match unify_types(heap, atoms, t1, t2) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let d1 = set_diff_vecs(heap, atoms, e1.as_slice(), e2.as_slice());
+        let d2 = set_diff_vecs(heap, atoms, e2.as_slice(), e1.as_slice());
+        let res = set_union_vecs(heap, atoms, d1.as_slice(), d2.as_slice());
+        return BifResult::Ok(make_set(heap, atoms, res.as_slice(), ut));
+    }
+    if args.len() == 2 && bytes_eq(f, b"symmetric_partition") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let ut = match unify_types(heap, atoms, t1, t2) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let only1 = set_diff_vecs(heap, atoms, e1.as_slice(), e2.as_slice());
+        let both = set_inter_vecs(heap, atoms, e1.as_slice(), e2.as_slice());
+        let only2 = set_diff_vecs(heap, atoms, e2.as_slice(), e1.as_slice());
+        let s1 = make_set(heap, atoms, only1.as_slice(), ut);
+        let sb = make_set(heap, atoms, both.as_slice(), ut);
+        let s2 = make_set(heap, atoms, only2.as_slice(), ut);
+        let mut tup: Vec<Term> = Vec::new();
+        tup.push(s1); tup.push(sb); tup.push(s2);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    // union/1, intersection/1
+    if args.len() == 1 && bytes_eq(f, b"union") {
+        let (sets, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let inner_ty = match et {
+            Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Cons(hd, Term::Nil)) => *hd, _ => any_type(atoms) },
+            _ => any_type(atoms),
+        };
+        let mut all: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < sets.len() {
+            if let Some(xs) = list_to_vec(heap, sets[i]) {
+                let mut j: usize = 0;
+                while j < xs.len() { all.push(xs[j]); j += 1; }
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, all);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), inner_ty));
+    }
+    if args.len() == 1 && bytes_eq(f, b"intersection") {
+        let (sets, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if sets.is_empty() { return BifResult::Err(ATOM_BADARG); }
+        let inner_ty = match et {
+            Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Cons(hd, Term::Nil)) => *hd, _ => any_type(atoms) },
+            _ => any_type(atoms),
+        };
+        let mut acc = match list_to_vec(heap, sets[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 1;
+        while i < sets.len() {
+            let nxt = match list_to_vec(heap, sets[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            acc = set_inter_vecs(heap, atoms, acc.as_slice(), nxt.as_slice());
+            i += 1;
+        }
+        return BifResult::Ok(make_set(heap, atoms, acc.as_slice(), inner_ty));
+    }
+    // product/1,2
+    if args.len() == 1 && bytes_eq(f, b"product") {
+        let sets = match unpack_tuple(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match product_tuple_sets(heap, atoms, sets.as_slice()) {
+            Some(s) => BifResult::Ok(s),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"product") {
+        return match product_tuple_sets(heap, atoms, &[args[0], args[1]]) {
+            Some(s) => BifResult::Ok(s),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    // constant_function/2
+    if args.len() == 2 && bytes_eq(f, b"constant_function") {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let val = match sofs_to_external(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let vty = match sofs_full_type(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let mut p: Vec<Term> = Vec::new();
+            p.push(es[i]); p.push(val);
+            out.push(heap.alloc_tuple(p));
+            i += 1;
+        }
+        let mut ft: Vec<Term> = Vec::new();
+        ft.push(et); ft.push(vty);
+        let rty = heap.alloc_tuple(ft);
+        return BifResult::Ok(make_set(heap, atoms, out.as_slice(), rty));
+    }
+    // canonical_relation/1
+    if args.len() == 1 && bytes_eq(f, b"canonical_relation") {
+        let (sets, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let inner_ty = match et {
+            Term::Boxed(i) => match heap.get(i) { Some(HeapObj::Cons(hd, Term::Nil)) => *hd, _ => any_type(atoms) },
+            _ => any_type(atoms),
+        };
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < sets.len() {
+            if let Some(xs) = list_to_vec(heap, sets[i]) {
+                let mut j: usize = 0;
+                while j < xs.len() {
+                    let mut p: Vec<Term> = Vec::new();
+                    p.push(xs[j]); p.push(sets[i]);
+                    out.push(heap.alloc_tuple(p));
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        let mut rt: Vec<Term> = Vec::new();
+        rt.push(inner_ty); rt.push(et);
+        let rty = heap.alloc_tuple(rt);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), rty));
+    }
+    // relation_to_family/1, rel2fam/1, family_to_relation/1, fam2rel/1
+    if args.len() == 1 && (bytes_eq(f, b"relation_to_family") || bytes_eq(f, b"rel2fam")) {
+        return match rel_to_fam_impl(heap, atoms, args[0]) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && (bytes_eq(f, b"family_to_relation") || bytes_eq(f, b"fam2rel")) {
+        return match fam_to_rel_impl(heap, atoms, args[0]) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    // domain/1, range/1, field/1
+    if args.len() == 1 && (bytes_eq(f, b"domain") || bytes_eq(f, b"range") || bytes_eq(f, b"field")) {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (kt, vt) = match rel_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let is_dom = bytes_eq(f, b"domain");
+        let is_rng = bytes_eq(f, b"range");
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, v) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            if is_dom { out.push(k); }
+            else if is_rng { out.push(v); }
+            else { out.push(k); out.push(v); }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        let res_ty = if is_dom { kt } else if is_rng { vt } else {
+            match unify_types(heap, atoms, kt, vt) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) }
+        };
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), res_ty));
+    }
+    // converse/1, inverse/1, is_a_function/1
+    if args.len() == 1 && (bytes_eq(f, b"converse") || bytes_eq(f, b"inverse")) {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (kt, vt) = match rel_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(f, b"inverse") && !check_is_function_elems(heap, atoms, es.as_slice()) {
+            return BifResult::Err(atoms.intern(b"bad_function"));
+        }
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, v) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            let mut p: Vec<Term> = Vec::new();
+            p.push(v); p.push(k);
+            out.push(heap.alloc_tuple(p));
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        if bytes_eq(f, b"inverse") && !check_is_function_elems(heap, atoms, sorted.as_slice()) {
+            return BifResult::Err(atoms.intern(b"bad_function"));
+        }
+        let mut rt: Vec<Term> = Vec::new();
+        rt.push(vt); rt.push(kt);
+        let rty = heap.alloc_tuple(rt);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), rty));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_a_function") {
+        let (es, _) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(bool_term(check_is_function_elems(heap, atoms, es.as_slice())));
+    }
+    // image/2, inverse_image/2
+    if args.len() == 2 && (bytes_eq(f, b"image") || bytes_eq(f, b"inverse_image")) {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (ks, _) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (kt, vt) = match rel_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let is_img = bytes_eq(f, b"image");
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, v) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            if is_img {
+                if set_contains(heap, atoms, ks.as_slice(), k) { out.push(v); }
+            } else if set_contains(heap, atoms, ks.as_slice(), v) {
+                out.push(k);
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), if is_img { vt } else { kt }));
+    }
+    // restriction/2, drestriction/2
+    if args.len() == 2 && (bytes_eq(f, b"restriction") || bytes_eq(f, b"drestriction")) {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (ks, _) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let keep_in = bytes_eq(f, b"restriction");
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, _) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            let hit = set_contains(heap, atoms, ks.as_slice(), k);
+            if hit == keep_in { out.push(es[i]); }
+            i += 1;
+        }
+        return BifResult::Ok(make_set(heap, atoms, out.as_slice(), et));
+    }
+    // strict_relation/1, weak_relation/1
+    if args.len() == 1 && bytes_eq(f, b"strict_relation") {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, v) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            if term_cmp(heap, atoms, k, v, false) != 0 { out.push(es[i]); }
+            i += 1;
+        }
+        return BifResult::Ok(make_set(heap, atoms, out.as_slice(), et));
+    }
+    if args.len() == 1 && bytes_eq(f, b"weak_relation") {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out: Vec<Term> = Vec::new();
+        let mut field: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, v) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            out.push(es[i]);
+            field.push(k); field.push(v);
+            i += 1;
+        }
+        let fu = usort_terms(heap, atoms, field);
+        i = 0;
+        while i < fu.len() {
+            let mut p: Vec<Term> = Vec::new();
+            p.push(fu[i]); p.push(fu[i]);
+            out.push(heap.alloc_tuple(p));
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), et));
+    }
+    // extension/3
+    if args.len() == 3 && bytes_eq(f, b"extension") {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (dom, dt) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let def_v = match sofs_to_external(heap, atoms, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let def_ty = match sofs_full_type(heap, atoms, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (kt, vt) = match rel_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let ukt = match unify_types(heap, atoms, kt, dt) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let uvt = match unify_types(heap, atoms, vt, def_ty) { Some(u) => u, None => return BifResult::Err(atoms.intern(b"type_mismatch")) };
+        let mut existing_ks: Vec<Term> = Vec::new();
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, _) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            existing_ks.push(k);
+            out.push(es[i]);
+            i += 1;
+        }
+        i = 0;
+        while i < dom.len() {
+            if !set_contains(heap, atoms, existing_ks.as_slice(), dom[i]) {
+                let mut p: Vec<Term> = Vec::new();
+                p.push(dom[i]); p.push(def_v);
+                out.push(heap.alloc_tuple(p));
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        let mut rt: Vec<Term> = Vec::new();
+        rt.push(ukt); rt.push(uvt);
+        let rty = heap.alloc_tuple(rt);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), rty));
+    }
+    // composite/2, relative_product1/2, relative_product/1,2, multiple_relative_product/2
+    if args.len() == 2 && (bytes_eq(f, b"composite") || bytes_eq(f, b"relative_product1")) {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (k1t, v1t) = match rel_type_pair(heap, atoms, t1) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let (k2t, v2t) = match rel_type_pair(heap, atoms, t2) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let is_comp = bytes_eq(f, b"composite");
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < e1.len() {
+            let (a, b) = match unpack_pair(heap, e1[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            let mut j: usize = 0;
+            while j < e2.len() {
+                let (c, d) = match unpack_pair(heap, e2[j]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+                if is_comp {
+                    if term_cmp(heap, atoms, b, c, false) == 0 {
+                        let mut p: Vec<Term> = Vec::new();
+                        p.push(a); p.push(d);
+                        out.push(heap.alloc_tuple(p));
+                    }
+                } else if term_cmp(heap, atoms, a, c, false) == 0 {
+                    let mut p: Vec<Term> = Vec::new();
+                    p.push(b); p.push(d);
+                    out.push(heap.alloc_tuple(p));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        let mut rt: Vec<Term> = Vec::new();
+        if is_comp { rt.push(k1t); rt.push(v2t); } else { rt.push(v1t); rt.push(v2t); }
+        let rty = heap.alloc_tuple(rt);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), rty));
+    }
+    if args.len() == 1 && bytes_eq(f, b"relative_product") {
+        let rels = match unpack_tuple(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match relative_product_core(heap, atoms, rels.as_slice(), None) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"relative_product") {
+        if let Some(rels) = unpack_tuple(heap, args[0]) {
+            return match relative_product_core(heap, atoms, rels.as_slice(), Some(args[1])) {
+                Some(v) => BifResult::Ok(v),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        // relative_product(R1, R2) = relative_product({R1, R2})
+        return match relative_product_core(heap, atoms, &[args[0], args[1]], None) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"multiple_relative_product") {
+        let rels = match unpack_tuple(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (r_es, _) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut r_pairs: Vec<Vec<(Term, Term)>> = Vec::new();
+        let mut out_tys: Vec<Term> = Vec::new();
+        let mut ri: usize = 0;
+        while ri < rels.len() {
+            let (es, et) = match unpack_set(heap, atoms, rels[ri]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let (_, vt) = match rel_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            out_tys.push(vt);
+            let mut ps: Vec<(Term, Term)> = Vec::new();
+            let mut j: usize = 0;
+            while j < es.len() { ps.push(match unpack_pair(heap, es[j]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) }); j += 1; }
+            r_pairs.push(ps);
+            ri += 1;
+        }
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < r_es.len() {
+            let tup = match unpack_tuple(heap, r_es[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if tup.len() != r_pairs.len() { return BifResult::Err(ATOM_BADARG); }
+            let mut prod: Vec<Vec<Term>> = Vec::new();
+            prod.push(Vec::new());
+            let mut c: usize = 0;
+            while c < tup.len() {
+                let mut vs: Vec<Term> = Vec::new();
+                let mut j: usize = 0;
+                while j < r_pairs[c].len() {
+                    if term_cmp(heap, atoms, r_pairs[c][j].0, tup[c], false) == 0 {
+                        vs.push(r_pairs[c][j].1);
+                    }
+                    j += 1;
+                }
+                let mut nxt: Vec<Vec<Term>> = Vec::new();
+                let mut a: usize = 0;
+                while a < prod.len() {
+                    let mut b: usize = 0;
+                    while b < vs.len() {
+                        let mut row = copy_terms(prod[a].as_slice());
+                        row.push(vs[b]);
+                        nxt.push(row);
+                        b += 1;
+                    }
+                    a += 1;
+                }
+                prod = nxt;
+                c += 1;
+            }
+            let mut pi: usize = 0;
+            while pi < prod.len() {
+                let vt = heap.alloc_tuple(copy_terms(prod[pi].as_slice()));
+                let mut p: Vec<Term> = Vec::new();
+                p.push(r_es[i]); p.push(vt);
+                out.push(heap.alloc_tuple(p));
+                pi += 1;
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        let (_, r_et) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let vt_ty = heap.alloc_tuple(out_tys);
+        let mut res_t: Vec<Term> = Vec::new();
+        res_t.push(r_et); res_t.push(vt_ty);
+        let rty = heap.alloc_tuple(res_t);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), rty));
+    }
+    // join/4
+    if args.len() == 4 && bytes_eq(f, b"join") {
+        let (e1, t1) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let col1 = match args[1] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let (e2, t2) = match unpack_set(heap, atoms, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let col2 = match args[3] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < e1.len() {
+            let v1 = match unpack_tuple(heap, e1[i]) { Some(v) if col1 < v.len() => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut j: usize = 0;
+            while j < e2.len() {
+                let v2 = match unpack_tuple(heap, e2[j]) { Some(v) if col2 < v.len() => v, _ => return BifResult::Err(ATOM_BADARG) };
+                if term_cmp(heap, atoms, v1[col1], v2[col2], false) == 0 {
+                    let mut row = copy_terms(v1.as_slice());
+                    let mut k: usize = 0;
+                    while k < v2.len() {
+                        if k != col2 { row.push(v2[k]); }
+                        k += 1;
+                    }
+                    out.push(heap.alloc_tuple(row));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, out);
+        let res_ty = match (unpack_tuple(heap, t1), unpack_tuple(heap, t2)) {
+            (Some(tv1), Some(tv2)) => {
+                let mut rt = copy_terms(tv1.as_slice());
+                let mut k: usize = 0;
+                while k < tv2.len() { if k != col2 { rt.push(tv2[k]); } k += 1; }
+                heap.alloc_tuple(rt)
+            }
+            _ => any_type(atoms),
+        };
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), res_ty));
+    }
+    // partition/1
+    if args.len() == 1 && bytes_eq(f, b"partition") {
+        let (sets, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut all_elems: Vec<Term> = Vec::new();
+        let mut parsed_sets: Vec<Vec<Term>> = Vec::new();
+        let mut i: usize = 0;
+        while i < sets.len() {
+            let xs = match list_to_vec(heap, sets[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut j: usize = 0;
+            while j < xs.len() { all_elems.push(xs[j]); j += 1; }
+            parsed_sets.push(xs);
+            i += 1;
+        }
+        let elems = usort_terms(heap, atoms, all_elems);
+        // Group elements having identical membership signature across parsed_sets
+        let mut sigs: Vec<(Vec<usize>, Vec<Term>)> = Vec::new();
+        i = 0;
+        while i < elems.len() {
+            let mut sig: Vec<usize> = Vec::new();
+            let mut si: usize = 0;
+            while si < parsed_sets.len() {
+                if set_contains(heap, atoms, parsed_sets[si].as_slice(), elems[i]) {
+                    sig.push(si);
+                }
+                si += 1;
+            }
+            let mut found = false;
+            let mut gi: usize = 0;
+            while gi < sigs.len() {
+                if sigs[gi].0.len() == sig.len() {
+                    let mut eq = true;
+                    let mut k: usize = 0;
+                    while k < sig.len() { if sigs[gi].0[k] != sig[k] { eq = false; break; } k += 1; }
+                    if eq {
+                        sigs[gi].1.push(elems[i]);
+                        found = true;
+                        break;
+                    }
+                }
+                gi += 1;
+            }
+            if !found {
+                let mut grp: Vec<Term> = Vec::new();
+                grp.push(elems[i]);
+                sigs.push((sig, grp));
+            }
+            i += 1;
+        }
+        let mut blocks: Vec<Term> = Vec::new();
+        i = 0;
+        while i < sigs.len() {
+            blocks.push(heap.alloc_list_from_slice(sigs[i].1.as_slice()));
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, blocks);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), et));
+    }
+    // projection/2 (integer column case; Fun handled in vm.rt)
+    if args.len() == 2 && bytes_eq(f, b"projection") {
+        if let Term::Small(col) = args[0] {
+            if col < 1 { return BifResult::Err(ATOM_BADARG); }
+            let ci = (col - 1) as usize;
+            let (es, et) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < es.len() {
+                let tv = match unpack_tuple(heap, es[i]) { Some(v) if ci < v.len() => v, _ => return BifResult::Err(ATOM_BADARG) };
+                out.push(tv[ci]);
+                i += 1;
+            }
+            let sorted = usort_terms(heap, atoms, out);
+            let res_ty = match unpack_tuple(heap, et) { Some(tv) if ci < tv.len() => tv[ci], _ => any_type(atoms) };
+            return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), res_ty));
+        }
+    }
+    // restriction/3 & drestriction/3 (integer column case; Fun handled in vm.rt)
+    if args.len() == 3 && (bytes_eq(f, b"restriction") || bytes_eq(f, b"drestriction")) {
+        if let Term::Small(col) = args[0] {
+            if col < 1 { return BifResult::Err(ATOM_BADARG); }
+            let ci = (col - 1) as usize;
+            let (es, et) = match unpack_set(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let (ks, _) = match unpack_set(heap, atoms, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let keep_in = bytes_eq(f, b"restriction");
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < es.len() {
+                let tv = match unpack_tuple(heap, es[i]) { Some(v) if ci < v.len() => v, _ => return BifResult::Err(ATOM_BADARG) };
+                if set_contains(heap, atoms, ks.as_slice(), tv[ci]) == keep_in {
+                    out.push(es[i]);
+                }
+                i += 1;
+            }
+            return BifResult::Ok(make_set(heap, atoms, out.as_slice(), et));
+        }
+    }
+    // union_of_family/1, intersection_of_family/1
+    if args.len() == 1 && bytes_eq(f, b"union_of_family") {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (_, vt) = match fam_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let mut all: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (_, vl) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            if let Some(xs) = list_to_vec(heap, vl) {
+                let mut j: usize = 0;
+                while j < xs.len() { all.push(xs[j]); j += 1; }
+            }
+            i += 1;
+        }
+        let sorted = usort_terms(heap, atoms, all);
+        return BifResult::Ok(make_set(heap, atoms, sorted.as_slice(), vt));
+    }
+    if args.len() == 1 && bytes_eq(f, b"intersection_of_family") {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if es.is_empty() { return BifResult::Err(ATOM_BADARG); }
+        let (_, vt) = match fam_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let (_, v0) = match unpack_pair(heap, es[0]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let mut acc = match list_to_vec(heap, v0) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 1;
+        while i < es.len() {
+            let (_, vl) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            let nxt = match list_to_vec(heap, vl) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            acc = set_inter_vecs(heap, atoms, acc.as_slice(), nxt.as_slice());
+            i += 1;
+        }
+        return BifResult::Ok(make_set(heap, atoms, acc.as_slice(), vt));
+    }
+    // family_union/1, family_intersection/1
+    if args.len() == 1 && (bytes_eq(f, b"family_union") || bytes_eq(f, b"family_intersection")) {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let is_u = bytes_eq(f, b"family_union");
+        let (kt, s_vt) = match fam_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, sets_l) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            let sub_sets = match list_to_vec(heap, sets_l) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let merged = if is_u {
+                let mut all: Vec<Term> = Vec::new();
+                let mut j: usize = 0;
+                while j < sub_sets.len() {
+                    if let Some(xs) = list_to_vec(heap, sub_sets[j]) {
+                        let mut m: usize = 0;
+                        while m < xs.len() { all.push(xs[m]); m += 1; }
+                    }
+                    j += 1;
+                }
+                usort_terms(heap, atoms, all)
+            } else {
+                if sub_sets.is_empty() { return BifResult::Err(ATOM_BADARG); }
+                let mut acc = match list_to_vec(heap, sub_sets[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let mut j: usize = 1;
+                while j < sub_sets.len() {
+                    let nxt = match list_to_vec(heap, sub_sets[j]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                    acc = set_inter_vecs(heap, atoms, acc.as_slice(), nxt.as_slice());
+                    j += 1;
+                }
+                acc
+            };
+            let ml = heap.alloc_list_from_slice(merged.as_slice());
+            let mut p: Vec<Term> = Vec::new();
+            p.push(k); p.push(ml);
+            out.push(heap.alloc_tuple(p));
+            i += 1;
+        }
+        let mut ft: Vec<Term> = Vec::new();
+        ft.push(kt); ft.push(s_vt);
+        let fty = heap.alloc_tuple(ft);
+        return BifResult::Ok(make_set(heap, atoms, out.as_slice(), fty));
+    }
+    // family_domain/1, family_range/1, family_field/1
+    if args.len() == 1 && (bytes_eq(f, b"family_domain") || bytes_eq(f, b"family_range") || bytes_eq(f, b"family_field")) {
+        let (es, et) = match unpack_set(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (kt, rel_t) = match fam_type_pair(heap, atoms, et) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let (rt1, rt2) = match rel_type_pair(heap, atoms, rel_t) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let is_d = bytes_eq(f, b"family_domain");
+        let is_r = bytes_eq(f, b"family_range");
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < es.len() {
+            let (k, rel_l) = match unpack_pair(heap, es[i]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+            let pairs = match list_to_vec(heap, rel_l) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut vs: Vec<Term> = Vec::new();
+            let mut j: usize = 0;
+            while j < pairs.len() {
+                let (a, b) = match unpack_pair(heap, pairs[j]) { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+                if is_d { vs.push(a); } else if is_r { vs.push(b); } else { vs.push(a); vs.push(b); }
+                j += 1;
+            }
+            let su = usort_terms(heap, atoms, vs);
+            let sl = heap.alloc_list_from_slice(su.as_slice());
+            let mut p: Vec<Term> = Vec::new();
+            p.push(k); p.push(sl);
+            out.push(heap.alloc_tuple(p));
+            i += 1;
+        }
+        let vt = if is_d { rt1 } else if is_r { rt2 } else {
+            match unify_types(heap, atoms, rt1, rt2) { Some(u) => u, None => any_type(atoms) }
+        };
+        let mut ft: Vec<Term> = Vec::new();
+        ft.push(kt); ft.push(heap.alloc_cons(vt, Term::Nil));
+        let fty = heap.alloc_tuple(ft);
+        return BifResult::Ok(make_set(heap, atoms, out.as_slice(), fty));
+    }
+    // family_union/2, family_intersection/2, family_difference/2
+    if args.len() == 2 && bytes_eq(f, b"family_union") {
+        return match fam_binop_impl(heap, atoms, args[0], args[1], 0) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"family_intersection") {
+        return match fam_binop_impl(heap, atoms, args[0], args[1], 1) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"family_difference") {
+        return match fam_binop_impl(heap, atoms, args[0], args[1], 2) {
+            Some(v) => BifResult::Ok(v),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+
+    BifResult::NotFound
+}

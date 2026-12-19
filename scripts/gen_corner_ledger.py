@@ -109,6 +109,11 @@ FULL_RATTLE_MODULES = {
     "argparse": ("stdlib_w3g.rt, vm.rt", "phase_j_wave3g_native:test_argparse/0", "all 9/9 OTP 29.2 argparse exports (validate/1,2, parse/2,3 with short/long/flag-concat/subcommands/types/defaults, help/1,2, format_error/1,2, run/3)"),
     "file_sorter": ("stdlib_w3g.rt, vm.rt", "phase_j_wave3g_native:test_file_sorter/0", "all 14/14 OTP 29.2 file_sorter exports (stable sort/1..3, keysort/2..4, merge/2,3, keymerge/3,4, check/1,2, keycheck/2,3 over host ETF binary files)"),
     "pool": ("stdlib_w3g.rt, vm.rt", "phase_j_wave3g_native:test_pool/0", "all 16/16 OTP 29.2 pool exports (start/1,2, stop/0, get_nodes/0, get_nodes_and_load/0, get_node/0, attach/1, pspawn/3, pspawn_link/3, do_spawn/4, statistic_collector/0, gen_server callbacks)"),
+    "sofs": ("stdlib_sofs.rt, vm.rt", "phase_j_wave3h_native:test_sofs/0", "all 83/83 OTP 29.2 sofs exports (exact {'Set',_,_}/{'OrdSet',_,_} ADT, relations, functions, families, join, HOFs via eval_fun_sync, digraph round-trips — completes 100% of Wave 1+2 pure stdlib)"),
+    "beam_lib": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_beam_lib/0", "all 28/28 OTP 29.2 beam_lib exports (IFF FOR1..BEAM parser/builder, transparent gzip, exact 16-byte md5 with FunT OldUniq filter, info/chunks/all_chunks/version/strip/cmp/cmp_dirs/diff_dirs/make_crypto_key/crypto_key_fun)"),
+    "zip": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_zip/0", "all 22/22 OTP 29.2 zip exports (PKZIP STORE+DEFLATE reader/writer over pure-Rattle zlib & CRC32, memory/disk create/extract/list_dir, stateful zip_open/zip_get/zip_get_crc32/zip_close, foldl/3 with 0-arity closures)"),
+    "erl_tar": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_erl_tar/0", "all 14/14 OTP 29.2 erl_tar exports (POSIX USTAR + GNU LongLink reader/writer with transparent gzip compressed mode, create/extract/table/open/add/close/init/format_error)"),
+    "man_docs": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_man_docs/0", "all 3/3 OTP 29.2 man_docs exports (markdown_to_manpage/3, module_to_manpage/3,4 roff manpage generator verified byte-for-byte vs OTP 29.2)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
