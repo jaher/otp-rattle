@@ -296,6 +296,39 @@ impl EtsTable {
         Term::Atom(end_atom)
     }
 
+    pub fn prev_key(&self, dst_heap: &mut Heap, atoms: &AtomTable, key_in_dst: Term, end_atom: AtomId) -> Term {
+        if self.rows.is_empty() {
+            return Term::Atom(end_atom);
+        }
+        let mut i: usize = self.rows.len();
+        let mut found = false;
+        while i > 0 {
+            i -= 1;
+            if let Some(rk) = self.row_key(self.rows[i]) {
+                let rk_dst = dst_heap.import_term(&self.heap, rk);
+                let eq = match self.kind {
+                    EtsType::OrderedSet => term_eq_arith(dst_heap, atoms, rk_dst, key_in_dst),
+                    _ => term_eq_exact(dst_heap, atoms, rk_dst, key_in_dst),
+                };
+                if eq {
+                    found = true;
+                } else if found {
+                    return rk_dst;
+                } else {
+                    match self.kind {
+                        EtsType::OrderedSet => {
+                            if term_cmp(dst_heap, atoms, rk_dst, key_in_dst, false) < 0 {
+                                return rk_dst;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Term::Atom(end_atom)
+    }
+
     pub fn delete_object(&mut self, src_heap: &Heap, atoms: &AtomTable, obj_in_src: Term) {
         let obj = self.heap.import_term(src_heap, obj_in_src);
         let mut i: usize = 0;

@@ -403,6 +403,23 @@ impl HostIo {
                 Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"eacces")),
             };
         }
+        if args.len() == 1 && bytes_eq(f, b"make_dir") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return match fs::metadata(p) {
+                Ok(_) => BifResult::Ok(err_tuple(heap, atoms, b"eexist")),
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"enotsup")),
+            };
+        }
+        if args.len() == 1 && bytes_eq(f, b"del_dir") {
+            let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            return match fs::metadata(p) {
+                Ok(_) => BifResult::Ok(err_tuple(heap, atoms, b"enotsup")),
+                Err(_) => BifResult::Ok(err_tuple(heap, atoms, b"enoent")),
+            };
+        }
+        if (args.len() == 3 || args.len() == 4) && (bytes_eq(f, b"advise") || bytes_eq(f, b"allocate")) {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
         if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"read_file_info") || bytes_eq(f, b"read_link_info")) {
             let p = match self.resolve_path(heap, args[0]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
             let mut time_posix = false;
