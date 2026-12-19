@@ -35,6 +35,7 @@ use crate::bifs_math::{
 };
 use crate::bs::slice_binary_bits;
 use crate::code_server::CodeServer;
+use crate::compiler::{dispatch_compiler_vm, push_native_exports_compiler};
 use crate::crypto_asym::dispatch_crypto_asym;
 use crate::crypto_hash::{
     aes_cbc_crypt, aes_ctr_crypt, aes_ecb_crypt, aes_gcm_decrypt, aes_gcm_encrypt, hmac_digest,
@@ -2399,6 +2400,8 @@ impl BeamVm {
         match w5d2_r { BifResult::NotFound => {} other => return other }
         let w6_r = dispatch_wave6_vm(self, pidx, m, f, args);
         match w6_r { BifResult::NotFound => {} other => return other }
+        let comp_r = dispatch_compiler_vm(self, pidx, m, f, args);
+        match comp_r { BifResult::NotFound => {} other => return other }
         if bytes_eq(m, b"prim_net") {
             let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -15138,7 +15141,7 @@ impl BeamVm {
     // Phase J(15) Wave 4c: Native Resident Servers & Full Logger Subsystem
     // ========================================================================
 
-    fn spawn_native_resident(&mut self, pidx: usize, reg_name: Option<AtomId>, link: bool) -> (bool, u64) {
+    pub fn spawn_native_resident(&mut self, pidx: usize, reg_name: Option<AtomId>, link: bool) -> (bool, u64) {
         if let Some(name_a) = reg_name {
             let mut i: usize = 0;
             while i < self.registry.len() {
@@ -23879,12 +23882,13 @@ fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
         push_native_exports_w5d2(mod_bytes, exps);
         push_native_exports_w6a(mod_bytes, exps);
         push_native_exports_w6b(mod_bytes, exps);
+        push_native_exports_compiler(mod_bytes, exps);
     }
 }
 
 
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 201] = [
+    let mods: [&[u8]; 205] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -23925,6 +23929,7 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"erl_scan", b"erl_parse", b"erl_eval", b"eval_bits", b"erl_pp",
         b"erl_lint", b"erl_expand_records", b"epp", b"ms_transform", b"qlc", b"qlc_pt",
         b"pg2", b"user_drv", b"user_sup",
+        b"compile", b"erl_compile", b"erl_compile_server", b"escript",
         b"crypto",
     ];
     let mut i: usize = 0;

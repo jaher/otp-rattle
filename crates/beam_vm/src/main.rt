@@ -8,6 +8,7 @@
 #![targets("x86_64-linux")]
 
 mod atom;
+mod beam_emit;
 mod beh_w5d1;
 mod beh_w5d2;
 mod bifs_data;
@@ -16,6 +17,7 @@ mod bifs_math;
 mod bigint;
 mod bs;
 mod code_server;
+mod compiler;
 mod crypto_asym;
 mod crypto_hash;
 mod dist_tcp;

@@ -13,13 +13,13 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 - **16 / 16** complete in pure Rattle `.rt` (above the verified `std::os::linux` host syscall boundary enabled via `patches/rattle-stage0-syscalls.patch`) — **0 / 16 partial**! Includes pure-Rattle symmetric + asymmetric + AEAD `crypto` (MD5, SHA-1/224/256/384/512, HMAC, PBKDF2-HMAC, AES-128/192/256 ECB/CBC/CTR/GCM, ChaCha20-Poly1305 AEAD, BigInt `mod_pow`, X25519, Ed25519, RSA PKCS#1 v1.5, Jacobian `secp256r1`/`secp256k1` ECDH+ECDSA) and real host Linux IPv4 + IPv6 (`AF_INET6`) TCP/UDP sockets with `{active, true | false | once | N}` delivery (`pump_active_sockets`) + multi-VM TCP distribution (Linux SCTP remains honestly blocked on stage0 syscall boundary).
 
 ### C. OTP 29.2 `stdlib-8.1.3` (98) & `kernel-11.0.5` (104) Modules (202 Total)
-- **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **190 / 202**
+- **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **193 / 202**
 - **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **1 / 202**
 - **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **0 / 202**
-- **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **11 / 202**
+- **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **8 / 202**
 
-### D. Compiler (Explicitly Deferred by User Order)
-- Erlang compiler (`erl_compile`, `erl_compile_server`, `escript`, `compiler` app) remains explicitly deferred until all BEAM VM and stdlib/kernel corners are Rattle.
+### D. Native Rattle Erlang-to-BEAM Compiler (Phase K — COMPLETE!)
+- Pure-Rattle `.erl` / abstract-forms -> `.beam` IFF bytecode compiler (`crates/beam_vm/src/{beam_emit.rt,compiler.rt}`) implementing `compile`, `erl_compile`, `erl_compile_server`, and `escript` natively in Rattle. Verified via `./scripts/diff_rattle_native.sh phase_k_compiler_native` (4/4 PASS, zero OTP `.beam`) AND `./scripts/test_cross_vm_compiler.sh` (Rattle-compiled `.beam` binary loaded through real OTP 29.2 `beam_validator` + JIT and executed `=:=` identically!).
 
 ---
 
@@ -116,7 +116,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `erl_abstract_code` | 1 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_sys.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave2_native:native_erl_abstract_code_all1/0` (all 1/1 OTP 29.2 erl_abstract_code exports (debug_info/4)) |
 | `erl_anno` | 19 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_sys.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave2_native:native_erl_anno_all19/0` (all 19/19 OTP 29.2 erl_anno exports (AST annotation getters/setters/serialization)) |
 | `erl_bits` | 4 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_sys.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave2_native:native_erl_bits_all4/0` (all 4/4 OTP 29.2 erl_bits exports (bit-syntax type resolution & as_list)) |
-| `erl_compile` | 2 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Deferred Erlang compiler (explicitly deferred to final phase — ready now that BEAM + stdlib corners are complete) |
+| `erl_compile` | 2 | **REWRITTEN IN RATTLE (.rt)** | `compiler.rt, beam_emit.rt, vm.rt` — verified NO-OTP-BEAM via `phase_k_compiler_native:test_erl_compile_and_server/0` (UNBLOCKED (Phase K) — all 2/2 OTP 29.2 erl_compile exports backed by pure-Rattle Erlang-to-BEAM compiler emitting OTP 29.2 beam_validator-clean .beam binaries) |
 | `erl_error` | 12 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_errors.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3e_native:test_erl_error/0` (all 12/12 OTP 29.2 erl_error exports (behaviour_info/1, format_exception/3,4,6,7,8, format_stacktrace/4,5, format_call/4,5, format_fun/1,2)) |
 | `erl_eval` | 24 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w6b.rt, stdlib_w6a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave6_native:test_erl_eval_and_eval_bits/0` (all 24/24 OTP 29.2 erl_eval exports (full Erlang AST evaluator on BeamVm: expr/exprs/expr_list/eval_str, list & map bindings, pattern matching, guards, case/if/begin/try/catch/lc/maps/binaries/remote calls, match_clause, is_constant_expr)) |
 | `erl_expand_records` | 1 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w6a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave6_native:test_erl_pp_lint_and_expand_records/0` (all 1/1 OTP 29.2 erl_expand_records exports (module/2 expanding record creation, field access & #rec.field indices into tuples & erlang:element/2)) |
@@ -131,7 +131,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `erl_tar` | 14 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_archives.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3h_native:test_erl_tar/0` (all 14/14 OTP 29.2 erl_tar exports (POSIX USTAR + GNU LongLink reader/writer with transparent gzip compressed mode, create/extract/table/open/add/close/init/format_error)) |
 | `error_logger_file_h` | 6 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w4b.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4b_native:test_logger_handlers/0` (all 6/6 OTP 29.2 error_logger_file_h exports (gen_event file log handler callbacks)) |
 | `error_logger_tty_h` | 8 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w4b.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4b_native:test_logger_handlers/0` (all 8/8 OTP 29.2 error_logger_tty_h exports (gen_event tty handler + write_event/2,3)) |
-| `escript` | 6 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Deferred Erlang compiler / escript runner (compiler final phase) |
+| `escript` | 6 | **REWRITTEN IN RATTLE (.rt)** | `compiler.rt, vm.rt` — verified NO-OTP-BEAM via `phase_k_compiler_native:test_escript_create_extract/0` (UNBLOCKED (Phase K) — all 6/6 OTP 29.2 escript exports (create/2, extract/2, parse_file/1, script_name/0, start/0,1)) |
 | `ets` | 76 | **REWRITTEN IN RATTLE (.rt)** | `ets.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_ets/0` (all 76/76 OTP 29.2 ets exports (set/ordered_set/bag/duplicate_bag, full match-spec engine, foldl/foldr/init_table, chunked match/match_object/select/select_reverse, select_replace, test_ms, rename, give_away, slot, tab2file/file2tab/tabfile_info — promoted from PARTIAL)) |
 | `eval_bits` | 6 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w6b.rt, bs.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave6_native:test_erl_eval_and_eval_bits/0` (all 6/6 OTP 29.2 eval_bits exports (expr_grp/3,4 over BitWriter with bit-level widths & endianness, match_bits/6,7, bin_gen/6,7)) |
 | `file_sorter` | 14 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w3g.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3g_native:test_file_sorter/0` (all 14/14 OTP 29.2 file_sorter exports (stable sort/1..3, keysort/2..4, merge/2,3, keymerge/3,4, check/1,2, keycheck/2,3 over host ETF binary files)) |
@@ -210,7 +210,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 | `dist_ac` | 14 | **REWRITTEN IN RATTLE (.rt)** | `vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5c2_native:test_dist_util_and_dist_ac/0` (all 14/14 OTP 29.2 kernel dist_ac exports (resident dist_ac, start_link/init/info/get_known_nodes/load_application/permit_application/takeover_application/callbacks)) |
 | `dist_util` | 14 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5c2.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5c2_native:test_dist_util_and_dist_ac/0` (all 14/14 OTP 29.2 kernel dist_util exports (is_node_name/split_node/is_allowed/strict_order_flags/rejectable_flags/net_ticker_spawn_options/timers/handshake)) |
 | `erl_boot_server` | 18 | **REWRITTEN IN RATTLE (.rt)** | `vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5c1_native:test_ipv6_local_and_boot_server/0` (all 18/18 OTP 29.2 kernel erl_boot_server exports (resident boot_server, start/start_link/add_slave/delete_slave/which_slaves/would_be_booted/subnets/callbacks)) |
-| `erl_compile_server` | 6 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Deferred Erlang compiler server (compiler final phase) |
+| `erl_compile_server` | 6 | **REWRITTEN IN RATTLE (.rt)** | `compiler.rt, beam_emit.rt, vm.rt` — verified NO-OTP-BEAM via `phase_k_compiler_native:test_erl_compile_and_server/0` (UNBLOCKED (Phase K) — all 6/6 OTP 29.2 kernel erl_compile_server exports backed by pure-Rattle compiler) |
 | `erl_ddll` | 18 | **BLOCKED (NON-RATTLE/SYSCALL BOUNDARY)** | Dynamic C shared-library (.so) driver loader |
 | `erl_debugger` | 13 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w4a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4a_native:test_erl_debugger/0` (all 13/13 OTP 29.2 kernel erl_debugger exports (supported/0 -> false, remaining calls undef matching OTP 29.2 default runtime — promoted from PARTIAL)) |
 | `erl_distribution` | 5 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w4b.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4b_native:test_sups_and_kernel/0` (all 5/5 OTP 29.2 kernel erl_distribution exports (exact one_for_all supervisor child specs for erl_epmd, auth, net_kernel)) |

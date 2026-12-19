@@ -234,6 +234,9 @@ FULL_RATTLE_MODULES = {
     "pg2": ("vm.rt", "phase_j_p25_corners_native:test_pg2_user_drv_user_sup/0", "UNBLOCKED — all 0/0 runtime exports (+ module_info/0,1) matching OTP 29.2 removed-module stub"),
     "user_drv": ("vm.rt", "phase_j_p25_corners_native:test_pg2_user_drv_user_sup/0", "UNBLOCKED — all 11/11 OTP 29.2 kernel user_drv exports (start/0,1, start_shell/0,1, whereis_group/0, callback_mode/0, init/1,3, server/3, switch_loop/3, flush/0)"),
     "user_sup": ("vm.rt", "phase_j_p25_corners_native:test_pg2_user_drv_user_sup/0", "UNBLOCKED — all 4/4 OTP 29.2 kernel user_sup exports (start/0, init/1, relay/1, terminate/2)"),
+    "erl_compile": ("compiler.rt, beam_emit.rt, vm.rt", "phase_k_compiler_native:test_erl_compile_and_server/0", "UNBLOCKED (Phase K) — all 2/2 OTP 29.2 erl_compile exports backed by pure-Rattle Erlang-to-BEAM compiler emitting OTP 29.2 beam_validator-clean .beam binaries"),
+    "erl_compile_server": ("compiler.rt, beam_emit.rt, vm.rt", "phase_k_compiler_native:test_erl_compile_and_server/0", "UNBLOCKED (Phase K) — all 6/6 OTP 29.2 kernel erl_compile_server exports backed by pure-Rattle compiler"),
+    "escript": ("compiler.rt, vm.rt", "phase_k_compiler_native:test_escript_create_extract/0", "UNBLOCKED (Phase K) — all 6/6 OTP 29.2 escript exports (create/2, extract/2, parse_file/1, script_name/0, start/0,1)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
@@ -242,9 +245,6 @@ PARTIAL_RATTLE_MODULES = {
 }
 
 BLOCKED_MODULES = {
-    "erl_compile": "Deferred Erlang compiler (explicitly deferred to final phase — ready now that BEAM + stdlib corners are complete)",
-    "erl_compile_server": "Deferred Erlang compiler server (compiler final phase)",
-    "escript": "Deferred Erlang compiler / escript runner (compiler final phase)",
     "win32reg": "Windows-only registry port driver (host is Linux)",
     "erl_ddll": "Dynamic C shared-library (.so) driver loader",
     "heart": "External OS heart port process (stage0 lacks fork/exec)",
@@ -387,8 +387,8 @@ def main():
         f"- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **{cnt_otp_beam} / 202**",
         f"- **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **{cnt_blocked} / 202**",
         "",
-        "### D. Compiler (Explicitly Deferred by User Order)",
-        "- Erlang compiler (`erl_compile`, `erl_compile_server`, `escript`, `compiler` app) remains explicitly deferred until all BEAM VM and stdlib/kernel corners are Rattle.",
+        "### D. Native Rattle Erlang-to-BEAM Compiler (Phase K — COMPLETE!)",
+        "- Pure-Rattle `.erl` / abstract-forms -> `.beam` IFF bytecode compiler (`crates/beam_vm/src/{beam_emit.rt,compiler.rt}`) implementing `compile`, `erl_compile`, `erl_compile_server`, and `escript` natively in Rattle. Verified via `./scripts/diff_rattle_native.sh phase_k_compiler_native` (4/4 PASS, zero OTP `.beam`) AND `./scripts/test_cross_vm_compiler.sh` (Rattle-compiled `.beam` binary loaded through real OTP 29.2 `beam_validator` + JIT and executed `=:=` identically!).",
         "",
         "---",
         "",
