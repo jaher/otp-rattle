@@ -13,11 +13,13 @@ pub const AF_INET: u32 = 2;
 pub const AF_INET6: u32 = 10;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
+pub const SOCK_SEQPACKET: u32 = 5;
 pub const SOCK_NONBLOCK: u32 = 0x800;
 pub const SOCK_CLOEXEC: u32 = 0x80000;
 pub const SOL_SOCKET: u32 = 1;
 pub const SO_REUSEADDR: u32 = 2;
 pub const IPPROTO_TCP: u32 = 6;
+pub const IPPROTO_SCTP: u32 = 132;
 pub const TCP_NODELAY: u32 = 1;
 pub const MSG_DONTWAIT: u32 = 0x40;
 pub const FIONBIO: u32 = 0x5421;
@@ -50,7 +52,9 @@ pub fn errno_to_atom_bytes(rc: isize) -> &'static [u8] {
     else if e == 32 { b"epipe" }
     else if e == 36 { b"enametoolong" }
     else if e == 39 { b"enotempty" }
+    else if e == 93 { b"eprotonosupport" }
     else if e == 95 { b"enotsup" }
+    else if e == 97 { b"eafnosupport" }
     else if e == 98 { b"eaddrinuse" }
     else if e == 99 { b"eaddrnotavail" }
     else if e == 104 { b"econnreset" }
@@ -543,4 +547,82 @@ pub fn udp6_recvfrom_nonblock(fd: u32) -> (isize, [u16; 8], u16, Vec<u8>) {
     let mut k: usize = 0;
     while k < n { out.push(buf[k]); k += 1; }
     (rc, ip6, port, out)
+}
+
+// =========================================================================
+// 5. Real Host Linux SCTP Sockets (`IPPROTO_SCTP = 132`) & Kernel Version
+// =========================================================================
+
+pub fn sctp_open_host(is_v6: bool, is_stream: bool, port: u16) -> isize {
+    let af = if is_v6 { AF_INET6 } else { AF_INET };
+    let stype = if is_stream { SOCK_STREAM } else { SOCK_SEQPACKET };
+    let fd = linux::socket(af, stype | SOCK_CLOEXEC, IPPROTO_SCTP);
+    if fd < 0 {
+        return fd;
+    }
+    let ufd = fd as u32;
+    set_reuseaddr(ufd);
+    let brc = if is_v6 {
+        let sa = make_sockaddr_in6([0, 0, 0, 0, 0, 0, 0, 1], port);
+        linux::bind(ufd, Some(&sa), 28)
+    } else {
+        let sa = make_sockaddr_in([127, 0, 0, 1], port);
+        linux::bind(ufd, Some(&sa), 16)
+    };
+    if brc < 0 {
+        let _ = unsafe { linux::close(ufd) };
+        return brc;
+    }
+    let _ = set_nonblocking(ufd, true);
+    fd
+}
+
+pub fn sctp_listen_host(fd: u32, backlog: u32) -> isize {
+    linux::listen(fd, backlog)
+}
+
+pub fn sctp_connect_host(fd: u32, ip: [u8; 4], port: u16) -> isize {
+    let sa = make_sockaddr_in(ip, port);
+    linux::connect(fd, Some(&sa), 16)
+}
+
+pub fn sctp_connect6_host(fd: u32, ip6: [u16; 8], port: u16) -> isize {
+    let sa = make_sockaddr_in6(ip6, port);
+    linux::connect(fd, Some(&sa), 28)
+}
+
+/// Reads the live Linux kernel `{Major, Minor, Patch}` via vetted `linux::uname(63)`.
+pub fn host_kernel_version() -> (i64, i64, i64) {
+    let mut buf: [u8; 390] = [0; 390];
+    if linux::uname(&mut buf) < 0 {
+        return (6, 0, 0);
+    }
+    // `struct utsname`: 6 fields of 65 bytes each; field 2 (`release`) starts at byte 130.
+    let mut nums: [i64; 3] = [0, 0, 0];
+    let mut idx: usize = 0;
+    let mut cur: i64 = 0;
+    let mut in_num = false;
+    let mut i: usize = 130;
+    while i < 195 && buf[i] != 0 && idx < 3 {
+        let c = buf[i];
+        if c >= b'0' && c <= b'9' {
+            cur = cur * 10 + ((c - b'0') as i64);
+            in_num = true;
+        } else if in_num {
+            nums[idx] = cur;
+            idx += 1;
+            cur = 0;
+            in_num = false;
+            if c != b'.' {
+                break;
+            }
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    if in_num && idx < 3 {
+        nums[idx] = cur;
+    }
+    (nums[0], nums[1], nums[2])
 }

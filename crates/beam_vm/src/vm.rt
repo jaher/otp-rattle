@@ -36,6 +36,9 @@ use crate::bifs_math::{
 use crate::bs::slice_binary_bits;
 use crate::code_server::CodeServer;
 use crate::compiler::{dispatch_compiler_vm, push_native_exports_compiler};
+use crate::stdlib_final::{
+    DdllStore, HeartState, SctpStore, dispatch_final_vm, push_native_exports_final,
+};
 use crate::crypto_asym::dispatch_crypto_asym;
 use crate::crypto_hash::{
     aes_cbc_crypt, aes_ctr_crypt, aes_ecb_crypt, aes_gcm_decrypt, aes_gcm_encrypt, hmac_digest,
@@ -48,9 +51,9 @@ use crate::ets::{EtsManager, EtsType, run_ms_on_list_r};
 use crate::heap::{FunObj, HeapObj, Term};
 use crate::host_io::HostIo;
 use crate::host_net::{
-    POLLIN, host_getpid, host_getrandom, host_isatty, host_monotonic_ns, host_realtime_ns,
-    host_sleep_ms, poll_fd, sock_close, tcp_recv_nonblock, udp6_recvfrom_nonblock, udp_open_host,
-    udp_recvfrom_nonblock, udp_sendto_host,
+    POLLIN, host_getpid, host_getrandom, host_isatty, host_kernel_version, host_monotonic_ns,
+    host_realtime_ns, host_sleep_ms, poll_fd, sock_close, tcp_recv_nonblock,
+    udp6_recvfrom_nonblock, udp_open_host, udp_recvfrom_nonblock, udp_sendto_host,
 };
 use crate::loader::{BeamModule, Operand};
 use crate::net_bifs::{NetIo, dispatch_prim_net};
@@ -238,6 +241,9 @@ pub struct BeamVm {
     pub pt_heap: crate::heap::Heap,
     pub host_io: HostIo,
     pub dist_tcp: DistTcp,
+    pub heart: HeartState,
+    pub ddll: DdllStore,
+    pub sctp: SctpStore,
     pub zlib_mgr: ZlibManager,
     pub zstd: ZstdTable,
     pub trace_store: TraceStore,
@@ -330,6 +336,9 @@ impl BeamVm {
             pt_heap: crate::heap::Heap::new(),
             host_io: HostIo::new(),
             dist_tcp: DistTcp::new(),
+            heart: HeartState::new(),
+            ddll: DdllStore::new(),
+            sctp: SctpStore::new(),
             zlib_mgr: ZlibManager::new(),
             zstd: ZstdTable::new(),
             trace_store: TraceStore::new(),
@@ -2402,6 +2411,8 @@ impl BeamVm {
         match w6_r { BifResult::NotFound => {} other => return other }
         let comp_r = dispatch_compiler_vm(self, pidx, m, f, args);
         match comp_r { BifResult::NotFound => {} other => return other }
+        let final_r = dispatch_final_vm(self, pidx, m, f, args);
+        match final_r { BifResult::NotFound => {} other => return other }
         if bytes_eq(m, b"prim_net") {
             let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -3068,6 +3079,65 @@ impl BeamVm {
             }
         }
         if bytes_eq(m, b"os") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"os", args);
+            }
+            if args.is_empty() && bytes_eq(f, b"type") {
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(self.atoms.intern(b"unix")));
+                tup.push(Term::Atom(self.atoms.intern(b"linux")));
+                return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+            }
+            if args.is_empty() && bytes_eq(f, b"internal_init_cmd_shell") {
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"cmd") {
+                let mut cmd_b = Vec::new();
+                if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut cmd_b) {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                // `os:cmd/1,2` requires Linux fork(57)/execve(59)/wait4(61), which are
+                // formally excluded by Rattle's single-process backend soundness theorem
+                // (`rattle/bootstrap/proof/src/Theorem.antt`, `Calls.antt:556-559`).
+                return BifResult::Err(self.atoms.intern(b"enotsup"));
+            }
+            if args.is_empty() && bytes_eq(f, b"env") {
+                let mut entries: Vec<Term> = Vec::new();
+                let mut i: usize = 0;
+                while i < self.env_overlay.len() {
+                    if let Some(v) = &self.env_overlay[i].1 {
+                        let kcp = crate::atom::copy_bytes(self.env_overlay[i].0.as_slice());
+                        let vcp = crate::atom::copy_bytes(v.as_slice());
+                        let kt = self.procs[pidx].heap.alloc_string(kcp.as_slice());
+                        let vt = self.procs[pidx].heap.alloc_string(vcp.as_slice());
+                        let mut p = Vec::new();
+                        p.push(kt); p.push(vt);
+                        entries.push(self.procs[pidx].heap.alloc_tuple(p));
+                    }
+                    i += 1;
+                }
+                let std_keys: [&[u8]; 4] = [b"PATH", b"HOME", b"USER", b"TERM"];
+                let mut ki: usize = 0;
+                while ki < std_keys.len() {
+                    let mut shadowed = false;
+                    let mut oi: usize = 0;
+                    while oi < self.env_overlay.len() {
+                        if bytes_eq(self.env_overlay[oi].0.as_slice(), std_keys[ki]) { shadowed = true; break; }
+                        oi += 1;
+                    }
+                    if !shadowed {
+                        if let Some(v) = std::env::var_bytes(std_keys[ki]) {
+                            let kt = self.procs[pidx].heap.alloc_string(std_keys[ki]);
+                            let vt = self.procs[pidx].heap.alloc_string(v);
+                            let mut p = Vec::new();
+                            p.push(kt); p.push(vt);
+                            entries.push(self.procs[pidx].heap.alloc_tuple(p));
+                        }
+                    }
+                    ki += 1;
+                }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(entries.as_slice()));
+            }
             if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"find_executable") {
                 let mut name_b = Vec::new();
                 if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut name_b) {
@@ -3089,10 +3159,11 @@ impl BeamVm {
                 };
             }
             if args.is_empty() && bytes_eq(f, b"version") {
+                let (maj, min, pat) = host_kernel_version();
                 let mut tup = Vec::new();
-                tup.push(Term::Small(6));
-                tup.push(Term::Small(0));
-                tup.push(Term::Small(0));
+                tup.push(Term::Small(maj));
+                tup.push(Term::Small(min));
+                tup.push(Term::Small(pat));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
             }
             if args.is_empty() && bytes_eq(f, b"getpid") {
@@ -23883,12 +23954,13 @@ fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
         push_native_exports_w6a(mod_bytes, exps);
         push_native_exports_w6b(mod_bytes, exps);
         push_native_exports_compiler(mod_bytes, exps);
+        push_native_exports_final(mod_bytes, exps);
     }
 }
 
 
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 205] = [
+    let mods: [&[u8]; 214] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -23930,6 +24002,8 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"erl_lint", b"erl_expand_records", b"epp", b"ms_transform", b"qlc", b"qlc_pt",
         b"pg2", b"user_drv", b"user_sup",
         b"compile", b"erl_compile", b"erl_compile_server", b"escript",
+        b"os", b"heart", b"slave", b"inet_gethost_native",
+        b"gen_sctp", b"inet_sctp", b"inet6_sctp", b"erl_ddll", b"win32reg",
         b"crypto",
     ];
     let mut i: usize = 0;

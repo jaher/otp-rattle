@@ -40,6 +40,7 @@ mod stdlib_dns;
 mod stdlib_errors;
 mod stdlib_fgraph;
 mod stdlib_filelib;
+mod stdlib_final;
 mod stdlib_graph;
 mod stdlib_inet_parse;
 mod stdlib_iolib;
