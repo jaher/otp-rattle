@@ -231,7 +231,7 @@ pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: 
             }
             return BifResult::Ok(heap.alloc_map(pairs));
         }
-        if bytes_eq(name, b"size") || bytes_eq(name, b"keys") || bytes_eq(name, b"values") || bytes_eq(name, b"to_list") {
+        if bytes_eq(name, b"size") || bytes_eq(name, b"keys") || bytes_eq(name, b"values") {
             let pairs_opt = match args[0] {
                 Term::Boxed(idx) => match heap.get(idx) {
                     Some(HeapObj::Map(p)) => Some(copy_pairs(p.as_slice())),
@@ -247,22 +247,10 @@ pub fn dispatch_maps_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args: 
                 while i < pairs.len() { ks.push(pairs[i].0); i += 1; }
                 return BifResult::Ok(heap.alloc_list_from_slice(ks.as_slice()));
             }
-            if bytes_eq(name, b"values") {
-                let mut vs = Vec::new();
-                let mut i: usize = 0;
-                while i < pairs.len() { vs.push(pairs[i].1); i += 1; }
-                return BifResult::Ok(heap.alloc_list_from_slice(vs.as_slice()));
-            }
-            let mut ts = Vec::new();
+            let mut vs = Vec::new();
             let mut i: usize = 0;
-            while i < pairs.len() {
-                let mut t = Vec::new();
-                t.push(pairs[i].0);
-                t.push(pairs[i].1);
-                ts.push(heap.alloc_tuple(t));
-                i += 1;
-            }
-            return BifResult::Ok(heap.alloc_list_from_slice(ts.as_slice()));
+            while i < pairs.len() { vs.push(pairs[i].1); i += 1; }
+            return BifResult::Ok(heap.alloc_list_from_slice(vs.as_slice()));
         }
     }
     if args.len() == 2 {
@@ -832,8 +820,8 @@ pub fn dispatch_binary_bif(heap: &mut Heap, name: &[u8], args: &[Term]) -> BifRe
         }
     }
     if args.len() == 3 && bytes_eq(name, b"part") {
-        let pos = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
-        let len = match args[2] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let pos = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::NotFound };
+        let len = match args[2] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::NotFound };
         return match slice_binary_bits(heap, args[0], pos * 8, len * 8) {
             Some(t) => BifResult::Ok(t),
             None => BifResult::Err(ATOM_BADARG),

@@ -48,13 +48,17 @@ FULL_RATTLE_MODULES = {
     "base64": ("stdlib_pure.rt, vm.rt", "phase_j_wave1_native:native_base64_all13/0", "all 13/13 OTP 29.2 base64 exports (standard/urlsafe, padding true/false, mime_decode, format_error)"),
     "proplists": ("stdlib_pure.rt, vm.rt", "phase_j_wave1_native:native_proplists_all22/0", "all 22/22 OTP 29.2 proplists exports (incl. expand, normalize, split, from_map/to_map)"),
     "ordsets": ("stdlib_pure.rt, vm.rt", "phase_j_wave1_native:native_ordsets_all21/0", "all 21/21 OTP 29.2 ordsets exports (incl. HOFs fold/filter/filtermap/map via eval_fun_sync)"),
+    "orddict": ("stdlib_collections.rt, vm.rt", "phase_j_wave1_native:native_orddict_all21/0", "all 21/21 OTP 29.2 orddict exports (incl. HOFs update/fold/map/filter/merge via eval_fun_sync)"),
+    "queue": ("stdlib_collections.rt, vm.rt", "phase_j_wave1_native:native_queue_all38/0", "all 38/38 OTP 29.2 queue exports (exact Okasaki {R,F} shape + HOFs filter/filtermap/fold/any/all/delete_with*)"),
+    "sets": ("stdlib_collections.rt, vm.rt", "phase_j_wave1_native:native_sets_all23/0", "all 23/23 OTP 29.2 sets exports (both v2 map & v1 hash-tuple + HOFs fold/filter/filtermap/map)"),
+    "maps": ("bifs_data.rt, bifs_extra.rt, vm.rt", "phase_j_wave1_native:native_maps_all34/0", "all 34/34 OTP 29.2 maps exports (incl. iterators ordered/reversed/custom-cmp, HOFs, groups_from_list)"),
+    "binary": ("bifs_data.rt, bifs_extra.rt, vm.rt", "phase_j_wave1_native:native_binary_all31/0", "all 31/31 OTP 29.2 binary exports (incl. encode/decode_hex, join, negative part/bin_to_list, scope/insert_replaced/fun replace)"),
+    "erl_posix_msg": ("stdlib_collections.rt, vm.rt", "phase_j_wave1_native:native_erl_posix_msg_all1/0", "all 1/1 OTP 29.2 kernel erl_posix_msg exports (exact 143-entry POSIX message table + unknown fallback)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
 PARTIAL_RATTLE_MODULES = {
     "lists": ("bifs_data.rt", "Wave 2", "reverse/member/keyfind/keymember/keysearch/keyreplace/keydelete/keystore/sort/usort in .rt; HOFs & remaining ~50 fns still run OTP lists.beam"),
-    "maps": ("bifs_data.rt, bifs_extra.rt", "Wave 2", "get/find/put/remove/is_key/keys/values/from_list/to_list/merge/from_keys/take/update/iterator in .rt; HOFs still run OTP maps.beam"),
-    "binary": ("bifs_data.rt, bifs_extra.rt", "Wave 2", "at/first/last/part/copy/list_to_bin/bin_to_list/compile_pattern/match/matches/split/replace/encode_unsigned/decode_unsigned in .rt; remaining fns run OTP binary.beam"),
     "unicode": ("bifs_extra.rt", "Wave 2", "characters_to_binary/1..3, characters_to_list/1,2, bin_is_7bit/1 in .rt; NFC/NFD/NFKC/NFKD normalization runs OTP unicode.beam"),
     "ets": ("ets.rt, vm.rt", "Wave 3", "new/insert/insert_new/lookup/lookup_element/member/delete/delete_object/delete_all_objects/tab2list/first/last/next/prev/*_lookup/info/1,2/update_element/3,4/update_counter/3,4/select/1,2,3/select_reverse/1,2,3/select_delete/select_count/match/match_object/match_delete/match_spec_compile/is_compiled_ms/match_spec_run/match_spec_run_r/safe_fixtable/take/all/whereis in .rt; tab2file/file2tab/foldl/foldr/fun2ms run OTP ets.beam"),
     "re": ("re_engine.rt, vm.rt", "Wave 3", "Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented"),

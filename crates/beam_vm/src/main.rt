@@ -25,6 +25,7 @@ mod net_bifs;
 mod process;
 mod re_engine;
 mod softfloat;
+mod stdlib_collections;
 mod stdlib_pure;
 mod sys_bifs;
 mod term;
