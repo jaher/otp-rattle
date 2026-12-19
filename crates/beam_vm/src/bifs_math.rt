@@ -336,26 +336,315 @@ pub fn dispatch_erlang_guard_bif(
     BifResult::NotFound
 }
 
-/// Pure soft-float `math:*` BIFs (maps to `erts/emulator/beam/erl_math.c`).
+const F64_TAU: u64 = 0x401921fb54442d18;
+const F64_HALF_PI: u64 = 0x3ff921fb54442d18;
+const F64_PI_6: u64 = 0x3fe0c152382d7365;
+const F64_LN2: u64 = 0x3fe62e42fefa39ef;
+const F64_LN10: u64 = 0x40026bb1bbb55516;
+const F64_HALF: u64 = 0x3fe0000000000000;
+const F64_SQRT2: u64 = 0x3ff6a09e667f3bcd;
+const F64_SQRT3: u64 = 0x3ffbb67ae8584caa;
+const F64_TAN_PI_12: u64 = 0x3fd126145e9ecd56;
+const F64_TWO_OVER_SQRT_PI: u64 = 0x3ff20dd750429b6d;
+const F64_SIGN_BIT: u64 = 0x8000000000000000;
+const F64_INF_POS: u64 = 0x7ff0000000000000;
+
+fn sf_ldexp(x: u64, k: i32) -> u64 {
+    if f64_is_zero(x) || f64_is_nan(x) || f64_is_inf(x) || k == 0 {
+        return x;
+    }
+    let sign = x & F64_SIGN_BIT;
+    let exp = ((x >> 52) & 0x7ff) as i32;
+    let mant = x & 0x000f_ffff_ffff_ffff;
+    if exp == 0 {
+        // Subnormal: multiply/divide iteratively for small shifts
+        let two = f64_from_i64(2);
+        let mut v = x;
+        if k > 0 {
+            let mut i: i32 = 0;
+            while i < k { v = f64_mul(v, two); i += 1; }
+        } else {
+            let mut i: i32 = 0;
+            while i < -k { v = f64_mul(v, F64_HALF); i += 1; }
+        }
+        return v;
+    }
+    let new_exp = exp + k;
+    if new_exp >= 2047 {
+        return sign | F64_INF_POS;
+    }
+    if new_exp <= 0 {
+        let mut v = sign | (1u64 << 52) | mant;
+        let shift = 1 - new_exp;
+        if shift > 60 { return sign; }
+        let mut i: i32 = 0;
+        while i < shift { v = f64_mul(v, F64_HALF); i += 1; }
+        return v;
+    }
+    sign | ((new_exp as u64) << 52) | mant
+}
+
+fn sf_sqrt(x: u64) -> Option<u64> {
+    if f64_cmp(x, F64_ZERO) < 0 { return None; }
+    if f64_is_zero(x) { return Some(F64_ZERO); }
+    let raw_exp = ((x >> 52) & 0x7ff) as i32;
+    let mut g = if raw_exp > 0 && raw_exp < 2047 {
+        let half_e = ((raw_exp - 1023) / 2) + 1023;
+        (half_e as u64) << 52
+    } else {
+        f64_add(x, F64_ONE)
+    };
+    let two = f64_from_i64(2);
+    let mut i: usize = 0;
+    while i < 24 {
+        let q = match f64_div(x, g) { Some(v) => v, None => break };
+        g = match f64_div(f64_add(g, q), two) { Some(v) => v, None => break };
+        i += 1;
+    }
+    Some(g)
+}
+
+fn sf_exp(x: u64) -> u64 {
+    if f64_is_zero(x) { return F64_ONE; }
+    if f64_cmp(x, f64_from_i64(710)) > 0 { return F64_INF_POS; }
+    if f64_cmp(x, f64_from_i64(-746)) < 0 { return F64_ZERO; }
+    // k = round(x / ln(2))
+    let q = match f64_div(x, F64_LN2) { Some(v) => v, None => F64_ZERO };
+    let q_adj = if f64_cmp(q, F64_ZERO) >= 0 { f64_add(q, F64_HALF) } else { f64_sub(q, F64_HALF) };
+    let k = match f64_to_i64_trunc(q_adj) { Some(v) => v as i32, None => 0 };
+    let r = f64_sub(x, f64_mul(f64_from_i64(k as i64), F64_LN2));
+    // Taylor series for exp(r), |r| <= 0.35
+    let mut sum = F64_ONE;
+    let mut term = F64_ONE;
+    let mut n: i64 = 1;
+    while n <= 20 {
+        term = match f64_div(f64_mul(term, r), f64_from_i64(n)) { Some(v) => v, None => F64_ZERO };
+        sum = f64_add(sum, term);
+        n += 1;
+    }
+    sf_ldexp(sum, k)
+}
+
+fn sf_ln(x: u64) -> Option<u64> {
+    if f64_cmp(x, F64_ZERO) <= 0 { return None; }
+    if f64_cmp(x, F64_ONE) == 0 { return Some(F64_ZERO); }
+    // Normalize x = m * 2^e with m in [sqrt(2)/2, sqrt(2)]
+    let mut e: i32 = 0;
+    let mut m = x;
+    let raw_exp = ((m >> 52) & 0x7ff) as i32;
+    if raw_exp > 0 && raw_exp < 2047 {
+        e = raw_exp - 1023;
+        m = (1023u64 << 52) | (m & 0x000f_ffff_ffff_ffff);
+    } else {
+        // Subnormal: scale up by 2^54 first
+        m = sf_ldexp(m, 54);
+        let re2 = ((m >> 52) & 0x7ff) as i32;
+        e = (re2 - 1023) - 54;
+        m = (1023u64 << 52) | (m & 0x000f_ffff_ffff_ffff);
+    }
+    if f64_cmp(m, F64_SQRT2) > 0 {
+        m = f64_mul(m, F64_HALF);
+        e += 1;
+    }
+    // t = (m - 1) / (m + 1), ln(m) = 2 * (t + t^3/3 + t^5/5 + ...)
+    let t = match f64_div(f64_sub(m, F64_ONE), f64_add(m, F64_ONE)) { Some(v) => v, None => F64_ZERO };
+    let t2 = f64_mul(t, t);
+    let mut sum = t;
+    let mut p = t;
+    let mut denom: i64 = 3;
+    while denom <= 29 {
+        p = f64_mul(p, t2);
+        let add = match f64_div(p, f64_from_i64(denom)) { Some(v) => v, None => F64_ZERO };
+        sum = f64_add(sum, add);
+        denom += 2;
+    }
+    let ln_m = f64_mul(f64_from_i64(2), sum);
+    Some(f64_add(ln_m, f64_mul(f64_from_i64(e as i64), F64_LN2)))
+}
+
+fn sf_reduce_trig(x: u64) -> u64 {
+    // Reduce x into [-pi, pi]
+    let q = match f64_div(x, F64_TAU) { Some(v) => v, None => F64_ZERO };
+    let q_adj = if f64_cmp(q, F64_ZERO) >= 0 { f64_add(q, F64_HALF) } else { f64_sub(q, F64_HALF) };
+    let k = match f64_to_i64_trunc(q_adj) { Some(v) => v, None => 0 };
+    f64_sub(x, f64_mul(f64_from_i64(k), F64_TAU))
+}
+
+fn sf_sin(x: u64) -> u64 {
+    if f64_is_zero(x) { return x; }
+    let mut r = sf_reduce_trig(x);
+    let mut sign_flip = false;
+    if f64_cmp(r, F64_ZERO) < 0 {
+        r = f64_neg(r);
+        sign_flip = true;
+    }
+    if f64_cmp(r, F64_HALF_PI) > 0 {
+        r = f64_sub(F64_PI, r);
+    }
+    // Taylor series for sin(r), r in [0, pi/2]
+    let r2 = f64_mul(r, r);
+    let mut sum = r;
+    let mut term = r;
+    let mut k: i64 = 1;
+    while k <= 12 {
+        let d = (2 * k) * (2 * k + 1);
+        term = match f64_div(f64_mul(f64_neg(term), r2), f64_from_i64(d)) { Some(v) => v, None => F64_ZERO };
+        sum = f64_add(sum, term);
+        k += 1;
+    }
+    if sign_flip { f64_neg(sum) } else { sum }
+}
+
+fn sf_cos(x: u64) -> u64 {
+    if f64_is_zero(x) { return F64_ONE; }
+    let mut r = f64_abs(sf_reduce_trig(x));
+    let mut sign_flip = false;
+    if f64_cmp(r, F64_HALF_PI) > 0 {
+        r = f64_sub(F64_PI, r);
+        sign_flip = true;
+    }
+    let r2 = f64_mul(r, r);
+    let mut sum = F64_ONE;
+    let mut term = F64_ONE;
+    let mut k: i64 = 1;
+    while k <= 12 {
+        let d = (2 * k - 1) * (2 * k);
+        term = match f64_div(f64_mul(f64_neg(term), r2), f64_from_i64(d)) { Some(v) => v, None => F64_ZERO };
+        sum = f64_add(sum, term);
+        k += 1;
+    }
+    if sign_flip { f64_neg(sum) } else { sum }
+}
+
+fn sf_atan(x: u64) -> u64 {
+    if f64_is_zero(x) { return x; }
+    let neg = f64_cmp(x, F64_ZERO) < 0;
+    let mut a = f64_abs(x);
+    let mut inv = false;
+    if f64_cmp(a, F64_ONE) > 0 {
+        a = match f64_div(F64_ONE, a) { Some(v) => v, None => F64_ZERO };
+        inv = true;
+    }
+    let mut shifted = false;
+    if f64_cmp(a, F64_TAN_PI_12) > 0 {
+        let num = f64_sub(f64_mul(a, F64_SQRT3), F64_ONE);
+        let den = f64_add(a, F64_SQRT3);
+        a = match f64_div(num, den) { Some(v) => v, None => F64_ZERO };
+        shifted = true;
+    }
+    // |a| <= 0.268 -> Taylor series converges to < 1e-16 in 12 terms
+    let a2 = f64_mul(a, a);
+    let mut sum = a;
+    let mut p = a;
+    let mut k: i64 = 1;
+    while k <= 14 {
+        p = f64_mul(f64_neg(p), a2);
+        let add = match f64_div(p, f64_from_i64(2 * k + 1)) { Some(v) => v, None => F64_ZERO };
+        sum = f64_add(sum, add);
+        k += 1;
+    }
+    if shifted { sum = f64_add(F64_PI_6, sum); }
+    if inv { sum = f64_sub(F64_HALF_PI, sum); }
+    if neg { f64_neg(sum) } else { sum }
+}
+
+fn sf_atan2(y: u64, x: u64) -> u64 {
+    let cx = f64_cmp(x, F64_ZERO);
+    let cy = f64_cmp(y, F64_ZERO);
+    if cx > 0 {
+        let q = match f64_div(y, x) { Some(v) => v, None => F64_ZERO };
+        return sf_atan(q);
+    }
+    if cx < 0 {
+        let q = match f64_div(y, x) { Some(v) => v, None => F64_ZERO };
+        let base = sf_atan(q);
+        return if cy >= 0 { f64_add(base, F64_PI) } else { f64_sub(base, F64_PI) };
+    }
+    if cy > 0 { return F64_HALF_PI; }
+    if cy < 0 { return f64_neg(F64_HALF_PI); }
+    F64_ZERO
+}
+
+fn sf_erf(x: u64) -> u64 {
+    if f64_is_zero(x) { return F64_ZERO; }
+    let neg = f64_cmp(x, F64_ZERO) < 0;
+    let ax = f64_abs(x);
+    let res = if f64_cmp(ax, f64_from_i64(6)) >= 0 {
+        F64_ONE
+    } else if f64_cmp(ax, f64_from_i64(4)) <= 0 {
+        // Convergent series: erf(x) = (2/sqrt(pi)) * exp(-x^2) * sum_{n>=0} (2^n x^(2n+1)) / (1*3*5*...*(2n+1))
+        let x2 = f64_mul(ax, ax);
+        let two_x2 = f64_mul(f64_from_i64(2), x2);
+        let mut sum = ax;
+        let mut term = ax;
+        let mut n: i64 = 1;
+        while n <= 60 {
+            term = match f64_div(f64_mul(term, two_x2), f64_from_i64(2 * n + 1)) { Some(v) => v, None => F64_ZERO };
+            let next = f64_add(sum, term);
+            if next == sum { break; }
+            sum = next;
+            n += 1;
+        }
+        let ex = sf_exp(f64_neg(x2));
+        f64_mul(f64_mul(F64_TWO_OVER_SQRT_PI, ex), sum)
+    } else {
+        // Asymptotic continued fraction for erfc(ax) -> 1 - erfc(ax)
+        let x2 = f64_mul(ax, ax);
+        let mut cf = F64_ZERO;
+        let mut n: i64 = 24;
+        while n >= 1 {
+            let num = f64_mul(f64_from_i64(n), F64_HALF);
+            let den = f64_add(ax, cf);
+            cf = match f64_div(num, den) { Some(v) => v, None => F64_ZERO };
+            n -= 1;
+        }
+        let erfc_v = match f64_div(f64_mul(f64_mul(F64_HALF, F64_TWO_OVER_SQRT_PI), sf_exp(f64_neg(x2))), f64_add(ax, cf)) {
+            Some(v) => v,
+            None => F64_ZERO,
+        };
+        f64_sub(F64_ONE, erfc_v)
+    };
+    if neg { f64_neg(res) } else { res }
+}
+
+fn sf_pow(base: u64, exp: u64) -> Option<u64> {
+    if f64_is_zero(exp) { return Some(F64_ONE); }
+    if f64_cmp(base, F64_ONE) == 0 { return Some(F64_ONE); }
+    // Check if exp is an exact integer (handles negative base too!)
+    if let Some(ei) = f64_to_i64_trunc(exp) {
+        if f64_cmp(f64_from_i64(ei), exp) == 0 && ei > -1000000 && ei < 1000000 {
+            let neg = ei < 0;
+            let mut e: u64 = if neg { (0i64 - ei) as u64 } else { ei as u64 };
+            let mut acc = F64_ONE;
+            let mut cur = base;
+            while e > 0 {
+                if (e & 1) != 0 { acc = f64_mul(acc, cur); }
+                cur = f64_mul(cur, cur);
+                e >>= 1;
+            }
+            if neg {
+                return f64_div(F64_ONE, acc);
+            }
+            return Some(acc);
+        }
+    }
+    if f64_is_zero(base) {
+        return if f64_cmp(exp, F64_ZERO) > 0 { Some(F64_ZERO) } else { None };
+    }
+    let ln_b = sf_ln(base)?;
+    Some(sf_exp(f64_mul(exp, ln_b)))
+}
+
+/// Complete pure soft-float `math:*` module (all 26 OTP 29.2 exports; maps to `erts/emulator/beam/erl_math.c`).
 pub fn dispatch_math_bif(heap: &mut Heap, name: &[u8], args: &[Term]) -> BifResult {
-    if args.is_empty() && bytes_eq(name, b"pi") {
-        return BifResult::Ok(heap.alloc_float(F64_PI));
+    if args.is_empty() {
+        if bytes_eq(name, b"pi") { return BifResult::Ok(heap.alloc_float(F64_PI)); }
+        if bytes_eq(name, b"tau") { return BifResult::Ok(heap.alloc_float(F64_TAU)); }
     }
     if args.len() == 1 {
         let x = match term_to_f64_bits(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
         if bytes_eq(name, b"sqrt") {
-            if f64_cmp(x, F64_ZERO) < 0 { return BifResult::Err(ATOM_BADARITH); }
-            if f64_is_zero(x) { return BifResult::Ok(heap.alloc_float(F64_ZERO)); }
-            // Newton-Raphson sqrt over softfloat (16 iterations -> full 53-bit precision).
-            let mut g = f64_add(x, F64_ONE);
-            let two = f64_from_i64(2);
-            let mut i: usize = 0;
-            while i < 24 {
-                let q = match f64_div(x, g) { Some(v) => v, None => break };
-                g = match f64_div(f64_add(g, q), two) { Some(v) => v, None => break };
-                i += 1;
-            }
-            return check_float_res(heap, g);
+            return match sf_sqrt(x) { Some(v) => check_float_res(heap, v), None => BifResult::Err(ATOM_BADARITH) };
         }
         if bytes_eq(name, b"ceil") || bytes_eq(name, b"floor") {
             let r = bif_unary(heap, name, args[0]);
@@ -364,25 +653,92 @@ pub fn dispatch_math_bif(heap: &mut Heap, name: &[u8], args: &[Term]) -> BifResu
                 other => other,
             };
         }
-    }
-    if args.len() == 2 && bytes_eq(name, b"pow") {
-        let base = match term_to_f64_bits(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
-        let exp_i = match args[1] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARITH) };
-        let neg = exp_i < 0;
-        let mut e: u64 = if neg { (0i64 - exp_i) as u64 } else { exp_i as u64 };
-        let mut acc = F64_ONE;
-        let mut cur = base;
-        while e > 0 {
-            if (e & 1) != 0 { acc = f64_mul(acc, cur); }
-            cur = f64_mul(cur, cur);
-            e >>= 1;
+        if bytes_eq(name, b"exp") { return check_float_res(heap, sf_exp(x)); }
+        if bytes_eq(name, b"log") {
+            return match sf_ln(x) { Some(v) => check_float_res(heap, v), None => BifResult::Err(ATOM_BADARITH) };
         }
-        let res = if neg {
-            match f64_div(F64_ONE, acc) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) }
-        } else {
-            acc
-        };
-        return check_float_res(heap, res);
+        if bytes_eq(name, b"log2") {
+            return match sf_ln(x) {
+                Some(v) => match f64_div(v, F64_LN2) { Some(q) => check_float_res(heap, q), None => BifResult::Err(ATOM_BADARITH) },
+                None => BifResult::Err(ATOM_BADARITH),
+            };
+        }
+        if bytes_eq(name, b"log10") {
+            return match sf_ln(x) {
+                Some(v) => match f64_div(v, F64_LN10) { Some(q) => check_float_res(heap, q), None => BifResult::Err(ATOM_BADARITH) },
+                None => BifResult::Err(ATOM_BADARITH),
+            };
+        }
+        if bytes_eq(name, b"sin") { return check_float_res(heap, sf_sin(x)); }
+        if bytes_eq(name, b"cos") { return check_float_res(heap, sf_cos(x)); }
+        if bytes_eq(name, b"tan") {
+            let s = sf_sin(x);
+            let c = sf_cos(x);
+            return match f64_div(s, c) { Some(q) => check_float_res(heap, q), None => BifResult::Err(ATOM_BADARITH) };
+        }
+        if bytes_eq(name, b"asin") {
+            if f64_cmp(f64_abs(x), F64_ONE) > 0 { return BifResult::Err(ATOM_BADARITH); }
+            let d = match sf_sqrt(f64_sub(F64_ONE, f64_mul(x, x))) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return check_float_res(heap, sf_atan2(x, d));
+        }
+        if bytes_eq(name, b"acos") {
+            if f64_cmp(f64_abs(x), F64_ONE) > 0 { return BifResult::Err(ATOM_BADARITH); }
+            let d = match sf_sqrt(f64_sub(F64_ONE, f64_mul(x, x))) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return check_float_res(heap, f64_sub(F64_HALF_PI, sf_atan2(x, d)));
+        }
+        if bytes_eq(name, b"atan") { return check_float_res(heap, sf_atan(x)); }
+        if bytes_eq(name, b"sinh") {
+            let ep = sf_exp(x);
+            let em = sf_exp(f64_neg(x));
+            return check_float_res(heap, f64_mul(f64_sub(ep, em), F64_HALF));
+        }
+        if bytes_eq(name, b"cosh") {
+            let ep = sf_exp(x);
+            let em = sf_exp(f64_neg(x));
+            return check_float_res(heap, f64_mul(f64_add(ep, em), F64_HALF));
+        }
+        if bytes_eq(name, b"tanh") {
+            if f64_cmp(x, f64_from_i64(20)) > 0 { return BifResult::Ok(heap.alloc_float(F64_ONE)); }
+            if f64_cmp(x, f64_from_i64(-20)) < 0 { return BifResult::Ok(heap.alloc_float(f64_neg(F64_ONE))); }
+            let e2 = sf_exp(f64_mul(f64_from_i64(2), x));
+            let res = match f64_div(f64_sub(e2, F64_ONE), f64_add(e2, F64_ONE)) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return check_float_res(heap, res);
+        }
+        if bytes_eq(name, b"asinh") {
+            let neg = f64_cmp(x, F64_ZERO) < 0;
+            let ax = f64_abs(x);
+            let sq = match sf_sqrt(f64_add(f64_mul(ax, ax), F64_ONE)) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            let r = match sf_ln(f64_add(ax, sq)) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return check_float_res(heap, if neg { f64_neg(r) } else { r });
+        }
+        if bytes_eq(name, b"acosh") {
+            if f64_cmp(x, F64_ONE) < 0 { return BifResult::Err(ATOM_BADARITH); }
+            let sq = match sf_sqrt(f64_sub(f64_mul(x, x), F64_ONE)) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return match sf_ln(f64_add(x, sq)) { Some(v) => check_float_res(heap, v), None => BifResult::Err(ATOM_BADARITH) };
+        }
+        if bytes_eq(name, b"atanh") {
+            if f64_cmp(f64_abs(x), F64_ONE) >= 0 { return BifResult::Err(ATOM_BADARITH); }
+            let q = match f64_div(f64_add(F64_ONE, x), f64_sub(F64_ONE, x)) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            return match sf_ln(q) { Some(v) => check_float_res(heap, f64_mul(F64_HALF, v)), None => BifResult::Err(ATOM_BADARITH) };
+        }
+        if bytes_eq(name, b"erf") { return check_float_res(heap, sf_erf(x)); }
+        if bytes_eq(name, b"erfc") { return check_float_res(heap, f64_sub(F64_ONE, sf_erf(x))); }
+    }
+    if args.len() == 2 {
+        let a = match term_to_f64_bits(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match term_to_f64_bits(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(name, b"pow") {
+            return match sf_pow(a, b) { Some(v) => check_float_res(heap, v), None => BifResult::Err(ATOM_BADARITH) };
+        }
+        if bytes_eq(name, b"atan2") {
+            return check_float_res(heap, sf_atan2(a, b));
+        }
+        if bytes_eq(name, b"fmod") {
+            if f64_is_zero(b) { return BifResult::Err(ATOM_BADARITH); }
+            let q = match f64_div(a, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
+            let qi = match f64_to_i64_trunc(q) { Some(v) => f64_from_i64(v), None => q };
+            return check_float_res(heap, f64_sub(a, f64_mul(qi, b)));
+        }
     }
     BifResult::NotFound
 }

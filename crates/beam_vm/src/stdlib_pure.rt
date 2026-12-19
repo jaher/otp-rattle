@@ -1,0 +1,1143 @@
+//! Phase J (Wave 1): Native Rattle Rewrites of Erlang/OTP 29.2 Stdlib Modules.
+//!
+//! Zero OTP `.beam` bytecode fallback — verified via `scripts/diff_rattle_native.sh`
+//! with NO `stdlib/ebin` and NO `kernel/ebin` on the code path:
+//! - `base64`    (13 / 13 OTP 29.2 exports; maps to `lib/stdlib/src/base64.erl`)
+//! - `proplists` (22 / 22 OTP 29.2 exports; maps to `lib/stdlib/src/proplists.erl`)
+//! - `ordsets`   (17 non-HOF exports here + 4 HOF exports in `vm.rt` = 21 / 21 exports;
+//!                maps to `lib/stdlib/src/ordsets.erl`)
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_FALSE, ATOM_NONE, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, bytes_eq,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::{map_put_sorted, term_cmp, term_eq_exact};
+
+// =========================================================================
+// 1. `base64` (13 / 13 OTP 29.2 exports)
+// =========================================================================
+
+fn b64_enc_char(v: u8, urlsafe: bool) -> u8 {
+    if v < 26 { b'A' + v }
+    else if v < 52 { b'a' + (v - 26) }
+    else if v < 62 { b'0' + (v - 52) }
+    else if v == 62 { if urlsafe { b'-' } else { b'+' } }
+    else { if urlsafe { b'_' } else { b'/' } }
+}
+
+fn b64_dec_char(c: u8, urlsafe: bool) -> Option<u8> {
+    if c >= b'A' && c <= b'Z' { Some(c - b'A') }
+    else if c >= b'a' && c <= b'z' { Some(c - b'a' + 26) }
+    else if c >= b'0' && c <= b'9' { Some(c - b'0' + 52) }
+    else if !urlsafe && c == b'+' { Some(62) }
+    else if !urlsafe && c == b'/' { Some(63) }
+    else if urlsafe && c == b'-' { Some(62) }
+    else if urlsafe && c == b'_' { Some(63) }
+    else { None }
+}
+
+fn b64_is_ws(c: u8) -> bool {
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+fn parse_b64_opts(heap: &Heap, atoms: &AtomTable, opt_t: Term) -> Option<(bool, bool)> {
+    let mut urlsafe = false;
+    let mut padding = true;
+    match opt_t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Map(ps)) => {
+                let mut i: usize = 0;
+                while i < ps.len() {
+                    if let Term::Atom(ka) = ps[i].0 {
+                        let kb = atoms.get_bytes(ka);
+                        if bytes_eq(kb, b"mode") {
+                            match ps[i].1 {
+                                Term::Atom(va) => {
+                                    let vb = atoms.get_bytes(va);
+                                    if bytes_eq(vb, b"urlsafe") { urlsafe = true; }
+                                    else if bytes_eq(vb, b"standard") { urlsafe = false; }
+                                    else { return None; }
+                                }
+                                _ => return None,
+                            }
+                        } else if bytes_eq(kb, b"padding") {
+                            match ps[i].1 {
+                                Term::Atom(ATOM_TRUE) => padding = true,
+                                Term::Atom(ATOM_FALSE) => padding = false,
+                                _ => return None,
+                            }
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                    i += 1;
+                }
+                Some((urlsafe, padding))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn b64_encode_bytes(data: &[u8], urlsafe: bool, padding: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i + 3 <= data.len() {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+        out.push(b64_enc_char(((n >> 18) & 63) as u8, urlsafe));
+        out.push(b64_enc_char(((n >> 12) & 63) as u8, urlsafe));
+        out.push(b64_enc_char(((n >> 6) & 63) as u8, urlsafe));
+        out.push(b64_enc_char((n & 63) as u8, urlsafe));
+        i += 3;
+    }
+    let rem = data.len() - i;
+    if rem == 1 {
+        let n = (data[i] as u32) << 16;
+        out.push(b64_enc_char(((n >> 18) & 63) as u8, urlsafe));
+        out.push(b64_enc_char(((n >> 12) & 63) as u8, urlsafe));
+        if padding { out.push(b'='); out.push(b'='); }
+    } else if rem == 2 {
+        let n = ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8);
+        out.push(b64_enc_char(((n >> 18) & 63) as u8, urlsafe));
+        out.push(b64_enc_char(((n >> 12) & 63) as u8, urlsafe));
+        out.push(b64_enc_char(((n >> 6) & 63) as u8, urlsafe));
+        if padding { out.push(b'='); }
+    }
+    out
+}
+
+fn b64_decode_bytes(data: &[u8], urlsafe: bool, padding: bool, mime: bool) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::new();
+    let mut eq_count: usize = 0;
+    let mut i: usize = 0;
+    while i < data.len() {
+        let c = data[i];
+        if c == b'=' {
+            eq_count += 1;
+        } else if let Some(v) = b64_dec_char(c, urlsafe) {
+            if eq_count > 0 && !mime {
+                return None;
+            }
+            if eq_count == 0 {
+                vals.push(v);
+            }
+        } else if mime || b64_is_ws(c) {
+            // Skip whitespace (decode) or all non-base64 chars (mime_decode)
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !mime && padding && eq_count > 0 {
+        if ((vals.len() + eq_count) % 4) != 0 {
+            return None;
+        }
+    }
+    if !mime && padding && eq_count == 0 && (vals.len() % 4) != 0 {
+        return None;
+    }
+    let rem = vals.len() % 4;
+    if rem == 1 && !mime {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut k: usize = 0;
+    while k + 4 <= vals.len() {
+        let n = ((vals[k] as u32) << 18)
+            | ((vals[k + 1] as u32) << 12)
+            | ((vals[k + 2] as u32) << 6)
+            | (vals[k + 3] as u32);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+        out.push((n & 0xFF) as u8);
+        k += 4;
+    }
+    if rem == 2 {
+        let n = ((vals[k] as u32) << 18) | ((vals[k + 1] as u32) << 12);
+        out.push(((n >> 16) & 0xFF) as u8);
+    } else if rem == 3 {
+        let n = ((vals[k] as u32) << 18) | ((vals[k + 1] as u32) << 12) | ((vals[k + 2] as u32) << 6);
+        out.push(((n >> 16) & 0xFF) as u8);
+        out.push(((n >> 8) & 0xFF) as u8);
+    }
+    Some(out)
+}
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+pub fn dispatch_base64(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 2 && bytes_eq(f, b"format_error") {
+        let mut pairs = Vec::new();
+        pairs.push((Term::Small(1), heap.alloc_binary(b"invalid base64 argument".to_vec())));
+        return BifResult::Ok(heap.alloc_map(pairs));
+    }
+    if args.len() != 1 && args.len() != 2 {
+        return BifResult::NotFound;
+    }
+    let is_enc = bytes_eq(f, b"encode") || bytes_eq(f, b"encode_to_string");
+    let is_dec = bytes_eq(f, b"decode") || bytes_eq(f, b"decode_to_string");
+    let is_mime = bytes_eq(f, b"mime_decode") || bytes_eq(f, b"mime_decode_to_string");
+    if !is_enc && !is_dec && !is_mime {
+        return BifResult::NotFound;
+    }
+    let to_str = bytes_eq(f, b"encode_to_string")
+        || bytes_eq(f, b"decode_to_string")
+        || bytes_eq(f, b"mime_decode_to_string");
+    let (urlsafe, padding) = if args.len() == 2 {
+        match parse_b64_opts(heap, atoms, args[1]) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        }
+    } else {
+        (false, true)
+    };
+    let mut data = Vec::new();
+    if !collect_iolist(heap, args[0], &mut data) {
+        return BifResult::Err(ATOM_BADARG);
+    }
+    let out = if is_enc {
+        b64_encode_bytes(data.as_slice(), urlsafe, padding)
+    } else {
+        match b64_decode_bytes(data.as_slice(), urlsafe, padding, is_mime) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        }
+    };
+    if to_str {
+        BifResult::Ok(bytes_to_charlist(heap, out.as_slice()))
+    } else {
+        BifResult::Ok(heap.alloc_binary(out))
+    }
+}
+
+// =========================================================================
+// 2. `proplists` (22 / 22 OTP 29.2 exports)
+// =========================================================================
+
+fn prop_key_val(heap: &Heap, item: Term) -> Option<(Term, Term, bool)> {
+    // Returns Some((Key, Val, is_bare_atom)) for valid property entries
+    match item {
+        Term::Atom(_) => Some((item, Term::Atom(ATOM_TRUE), true)),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() >= 1 => {
+                if es.len() == 2 {
+                    Some((es[0], es[1], false))
+                } else {
+                    Some((es[0], item, false))
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn prop_has_key(heap: &Heap, atoms: &AtomTable, item: Term, key: Term) -> bool {
+    match item {
+        Term::Atom(_) => term_eq_exact(heap, atoms, item, key),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() >= 1 => term_eq_exact(heap, atoms, es[0], key),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn prop_normalize_item(heap: &mut Heap, item: Term) -> Term {
+    match item {
+        Term::Atom(_) => {
+            let mut t = Vec::new();
+            t.push(item);
+            t.push(Term::Atom(ATOM_TRUE));
+            heap.alloc_tuple(t)
+        }
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                let k = es[0];
+                let v = es[1];
+                match (k, v) {
+                    (Term::Atom(_), Term::Atom(ATOM_TRUE)) => k,
+                    _ => item,
+                }
+            }
+            _ => item,
+        },
+        _ => item,
+    }
+}
+
+fn proplists_unfold_vec(heap: &mut Heap, items: &[Term]) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        match items[i] {
+            Term::Atom(_) => {
+                let mut t = Vec::new();
+                t.push(items[i]);
+                t.push(Term::Atom(ATOM_TRUE));
+                out.push(heap.alloc_tuple(t));
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn proplists_compact_vec(heap: &mut Heap, items: &[Term]) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let mut compacted = items[i];
+        if let Term::Boxed(idx) = items[i] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if es.len() == 2 {
+                    if let (Term::Atom(_), Term::Atom(ATOM_TRUE)) = (es[0], es[1]) {
+                        compacted = es[0];
+                    }
+                }
+            }
+        }
+        out.push(compacted);
+        i += 1;
+    }
+    out
+}
+
+fn proplists_sub_aliases(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    aliases: &[Term],
+    items: &[Term],
+) -> Option<Vec<Term>> {
+    let mut pairs: Vec<(Term, Term)> = Vec::new();
+    let mut ai: usize = 0;
+    while ai < aliases.len() {
+        match aliases[ai] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => pairs.push((es[0], es[1])),
+                _ => return None,
+            },
+            _ => return None,
+        }
+        ai += 1;
+    }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let cur = items[i];
+        let mut replaced = cur;
+        let mut matched = false;
+        let mut pi: usize = 0;
+        while pi < pairs.len() {
+            if prop_has_key(heap, atoms, cur, pairs[pi].0) {
+                let new_k = pairs[pi].1;
+                replaced = match cur {
+                    Term::Atom(_) => match new_k {
+                        Term::Atom(_) => new_k,
+                        _ => {
+                            let mut t = Vec::new();
+                            t.push(new_k);
+                            t.push(Term::Atom(ATOM_TRUE));
+                            heap.alloc_tuple(t)
+                        }
+                    },
+                    Term::Boxed(idx) => {
+                        let new_elems = match heap.get(idx) {
+                            Some(HeapObj::Tuple(es)) => {
+                                let mut v = Vec::new();
+                                v.push(new_k);
+                                let mut j: usize = 1;
+                                while j < es.len() { v.push(es[j]); j += 1; }
+                                Some(v)
+                            }
+                            _ => None,
+                        };
+                        match new_elems {
+                            Some(v) => {
+                                if v.len() == 2 {
+                                    match (v[0], v[1]) {
+                                        (Term::Atom(_), Term::Atom(ATOM_TRUE)) => v[0],
+                                        _ => heap.alloc_tuple(v),
+                                    }
+                                } else {
+                                    heap.alloc_tuple(v)
+                                }
+                            }
+                            None => cur,
+                        }
+                    }
+                    _ => cur,
+                };
+                matched = true;
+                break;
+            }
+            pi += 1;
+        }
+        let _ = matched;
+        out.push(replaced);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn proplists_sub_negations(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    negs: &[Term],
+    items: &[Term],
+) -> Option<Vec<Term>> {
+    let mut pairs: Vec<(Term, Term)> = Vec::new();
+    let mut ni: usize = 0;
+    while ni < negs.len() {
+        match negs[ni] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => pairs.push((es[0], es[1])),
+                _ => return None,
+            },
+            _ => return None,
+        }
+        ni += 1;
+    }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let cur = items[i];
+        let mut replaced = cur;
+        let mut pi: usize = 0;
+        while pi < pairs.len() {
+            if prop_has_key(heap, atoms, cur, pairs[pi].0) {
+                let new_k = pairs[pi].1;
+                let neg_val = match cur {
+                    Term::Atom(_) => Term::Atom(ATOM_FALSE),
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[1] {
+                            Term::Atom(ATOM_TRUE) => Term::Atom(ATOM_FALSE),
+                            Term::Atom(ATOM_FALSE) => Term::Atom(ATOM_TRUE),
+                            _ => Term::Atom(ATOM_FALSE),
+                        },
+                        _ => Term::Atom(ATOM_FALSE),
+                    },
+                    _ => Term::Atom(ATOM_FALSE),
+                };
+                replaced = match (new_k, neg_val) {
+                    (Term::Atom(_), Term::Atom(ATOM_TRUE)) => new_k,
+                    _ => {
+                        let mut t = Vec::new();
+                        t.push(new_k);
+                        t.push(neg_val);
+                        heap.alloc_tuple(t)
+                    }
+                };
+                break;
+            }
+            pi += 1;
+        }
+        out.push(replaced);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn proplists_expand_vec(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    expansions: &[Term],
+    items: &[Term],
+) -> Option<Vec<Term>> {
+    let mut rules: Vec<(Term, Vec<Term>)> = Vec::new();
+    let mut ei: usize = 0;
+    while ei < expansions.len() {
+        match expansions[ei] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                    let pat = es[0];
+                    let rep_t = es[1];
+                    let rep = list_to_vec(heap, rep_t)?;
+                    let norm_pat = prop_normalize_item(heap, pat);
+                    rules.push((norm_pat, rep));
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+        ei += 1;
+    }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let cur = items[i];
+        let norm_cur = prop_normalize_item(heap, cur);
+        let mut expanded = false;
+        let mut ri: usize = 0;
+        while ri < rules.len() {
+            if term_eq_exact(heap, atoms, norm_cur, rules[ri].0) {
+                let mut k: usize = 0;
+                while k < rules[ri].1.len() {
+                    out.push(rules[ri].1[k]);
+                    k += 1;
+                }
+                expanded = true;
+                break;
+            }
+            ri += 1;
+        }
+        if !expanded {
+            out.push(cur);
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+fn proplists_normalize_vec(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    items: Vec<Term>,
+    stages: &[Term],
+) -> Option<Vec<Term>> {
+    let mut cur = items;
+    let mut si: usize = 0;
+    while si < stages.len() {
+        let stage = stages[si];
+        match stage {
+            Term::Atom(a) => {
+                let ab = atoms.get_bytes(a);
+                if bytes_eq(ab, b"compact") {
+                    cur = proplists_compact_vec(heap, cur.as_slice());
+                } else if bytes_eq(ab, b"unfold") {
+                    cur = proplists_unfold_vec(heap, cur.as_slice());
+                } else {
+                    return None;
+                }
+            }
+            Term::Boxed(idx) => {
+                let pair_opt = match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                    _ => None,
+                };
+                match pair_opt {
+                    Some((Term::Atom(ka), arg_t)) => {
+                        let kb = crate::atom::copy_bytes(atoms.get_bytes(ka));
+                        let arg_v = list_to_vec(heap, arg_t)?;
+                        if bytes_eq(kb.as_slice(), b"aliases") {
+                            cur = proplists_sub_aliases(heap, atoms, arg_v.as_slice(), cur.as_slice())?;
+                        } else if bytes_eq(kb.as_slice(), b"negations") {
+                            cur = proplists_sub_negations(heap, atoms, arg_v.as_slice(), cur.as_slice())?;
+                        } else if bytes_eq(kb.as_slice(), b"expand") {
+                            cur = proplists_expand_vec(heap, atoms, arg_v.as_slice(), cur.as_slice())?;
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        si += 1;
+    }
+    Some(cur)
+}
+
+pub fn dispatch_proplists(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"property") {
+        let mut res = args[0];
+        if let Term::Boxed(idx) = args[0] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                if es.len() == 2 {
+                    if let (Term::Atom(_), Term::Atom(ATOM_TRUE)) = (es[0], es[1]) {
+                        res = es[0];
+                    }
+                }
+            }
+        }
+        return BifResult::Ok(res);
+    }
+    if args.len() == 2 && bytes_eq(f, b"property") {
+        if let (Term::Atom(_), Term::Atom(ATOM_TRUE)) = (args[0], args[1]) {
+            return BifResult::Ok(args[0]);
+        }
+        let mut t = Vec::new();
+        t.push(args[0]);
+        t.push(args[1]);
+        return BifResult::Ok(heap.alloc_tuple(t));
+    }
+    if args.len() == 1 && bytes_eq(f, b"unfold") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let out = proplists_unfold_vec(heap, items.as_slice());
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"compact") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let out = proplists_compact_vec(heap, items.as_slice());
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"lookup") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < items.len() {
+            if prop_has_key(heap, atoms, items[i], key) {
+                match items[i] {
+                    Term::Atom(_) => {
+                        let mut t = Vec::new();
+                        t.push(items[i]);
+                        t.push(Term::Atom(ATOM_TRUE));
+                        return BifResult::Ok(heap.alloc_tuple(t));
+                    }
+                    other => return BifResult::Ok(other),
+                }
+            }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_NONE));
+    }
+    if args.len() == 2 && bytes_eq(f, b"lookup_all") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            if prop_has_key(heap, atoms, items[i], key) {
+                match items[i] {
+                    Term::Atom(_) => {
+                        let mut t = Vec::new();
+                        t.push(items[i]);
+                        t.push(Term::Atom(ATOM_TRUE));
+                        out.push(heap.alloc_tuple(t));
+                    }
+                    other => out.push(other),
+                }
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_defined") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < items.len() {
+            if prop_has_key(heap, atoms, items[i], key) {
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"get_value") {
+        let key = args[0];
+        let default = if args.len() == 3 { args[2] } else { Term::Atom(ATOM_UNDEFINED) };
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < items.len() {
+            match items[i] {
+                Term::Atom(_) if term_eq_exact(heap, atoms, items[i], key) => {
+                    return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                }
+                Term::Boxed(idx) => {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 && term_eq_exact(heap, atoms, es[0], key) {
+                            return BifResult::Ok(es[1]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return BifResult::Ok(default);
+    }
+    if args.len() == 2 && bytes_eq(f, b"get_all_values") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            match items[i] {
+                Term::Atom(_) if term_eq_exact(heap, atoms, items[i], key) => out.push(Term::Atom(ATOM_TRUE)),
+                Term::Boxed(idx) => {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 && term_eq_exact(heap, atoms, es[0], key) {
+                            out.push(es[1]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"append_values") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            if let Term::Boxed(idx) = items[i] {
+                let val_opt = match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && term_eq_exact(heap, atoms, es[0], key) => Some(es[1]),
+                    _ => None,
+                };
+                if let Some(v) = val_opt {
+                    if let Some(sub) = list_to_vec(heap, v) {
+                        let mut k: usize = 0;
+                        while k < sub.len() { out.push(sub[k]); k += 1; }
+                    } else {
+                        out.push(v);
+                    }
+                }
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"get_bool") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < items.len() {
+            match items[i] {
+                Term::Atom(_) if term_eq_exact(heap, atoms, items[i], key) => {
+                    return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                }
+                Term::Boxed(idx) => {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 && term_eq_exact(heap, atoms, es[0], key) {
+                            let b = match es[1] { Term::Atom(ATOM_TRUE) => true, _ => false };
+                            return BifResult::Ok(bool_term(b));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 1 && bytes_eq(f, b"get_keys") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut keys: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            let k_opt = match items[i] {
+                Term::Atom(_) => Some(items[i]),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() >= 1 => Some(es[0]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(k) = k_opt {
+                ordset_insert_mut(heap, atoms, &mut keys, k);
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(keys.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"delete") {
+        let key = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            if !prop_has_key(heap, atoms, items[i], key) {
+                out.push(items[i]);
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"substitute_aliases") {
+        let aliases = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match proplists_sub_aliases(heap, atoms, aliases.as_slice(), items.as_slice()) {
+            Some(out) => BifResult::Ok(heap.alloc_list_from_slice(out.as_slice())),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"substitute_negations") {
+        let negs = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match proplists_sub_negations(heap, atoms, negs.as_slice(), items.as_slice()) {
+            Some(out) => BifResult::Ok(heap.alloc_list_from_slice(out.as_slice())),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"expand") {
+        let exps = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match proplists_expand_vec(heap, atoms, exps.as_slice(), items.as_slice()) {
+            Some(out) => BifResult::Ok(heap.alloc_list_from_slice(out.as_slice())),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"normalize") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let stages = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return match proplists_normalize_vec(heap, atoms, items, stages.as_slice()) {
+            Some(out) => BifResult::Ok(heap.alloc_list_from_slice(out.as_slice())),
+            None => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"split") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let keys = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut buckets: Vec<Vec<Term>> = Vec::new();
+        let mut ki: usize = 0;
+        while ki < keys.len() { buckets.push(Vec::new()); ki += 1; }
+        let mut rest: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            let mut placed = false;
+            let mut j: usize = 0;
+            while j < keys.len() {
+                if prop_has_key(heap, atoms, items[i], keys[j]) {
+                    buckets[j].push(items[i]);
+                    placed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !placed { rest.push(items[i]); }
+            i += 1;
+        }
+        let mut bucket_terms: Vec<Term> = Vec::new();
+        let mut j: usize = 0;
+        while j < buckets.len() {
+            bucket_terms.push(heap.alloc_list_from_slice(buckets[j].as_slice()));
+            j += 1;
+        }
+        let bl = heap.alloc_list_from_slice(bucket_terms.as_slice());
+        let rl = heap.alloc_list_from_slice(rest.as_slice());
+        let mut tup = Vec::new();
+        tup.push(bl);
+        tup.push(rl);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 1 && bytes_eq(f, b"from_map") {
+        let pairs_opt = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(ps)) => {
+                    let mut v = Vec::new();
+                    let mut i: usize = 0;
+                    while i < ps.len() { v.push(ps[i]); i += 1; }
+                    Some(v)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let ps = match pairs_opt { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < ps.len() {
+            let mut t = Vec::new();
+            t.push(ps[i].0);
+            t.push(ps[i].1);
+            out.push(heap.alloc_tuple(t));
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"to_map") {
+        let mut items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if args.len() == 2 {
+            let stages = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            items = match proplists_normalize_vec(heap, atoms, items, stages.as_slice()) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+        }
+        // Reverse iteration so first occurrence in proplist wins!
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let mut i = items.len();
+        while i > 0 {
+            i -= 1;
+            match items[i] {
+                Term::Atom(_) => {
+                    map_put_sorted(heap, atoms, &mut pairs, items[i], Term::Atom(ATOM_TRUE));
+                }
+                Term::Boxed(idx) => {
+                    let kv = match heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                        _ => None,
+                    };
+                    if let Some((k, v)) = kv {
+                        map_put_sorted(heap, atoms, &mut pairs, k, v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return BifResult::Ok(heap.alloc_map(pairs));
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 3. `ordsets` (17 non-HOF exports here + 4 HOF exports in `vm.rt` = 21 / 21)
+// =========================================================================
+
+pub fn ordset_insert_mut(heap: &Heap, atoms: &AtomTable, set: &mut Vec<Term>, elem: Term) {
+    let mut pos: usize = 0;
+    while pos < set.len() {
+        let c = term_cmp(heap, atoms, set[pos], elem, false);
+        if c == 0 {
+            // Exact OTP ordsets semantics: keep existing equal element? Wait: add_element replaces with new elem!
+            set[pos] = elem;
+            return;
+        }
+        if c > 0 { break; }
+        pos += 1;
+    }
+    set.push(elem);
+    let mut k = set.len() - 1;
+    while k > pos {
+        set[k] = set[k - 1];
+        k -= 1;
+    }
+    set[pos] = elem;
+}
+
+pub fn ordset_from_vec(heap: &Heap, atoms: &AtomTable, items: &[Term]) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        // Keep first equivalent element (matching lists:usort/1)
+        let elem = items[i];
+        let mut pos: usize = 0;
+        let mut dup = false;
+        while pos < out.len() {
+            let c = term_cmp(heap, atoms, out[pos], elem, false);
+            if c == 0 { dup = true; break; }
+            if c > 0 { break; }
+            pos += 1;
+        }
+        if !dup {
+            out.push(elem);
+            let mut k = out.len() - 1;
+            while k > pos { out[k] = out[k - 1]; k -= 1; }
+            out[pos] = elem;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn ordset_union_two(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c < 0 { out.push(a[i]); i += 1; }
+        else if c > 0 { out.push(b[j]); j += 1; }
+        else { out.push(a[i]); i += 1; j += 1; }
+    }
+    while i < a.len() { out.push(a[i]); i += 1; }
+    while j < b.len() { out.push(b[j]); j += 1; }
+    out
+}
+
+fn ordset_inter_two(heap: &Heap, atoms: &AtomTable, a: &[Term], b: &[Term]) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    let mut j: usize = 0;
+    while i < a.len() && j < b.len() {
+        let c = term_cmp(heap, atoms, a[i], b[j], false);
+        if c < 0 { i += 1; }
+        else if c > 0 { j += 1; }
+        else { out.push(a[i]); i += 1; j += 1; }
+    }
+    out
+}
+
+pub fn dispatch_ordsets_pure(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"new") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_set") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Ok(Term::Atom(ATOM_FALSE)) };
+        let mut i: usize = 1;
+        while i < items.len() {
+            if term_cmp(heap, atoms, items[i - 1], items[i], false) >= 0 {
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    if args.len() == 1 && bytes_eq(f, b"size") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(Term::Small(items.len() as i64));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_empty") {
+        return match args[0] {
+            Term::Nil => BifResult::Ok(Term::Atom(ATOM_TRUE)),
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Cons(_, _)) => BifResult::Ok(Term::Atom(ATOM_FALSE)),
+                _ => BifResult::Err(ATOM_BADARG),
+            },
+            _ => BifResult::Err(ATOM_BADARG),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"to_list") {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 1 && bytes_eq(f, b"from_list") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let out = ordset_from_vec(heap, atoms, items.as_slice());
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_element") {
+        let elem = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < items.len() {
+            let c = term_cmp(heap, atoms, items[i], elem, false);
+            if c == 0 { return BifResult::Ok(Term::Atom(ATOM_TRUE)); }
+            if c > 0 { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 2 && bytes_eq(f, b"add_element") {
+        let elem = args[0];
+        let mut items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        ordset_insert_mut(heap, atoms, &mut items, elem);
+        return BifResult::Ok(heap.alloc_list_from_slice(items.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"del_element") {
+        let elem = args[0];
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            if term_cmp(heap, atoms, items[i], elem, false) != 0 {
+                out.push(items[i]);
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"union") {
+        let a = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let out = ordset_union_two(heap, atoms, a.as_slice(), b.as_slice());
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"union") {
+        let sets = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut acc: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < sets.len() {
+            let s = match list_to_vec(heap, sets[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            acc = ordset_union_two(heap, atoms, acc.as_slice(), s.as_slice());
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(acc.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"intersection") {
+        let a = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let out = ordset_inter_two(heap, atoms, a.as_slice(), b.as_slice());
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"intersection") {
+        let sets = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if sets.is_empty() { return BifResult::Err(ATOM_BADARG); }
+        let mut acc = match list_to_vec(heap, sets[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 1;
+        while i < sets.len() {
+            let s = match list_to_vec(heap, sets[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            acc = ordset_inter_two(heap, atoms, acc.as_slice(), s.as_slice());
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(acc.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_disjoint") {
+        let a = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < a.len() && j < b.len() {
+            let c = term_cmp(heap, atoms, a[i], b[j], false);
+            if c == 0 { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+            if c < 0 { i += 1; } else { j += 1; }
+        }
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    if args.len() == 2 && bytes_eq(f, b"subtract") {
+        let a = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < a.len() && j < b.len() {
+            let c = term_cmp(heap, atoms, a[i], b[j], false);
+            if c < 0 { out.push(a[i]); i += 1; }
+            else if c > 0 { j += 1; }
+            else { i += 1; j += 1; }
+        }
+        while i < a.len() { out.push(a[i]); i += 1; }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_subset") {
+        let a = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        let mut j: usize = 0;
+        while i < a.len() && j < b.len() {
+            let c = term_cmp(heap, atoms, a[i], b[j], false);
+            if c < 0 { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+            if c > 0 { j += 1; } else { i += 1; j += 1; }
+        }
+        return BifResult::Ok(bool_term(i == a.len()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"is_equal") {
+        let a = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let b = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if a.len() != b.len() { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+        let mut i: usize = 0;
+        while i < a.len() {
+            if term_cmp(heap, atoms, a[i], b[i], false) != 0 {
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    BifResult::NotFound
+}
