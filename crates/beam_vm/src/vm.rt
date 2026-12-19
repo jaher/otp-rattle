@@ -58,6 +58,7 @@ use crate::stdlib_collections::{
     orddict_parse, orddict_store_vec, orddict_to_term, queue_from_vec, queue_to_vec, set_build,
     set_extract_elems,
 };
+use crate::stdlib_fgraph::{dispatch_fgraph_pure, fgraph_unpack};
 use crate::stdlib_filelib::{
     collect_fold_files_list, dispatch_erl_internal, dispatch_erl_reply, dispatch_filelib_pure,
 };
@@ -69,6 +70,7 @@ use crate::stdlib_rand::{
     dispatch_rand_pure, rand_bytes_s, rand_jump_s, rand_normal_s, rand_seed_s_impl,
     rand_shuffle_s, rand_uniform_float_s, rand_uniform_int_s, rand_uniform_real_s,
 };
+use crate::stdlib_string::dispatch_string;
 use crate::stdlib_sys::{
     dispatch_calendar, dispatch_erl_abstract_code, dispatch_erl_anno, dispatch_erl_bits,
     dispatch_erl_signal_handler, dispatch_filename,
@@ -79,6 +81,7 @@ use crate::stdlib_trees::{
     gb_set_to_vec, gb_tree_from_sorted, gb_tree_to_vec, random_normalize_seed, random_seed0_tuple,
     random_step_float, random_unpack_seed,
 };
+use crate::stdlib_unicode::{dispatch_unicode_full, dispatch_unicode_util};
 use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
@@ -1432,7 +1435,32 @@ impl BeamVm {
             return dispatch_erts_internal_bif(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
         }
         if bytes_eq(m, b"unicode") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"unicode", args);
+            }
+            let r = dispatch_unicode_full(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
             return dispatch_unicode_bif(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"unicode_util") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"unicode_util", args);
+            }
+            return dispatch_unicode_util(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"string") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"string", args);
+            }
+            return dispatch_string(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"graph") {
+            if bytes_eq(f, b"module_info") {
+                return self.dispatch_native_mod_info(pidx, b"graph", args);
+            }
+            let r = dispatch_fgraph_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match r { BifResult::NotFound => {} other => return other }
+            return self.dispatch_fgraph_hof(pidx, f, args);
         }
         if mod_atom == ATOM_LISTS || bytes_eq(m, b"lists") {
             if bytes_eq(f, b"module_info") {
@@ -3047,6 +3075,10 @@ impl BeamVm {
                     || bytes_eq(mb, b"erl_internal")
                     || bytes_eq(mb, b"erl_reply")
                     || bytes_eq(mb, b"timer")
+                    || bytes_eq(mb, b"unicode")
+                    || bytes_eq(mb, b"unicode_util")
+                    || bytes_eq(mb, b"string")
+                    || bytes_eq(mb, b"graph")
                     || bytes_eq(mb, b"crypto");
                 return BifResult::Ok(bool_term(is_builtin));
             }
@@ -7563,6 +7595,29 @@ impl BeamVm {
         BifResult::NotFound
     }
 
+    fn dispatch_fgraph_hof(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 3 && bytes_eq(f, b"fold_vertices") {
+            let g = match fgraph_unpack(&self.procs[pidx].heap, &self.atoms, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let fun_t = args[1];
+            let mut acc = args[2];
+            let mut i: usize = 0;
+            while i < g.verts.len() {
+                let cargs: [Term; 3] = [g.verts[i].0, g.verts[i].1, acc];
+                acc = match self.eval_fun_sync(pidx, fun_t, &cargs) {
+                    BifResult::Ok(v) => v,
+                    BifResult::Err(e) => return BifResult::Err(e),
+                    BifResult::NotFound => return BifResult::Err(ATOM_UNDEF),
+                };
+                i += 1;
+            }
+            return BifResult::Ok(acc);
+        }
+        BifResult::NotFound
+    }
+
     fn resolve_timer_dest(&self, dest: Term) -> Option<u64> {
         match dest {
             Term::Pid(p) => Some(p),
@@ -9481,6 +9536,77 @@ fn push_native_exports_w3b(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"send_interval", 2), (b"send_interval", 3), (b"sleep", 1),
             (b"start", 0), (b"start_link", 0),
             (b"tc", 1), (b"tc", 2), (b"tc", 3), (b"tc", 4), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w3c(mod_bytes, exps);
+    }
+}
+
+fn push_native_exports_w3c(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"unicode") {
+        let arr: [(&[u8], i64); 24] = [
+            (b"bin_is_7bit", 1), (b"bom_to_encoding", 1), (b"category", 1),
+            (b"characters_to_binary", 1), (b"characters_to_binary", 2), (b"characters_to_binary", 3),
+            (b"characters_to_binary_int", 2), (b"characters_to_list", 1), (b"characters_to_list", 2),
+            (b"characters_to_list_int", 2), (b"characters_to_nfc_binary", 1), (b"characters_to_nfc_list", 1),
+            (b"characters_to_nfd_binary", 1), (b"characters_to_nfd_list", 1),
+            (b"characters_to_nfkc_binary", 1), (b"characters_to_nfkc_list", 1),
+            (b"characters_to_nfkd_binary", 1), (b"characters_to_nfkd_list", 1),
+            (b"encoding_to_bom", 1), (b"is_id_continue", 1), (b"is_id_start", 1),
+            (b"is_whitespace", 1), (b"module_info", 0), (b"module_info", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"unicode_util") {
+        let arr: [(&[u8], i64); 22] = [
+            (b"casefold", 1), (b"category", 1), (b"cp", 1), (b"gc", 1), (b"get_case", 1),
+            (b"is_letter_not_pattern_syntax", 1), (b"is_other_id_continue", 1),
+            (b"is_other_id_start", 1), (b"is_whitespace", 1), (b"is_wide", 1),
+            (b"lookup", 1), (b"lowercase", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"nfc", 1), (b"nfd", 1), (b"nfkc", 1), (b"nfkd", 1),
+            (b"pattern_whitespace", 0), (b"spec_version", 0), (b"titlecase", 1), (b"uppercase", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"string") {
+        let arr: [(&[u8], i64); 73] = [
+            (b"casefold", 1), (b"centre", 2), (b"centre", 3), (b"chars", 2), (b"chars", 3),
+            (b"chomp", 1), (b"chr", 2), (b"concat", 2), (b"copies", 2), (b"cspan", 2),
+            (b"equal", 2), (b"equal", 3), (b"equal", 4), (b"find", 2), (b"find", 3),
+            (b"is_empty", 1), (b"jaro_similarity", 2), (b"join", 2), (b"left", 2), (b"left", 3),
+            (b"len", 1), (b"length", 1), (b"lexemes", 2), (b"list_to_float", 1),
+            (b"list_to_integer", 1), (b"lowercase", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"next_codepoint", 1), (b"next_grapheme", 1), (b"nth_lexeme", 3),
+            (b"pad", 2), (b"pad", 3), (b"pad", 4), (b"prefix", 2), (b"rchr", 2),
+            (b"replace", 3), (b"replace", 4), (b"reverse", 1), (b"right", 2), (b"right", 3),
+            (b"rstr", 2), (b"slice", 2), (b"slice", 3), (b"span", 2), (b"split", 2), (b"split", 3),
+            (b"str", 2), (b"strip", 1), (b"strip", 2), (b"strip", 3), (b"sub_string", 2),
+            (b"sub_string", 3), (b"sub_word", 2), (b"sub_word", 3), (b"substr", 2), (b"substr", 3),
+            (b"take", 2), (b"take", 3), (b"take", 4), (b"titlecase", 1), (b"to_float", 1),
+            (b"to_graphemes", 1), (b"to_integer", 1), (b"to_lower", 1), (b"to_upper", 1),
+            (b"tokens", 2), (b"trim", 1), (b"trim", 2), (b"trim", 3), (b"uppercase", 1),
+            (b"words", 1), (b"words", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"graph") {
+        let arr: [(&[u8], i64); 65] = [
+            (b"add_edge", 3), (b"add_edge", 4), (b"add_vertex", 1), (b"add_vertex", 2),
+            (b"add_vertex", 3), (b"arborescence_root", 1), (b"components", 1),
+            (b"condensation", 1), (b"cyclic_strong_components", 1), (b"del_edge", 2),
+            (b"del_edges", 2), (b"del_edges", 3), (b"del_path", 3), (b"del_vertex", 2),
+            (b"del_vertices", 2), (b"edges", 1), (b"edges", 2), (b"edges", 3),
+            (b"fold_vertices", 3), (b"get_cycle", 2), (b"get_path", 3), (b"get_short_cycle", 2),
+            (b"get_short_path", 3), (b"has_edge", 2), (b"has_edge", 3), (b"has_path", 3),
+            (b"has_vertex", 2), (b"in_degree", 2), (b"in_edges", 2), (b"in_neighbours", 2),
+            (b"info", 1), (b"is_acyclic", 1), (b"is_arborescence", 1), (b"is_tree", 1),
+            (b"loop_vertices", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"new", 0), (b"new", 1), (b"no_edges", 1), (b"no_vertices", 1),
+            (b"out_degree", 2), (b"out_edges", 2), (b"out_neighbours", 2),
+            (b"postorder", 1), (b"postorder", 2), (b"preorder", 1), (b"preorder", 2),
+            (b"reachable", 2), (b"reachable_via_neighbours", 2), (b"reaching", 2),
+            (b"reaching_via_neighbours", 2), (b"reverse_postorder", 1), (b"reverse_postorder", 2),
+            (b"roots", 1), (b"sink_vertices", 1), (b"source_vertices", 1),
+            (b"strong_components", 1), (b"subgraph", 2), (b"subgraph", 3), (b"topsort", 1),
+            (b"vertex", 2), (b"vertex", 3), (b"vertices", 1), (b"vertices_with_labels", 1),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
     }

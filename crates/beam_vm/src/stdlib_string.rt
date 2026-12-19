@@ -1,0 +1,1072 @@
+//! Phase J(7): Pure-Rattle Native Implementation of OTP 29.2 `string` (all 71 exports).
+//!
+//! Implements both the modern Unicode chardata API (preserving binary vs charlist
+//! representation verbatim to OTP 29.2 `string.erl`, including `equal/2..4`, `split/2,3`,
+//! `replace/3,4`, `pad/2..4`, `take/2..4`, `trim/1..3`, `chomp/1`, `lexemes/2`,
+//! `nth_lexeme/3`, `slice/2,3`, `find/2,3`, `prefix/2`, `to_graphemes/1`,
+//! `next_codepoint/1`, `next_grapheme/1`, `uppercase`/`lowercase`/`titlecase`/`casefold`,
+//! `to_integer/1`, `to_float/1`, `jaro_similarity/2`) AND all legacy charlist exports
+//! (`len`, `concat`, `chr`, `rchr`, `str`, `rstr`, `span`, `cspan`, `substr/2,3`,
+//! `chars/2,3`, `copies/2`, `words/1,2`, `sub_word/2,3`, `strip/1..3`, `left/2,3`,
+//! `right/2,3`, `centre/2,3`, `sub_string/2,3`, `to_lower/1`, `to_upper/1`, `join/2`,
+//! `tokens/2`, `list_to_integer/1`, `list_to_float/1`).
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, bytes_eq,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::softfloat::{F64_ONE, F64_ZERO, f64_add, f64_div, f64_from_i64, f64_mul};
+use crate::stdlib_unicode::{
+    collect_chardata_cps, cp_is_combining, cp_is_whitespace, cp_to_lower, cp_to_upper,
+    cps_to_list, cps_to_utf8, is_chardata_binary, normalize_cps, peel_next_cp, peel_next_gc,
+};
+
+fn alloc_same_str(heap: &mut Heap, as_bin: bool, cps: &[u32]) -> Term {
+    if as_bin {
+        heap.alloc_binary(cps_to_utf8(cps))
+    } else {
+        cps_to_list(heap, cps)
+    }
+}
+
+fn cps_to_graphemes(cps: &[u32]) -> Vec<Vec<u32>> {
+    let mut gcs: Vec<Vec<u32>> = Vec::new();
+    let mut i: usize = 0;
+    while i < cps.len() {
+        let mut g = Vec::new();
+        let c = cps[i];
+        g.push(c);
+        i += 1;
+        if c == 0x0D && i < cps.len() && cps[i] == 0x0A {
+            g.push(0x0A);
+            i += 1;
+        } else {
+            while i < cps.len() && (cp_is_combining(cps[i]) || cps[i] == 0x200D) {
+                g.push(cps[i]);
+                i += 1;
+            }
+        }
+        gcs.push(g);
+    }
+    gcs
+}
+
+fn flatten_gcs(gcs: &[Vec<u32>]) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < gcs.len() {
+        let mut j: usize = 0;
+        while j < gcs[i].len() { out.push(gcs[i][j]); j += 1; }
+        i += 1;
+    }
+    out
+}
+
+fn gc_eq(a: &[u32], b: &[u32]) -> bool {
+    if a.len() != b.len() { return false; }
+    let mut i: usize = 0;
+    while i < a.len() { if a[i] != b[i] { return false; } i += 1; }
+    true
+}
+
+fn gc_in_set(g: &[u32], set: &[Vec<u32>]) -> bool {
+    let mut i: usize = 0;
+    while i < set.len() {
+        if gc_eq(g, set[i].as_slice()) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn default_trim_gcs() -> Vec<Vec<u32>> {
+    let singles: [u32; 7] = [0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0];
+    let mut v: Vec<Vec<u32>> = Vec::new();
+    let mut crlf = Vec::new(); crlf.push(0x0D); crlf.push(0x0A);
+    v.push(crlf);
+    let mut i: usize = 0;
+    while i < singles.len() {
+        let mut s = Vec::new(); s.push(singles[i]); v.push(s);
+        i += 1;
+    }
+    v
+}
+
+fn is_default_ws_gc(g: &[u32]) -> bool {
+    if g.len() == 2 && g[0] == 0x0D && g[1] == 0x0A { return true; }
+    g.len() == 1 && cp_is_whitespace(g[0])
+}
+
+fn find_subslice_cps(hay: &[u32], pat: &[u32], start: usize) -> Option<usize> {
+    if pat.is_empty() { return Some(start); }
+    if pat.len() > hay.len() { return None; }
+    let mut i = start;
+    while i + pat.len() <= hay.len() {
+        let mut j: usize = 0;
+        let mut ok = true;
+        while j < pat.len() {
+            if hay[i + j] != pat[j] { ok = false; break; }
+            j += 1;
+        }
+        if ok { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_subslice_cps(hay: &[u32], pat: &[u32]) -> Option<usize> {
+    if pat.is_empty() { return Some(hay.len()); }
+    if pat.len() > hay.len() { return None; }
+    let mut i = hay.len() - pat.len() + 1;
+    while i > 0 {
+        i -= 1;
+        let mut j: usize = 0;
+        let mut ok = true;
+        while j < pat.len() {
+            if hay[i + j] != pat[j] { ok = false; break; }
+            j += 1;
+        }
+        if ok { return Some(i); }
+    }
+    None
+}
+
+fn parse_int_prefix(cps: &[u32]) -> Option<(i64, usize)> {
+    if cps.is_empty() { return None; }
+    let mut i: usize = 0;
+    let mut neg = false;
+    if cps[0] == b'-' as u32 { neg = true; i = 1; }
+    else if cps[0] == b'+' as u32 { i = 1; }
+    if i >= cps.len() || cps[i] < b'0' as u32 || cps[i] > b'9' as u32 { return None; }
+    let mut val: i64 = 0;
+    while i < cps.len() && cps[i] >= b'0' as u32 && cps[i] <= b'9' as u32 {
+        val = val.wrapping_mul(10).wrapping_add((cps[i] - b'0' as u32) as i64);
+        i += 1;
+    }
+    if neg { val = val.wrapping_neg(); }
+    Some((val, i))
+}
+
+fn parse_float_prefix(cps: &[u32]) -> Option<(u64, usize)> {
+    if cps.is_empty() { return None; }
+    let mut i: usize = 0;
+    let mut neg = false;
+    if cps[0] == b'-' as u32 { neg = true; i = 1; }
+    else if cps[0] == b'+' as u32 { i = 1; }
+    let int_start = i;
+    while i < cps.len() && cps[i] >= b'0' as u32 && cps[i] <= b'9' as u32 { i += 1; }
+    if i == int_start { return None; }
+    if i >= cps.len() || cps[i] != b'.' as u32 { return None; }
+    i += 1;
+    let frac_start = i;
+    while i < cps.len() && cps[i] >= b'0' as u32 && cps[i] <= b'9' as u32 { i += 1; }
+    if i == frac_start { return None; }
+    let mut exp_val: i32 = 0;
+    let mut end_pos = i;
+    if i < cps.len() && (cps[i] == b'e' as u32 || cps[i] == b'E' as u32) {
+        let mut ei = i + 1;
+        let mut eneg = false;
+        if ei < cps.len() && cps[ei] == b'-' as u32 { eneg = true; ei += 1; }
+        else if ei < cps.len() && cps[ei] == b'+' as u32 { ei += 1; }
+        let ed_start = ei;
+        let mut ev: i32 = 0;
+        while ei < cps.len() && cps[ei] >= b'0' as u32 && cps[ei] <= b'9' as u32 {
+            ev = ev * 10 + (cps[ei] - b'0' as u32) as i32;
+            ei += 1;
+        }
+        if ei > ed_start {
+            exp_val = if eneg { -ev } else { ev };
+            end_pos = ei;
+        }
+    }
+    let mut mant: i64 = 0;
+    let mut frac_digs: i32 = 0;
+    let mut k = int_start;
+    while k < i {
+        if cps[k] != b'.' as u32 {
+            if mant < 1_000_000_000_000_000i64 {
+                mant = mant * 10 + (cps[k] - b'0' as u32) as i64;
+                if k >= frac_start { frac_digs += 1; }
+            }
+        }
+        k += 1;
+    }
+    let mut f = f64_from_i64(if neg { -mant } else { mant });
+    let total_exp = exp_val - frac_digs;
+    let ten = f64_from_i64(10);
+    if total_exp > 0 {
+        let mut e = total_exp;
+        while e > 0 { f = f64_mul(f, ten); e -= 1; }
+    } else if total_exp < 0 {
+        let mut e = -total_exp;
+        while e > 0 {
+            f = match f64_div(f, ten) { Some(v) => v, None => F64_ZERO };
+            e -= 1;
+        }
+    }
+    Some((f, end_pos))
+}
+
+fn jaro_sim_f64(a: &[Vec<u32>], b: &[Vec<u32>]) -> u64 {
+    let la = a.len();
+    let lb = b.len();
+    if la == 0 && lb == 0 { return F64_ONE; }
+    if la == 0 || lb == 0 { return F64_ZERO; }
+    let max_len = if la > lb { la } else { lb };
+    let dist: usize = if max_len >= 2 { max_len / 2 - 1 } else { 0 };
+    let mut ma: Vec<bool> = Vec::new();
+    let mut mb: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < la { ma.push(false); i += 1; }
+    i = 0;
+    while i < lb { mb.push(false); i += 1; }
+    let mut matches: i64 = 0;
+    i = 0;
+    while i < la {
+        let lo = if i > dist { i - dist } else { 0 };
+        let hi = if i + dist + 1 < lb { i + dist + 1 } else { lb };
+        let mut j = lo;
+        while j < hi {
+            if !mb[j] && gc_eq(a[i].as_slice(), b[j].as_slice()) {
+                ma[i] = true;
+                mb[j] = true;
+                matches += 1;
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    if matches == 0 { return F64_ZERO; }
+    let mut trans: i64 = 0;
+    let mut k: usize = 0;
+    i = 0;
+    while i < la {
+        if ma[i] {
+            while k < lb && !mb[k] { k += 1; }
+            if k < lb && !gc_eq(a[i].as_slice(), b[k].as_slice()) {
+                trans += 1;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    let fm = f64_from_i64(matches);
+    let t1 = f64_div(fm, f64_from_i64(la as i64)).unwrap_or(F64_ZERO);
+    let t2 = f64_div(fm, f64_from_i64(lb as i64)).unwrap_or(F64_ZERO);
+    let half_t = f64_div(f64_from_i64(trans), f64_from_i64(2)).unwrap_or(F64_ZERO);
+    let m_minus_t = f64_add(fm, f64_mul(f64_from_i64(-1), half_t));
+    let t3 = f64_div(m_minus_t, fm).unwrap_or(F64_ZERO);
+    let sum = f64_add(f64_add(t1, t2), t3);
+    f64_div(sum, f64_from_i64(3)).unwrap_or(F64_ZERO)
+}
+
+fn dir_atom_code(atoms: &AtomTable, t: Term) -> Option<u8> {
+    match t {
+        Term::Atom(a) => {
+            let s = atoms.get_bytes(a);
+            if bytes_eq(s, b"leading") || bytes_eq(s, b"left") { Some(0) }
+            else if bytes_eq(s, b"trailing") || bytes_eq(s, b"right") { Some(1) }
+            else if bytes_eq(s, b"both") || bytes_eq(s, b"all") { Some(2) }
+            else { None }
+        }
+        _ => None,
+    }
+}
+
+pub fn dispatch_string(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    // ── Modern Unicode `string` API ──────────────────────────────────────────
+    if args.len() == 1 && bytes_eq(f, b"is_empty") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        return BifResult::Ok(bool_term(cps.is_empty()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"length") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let gcs = cps_to_graphemes(cps.as_slice());
+        return BifResult::Ok(Term::Small(gcs.len() as i64));
+    }
+    if args.len() == 1 && bytes_eq(f, b"to_graphemes") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let gcs = cps_to_graphemes(cps.as_slice());
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < gcs.len() {
+            if gcs[i].len() == 1 {
+                out.push(Term::Small(gcs[i][0] as i64));
+            } else {
+                out.push(cps_to_list(heap, gcs[i].as_slice()));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"next_codepoint") {
+        return match peel_next_cp(heap, args[0]) {
+            Some((cp, rest)) => BifResult::Ok(heap.alloc_cons(Term::Small(cp as i64), rest)),
+            None => BifResult::Ok(Term::Nil),
+        };
+    }
+    if args.len() == 1 && bytes_eq(f, b"next_grapheme") {
+        return match peel_next_gc(heap, args[0]) {
+            Some((gc, rest)) => {
+                let hd = if gc.len() == 1 { Term::Small(gc[0] as i64) } else { cps_to_list(heap, gc.as_slice()) };
+                BifResult::Ok(heap.alloc_cons(hd, rest))
+            }
+            None => BifResult::Ok(Term::Nil),
+        };
+    }
+    if (args.len() >= 2 && args.len() <= 4) && bytes_eq(f, b"equal") {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut a)
+            || !collect_chardata_cps(heap, args[1], 0, &mut b)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let ignore_case = if args.len() >= 3 {
+            match args[2] {
+                Term::Atom(ATOM_TRUE) => true,
+                Term::Atom(ATOM_FALSE) => false,
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        } else { false };
+        let norm_mode: u8 = if args.len() == 4 {
+            match args[3] {
+                Term::Atom(at) => {
+                    let s = atoms.get_bytes(at);
+                    if bytes_eq(s, b"none") { 0 }
+                    else if bytes_eq(s, b"nfc") { 1 }
+                    else if bytes_eq(s, b"nfd") { 2 }
+                    else if bytes_eq(s, b"nfkc") { 3 }
+                    else if bytes_eq(s, b"nfkd") { 4 }
+                    else { return BifResult::Err(ATOM_BADARG); }
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        } else { 0 };
+        if norm_mode == 1 { a = normalize_cps(a.as_slice(), true, false); b = normalize_cps(b.as_slice(), true, false); }
+        else if norm_mode == 2 { a = normalize_cps(a.as_slice(), false, false); b = normalize_cps(b.as_slice(), false, false); }
+        else if norm_mode == 3 { a = normalize_cps(a.as_slice(), true, true); b = normalize_cps(b.as_slice(), true, true); }
+        else if norm_mode == 4 { a = normalize_cps(a.as_slice(), false, true); b = normalize_cps(b.as_slice(), false, true); }
+        if ignore_case {
+            let mut i: usize = 0; while i < a.len() { a[i] = cp_to_lower(a[i]); i += 1; }
+            i = 0; while i < b.len() { b[i] = cp_to_lower(b[i]); i += 1; }
+        }
+        return BifResult::Ok(bool_term(gc_eq(a.as_slice(), b.as_slice())));
+    }
+    if args.len() == 1 && bytes_eq(f, b"reverse") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let gcs = cps_to_graphemes(cps.as_slice());
+        let mut rev: Vec<u32> = Vec::new();
+        let mut i = gcs.len();
+        while i > 0 {
+            i -= 1;
+            let mut j: usize = 0;
+            while j < gcs[i].len() { rev.push(gcs[i][j]); j += 1; }
+        }
+        return BifResult::Ok(cps_to_list(heap, rev.as_slice()));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"uppercase") || bytes_eq(f, b"lowercase") || bytes_eq(f, b"casefold") || bytes_eq(f, b"titlecase")) {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        if bytes_eq(f, b"uppercase") {
+            let mut i: usize = 0; while i < cps.len() { cps[i] = cp_to_upper(cps[i]); i += 1; }
+        } else if bytes_eq(f, b"titlecase") {
+            if !cps.is_empty() { cps[0] = cp_to_upper(cps[0]); }
+        } else {
+            let mut i: usize = 0; while i < cps.len() { cps[i] = cp_to_lower(cps[i]); i += 1; }
+        }
+        return BifResult::Ok(alloc_same_str(heap, as_bin, cps.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"chomp") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let mut end = cps.len();
+        while end > 0 {
+            if cps[end - 1] == 0x0A {
+                end -= 1;
+                if end > 0 && cps[end - 1] == 0x0D { end -= 1; }
+            } else if cps[end - 1] == 0x0D {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        return BifResult::Ok(alloc_same_str(heap, as_bin, &cps[0..end]));
+    }
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"trim") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let dir = if args.len() >= 2 {
+            match dir_atom_code(atoms, args[1]) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) }
+        } else { 2 };
+        let custom_set = if args.len() == 3 {
+            let mut scps = Vec::new();
+            if !collect_chardata_cps(heap, args[2], 0, &mut scps) { return BifResult::Err(ATOM_BADARG); }
+            Some(cps_to_graphemes(scps.as_slice()))
+        } else { None };
+        let gcs = cps_to_graphemes(cps.as_slice());
+        let mut lo: usize = 0;
+        let mut hi: usize = gcs.len();
+        if dir == 0 || dir == 2 {
+            while lo < hi {
+                let m = match &custom_set {
+                    Some(cs) => gc_in_set(gcs[lo].as_slice(), cs.as_slice()),
+                    None => is_default_ws_gc(gcs[lo].as_slice()),
+                };
+                if !m { break; }
+                lo += 1;
+            }
+        }
+        if dir == 1 || dir == 2 {
+            while hi > lo {
+                let m = match &custom_set {
+                    Some(cs) => gc_in_set(gcs[hi - 1].as_slice(), cs.as_slice()),
+                    None => is_default_ws_gc(gcs[hi - 1].as_slice()),
+                };
+                if !m { break; }
+                hi -= 1;
+            }
+        }
+        let flat = flatten_gcs(&gcs[lo..hi]);
+        return BifResult::Ok(alloc_same_str(heap, as_bin, flat.as_slice()));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"slice") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let start = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let gcs = cps_to_graphemes(cps.as_slice());
+        if start >= gcs.len() {
+            return BifResult::Ok(alloc_same_str(heap, as_bin, &[]));
+        }
+        let end = if args.len() == 3 {
+            match args[2] {
+                Term::Small(n) if n >= 0 => {
+                    let e = start + (n as usize);
+                    if e > gcs.len() { gcs.len() } else { e }
+                }
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"infinity") => gcs.len(),
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        } else { gcs.len() };
+        let flat = flatten_gcs(&gcs[start..end]);
+        return BifResult::Ok(alloc_same_str(heap, as_bin, flat.as_slice()));
+    }
+    if (args.len() >= 2 && args.len() <= 4) && bytes_eq(f, b"pad") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let target_len = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let dir = if args.len() >= 3 {
+            match dir_atom_code(atoms, args[2]) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) }
+        } else { 1 };
+        let pad_cps = if args.len() == 4 {
+            let mut pc = Vec::new();
+            match args[3] {
+                Term::Small(n) if n >= 0 && n <= 0x10FFFF => { pc.push(n as u32); pc }
+                _ => {
+                    if !collect_chardata_cps(heap, args[3], 0, &mut pc) { return BifResult::Err(ATOM_BADARG); }
+                    pc
+                }
+            }
+        } else {
+            let mut pc = Vec::new(); pc.push(b' ' as u32); pc
+        };
+        let cur_len = cps_to_graphemes(cps.as_slice()).len();
+        if cur_len >= target_len {
+            return BifResult::Ok(args[0]);
+        }
+        let need = target_len - cur_len;
+        if dir == 0 {
+            let mut v = Vec::new();
+            let mut i: usize = 0;
+            while i < need { let mut k: usize = 0; while k < pad_cps.len() { v.push(pad_cps[k]); k += 1; } i += 1; }
+            let pt = cps_to_list(heap, v.as_slice());
+            let mut out = Vec::new(); out.push(pt); out.push(args[0]);
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        } else if dir == 1 {
+            let mut v = Vec::new();
+            let mut i: usize = 0;
+            while i < need { let mut k: usize = 0; while k < pad_cps.len() { v.push(pad_cps[k]); k += 1; } i += 1; }
+            let pt = cps_to_list(heap, v.as_slice());
+            return BifResult::Ok(heap.alloc_cons(args[0], pt));
+        } else {
+            let left_n = need / 2;
+            let right_n = need - left_n;
+            let mut vl = Vec::new();
+            let mut i: usize = 0;
+            while i < left_n { let mut k: usize = 0; while k < pad_cps.len() { vl.push(pad_cps[k]); k += 1; } i += 1; }
+            let mut vr = Vec::new();
+            i = 0;
+            while i < right_n { let mut k: usize = 0; while k < pad_cps.len() { vr.push(pad_cps[k]); k += 1; } i += 1; }
+            let pl = cps_to_list(heap, vl.as_slice());
+            let pr = cps_to_list(heap, vr.as_slice());
+            let mut out = Vec::new(); out.push(pl); out.push(args[0]); out.push(pr);
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+    }
+    if (args.len() >= 2 && args.len() <= 4) && bytes_eq(f, b"take") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        let mut set_cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, args[1], 0, &mut set_cps)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let complement = if args.len() >= 3 {
+            match args[2] {
+                Term::Atom(ATOM_TRUE) => true,
+                Term::Atom(ATOM_FALSE) => false,
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        } else { false };
+        let trailing = if args.len() == 4 {
+            match dir_atom_code(atoms, args[3]) {
+                Some(1) => true,
+                Some(0) => false,
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+        } else { false };
+        let gcs = cps_to_graphemes(cps.as_slice());
+        let set_gcs = cps_to_graphemes(set_cps.as_slice());
+        let (left_part, right_part) = if !trailing {
+            let mut split: usize = 0;
+            while split < gcs.len() {
+                let in_s = gc_in_set(gcs[split].as_slice(), set_gcs.as_slice());
+                let keep = if complement { !in_s } else { in_s };
+                if !keep { break; }
+                split += 1;
+            }
+            (flatten_gcs(&gcs[0..split]), flatten_gcs(&gcs[split..gcs.len()]))
+        } else {
+            let mut split = gcs.len();
+            while split > 0 {
+                let in_s = gc_in_set(gcs[split - 1].as_slice(), set_gcs.as_slice());
+                let keep = if complement { !in_s } else { in_s };
+                if !keep { break; }
+                split -= 1;
+            }
+            (flatten_gcs(&gcs[0..split]), flatten_gcs(&gcs[split..gcs.len()]))
+        };
+        let t1 = alloc_same_str(heap, as_bin, left_part.as_slice());
+        let t2 = alloc_same_str(heap, as_bin, right_part.as_slice());
+        let mut tup = Vec::new(); tup.push(t1); tup.push(t2);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 2 && bytes_eq(f, b"prefix") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        let mut pre = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, args[1], 0, &mut pre)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if pre.len() > cps.len() {
+            return BifResult::Ok(Term::Atom(atoms.intern(b"nomatch")));
+        }
+        let mut i: usize = 0;
+        while i < pre.len() {
+            if cps[i] != pre[i] { return BifResult::Ok(Term::Atom(atoms.intern(b"nomatch"))); }
+            i += 1;
+        }
+        return BifResult::Ok(alloc_same_str(heap, as_bin, &cps[pre.len()..cps.len()]));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"find") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        let mut pat = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, args[1], 0, &mut pat)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let trailing = if args.len() == 3 {
+            match dir_atom_code(atoms, args[2]) { Some(1) => true, Some(0) => false, _ => return BifResult::Err(ATOM_BADARG) }
+        } else { false };
+        let pos_opt = if trailing { rfind_subslice_cps(cps.as_slice(), pat.as_slice()) }
+            else { find_subslice_cps(cps.as_slice(), pat.as_slice(), 0) };
+        return match pos_opt {
+            Some(p) => BifResult::Ok(alloc_same_str(heap, as_bin, &cps[p..cps.len()])),
+            None => BifResult::Ok(Term::Atom(atoms.intern(b"nomatch"))),
+        };
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"split") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        let mut pat = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, args[1], 0, &mut pat)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let mode = if args.len() == 3 {
+            match dir_atom_code(atoms, args[2]) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) }
+        } else { 0 };
+        if pat.is_empty() {
+            let mut out = Vec::new();
+            out.push(alloc_same_str(heap, as_bin, cps.as_slice()));
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        let mut parts: Vec<Term> = Vec::new();
+        if mode == 0 {
+            match find_subslice_cps(cps.as_slice(), pat.as_slice(), 0) {
+                Some(p) => {
+                    parts.push(alloc_same_str(heap, as_bin, &cps[0..p]));
+                    parts.push(alloc_same_str(heap, as_bin, &cps[p + pat.len()..cps.len()]));
+                }
+                None => parts.push(alloc_same_str(heap, as_bin, cps.as_slice())),
+            }
+        } else if mode == 1 {
+            match rfind_subslice_cps(cps.as_slice(), pat.as_slice()) {
+                Some(p) => {
+                    parts.push(alloc_same_str(heap, as_bin, &cps[0..p]));
+                    parts.push(alloc_same_str(heap, as_bin, &cps[p + pat.len()..cps.len()]));
+                }
+                None => parts.push(alloc_same_str(heap, as_bin, cps.as_slice())),
+            }
+        } else {
+            let mut cur: usize = 0;
+            loop {
+                match find_subslice_cps(cps.as_slice(), pat.as_slice(), cur) {
+                    Some(p) => {
+                        parts.push(alloc_same_str(heap, as_bin, &cps[cur..p]));
+                        cur = p + pat.len();
+                    }
+                    None => {
+                        parts.push(alloc_same_str(heap, as_bin, &cps[cur..cps.len()]));
+                        break;
+                    }
+                }
+            }
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(parts.as_slice()));
+    }
+    if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"replace") {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        let mut pat = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, args[1], 0, &mut pat)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let rep = args[2];
+        let mode = if args.len() == 4 {
+            match dir_atom_code(atoms, args[3]) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) }
+        } else { 0 };
+        if pat.is_empty() {
+            let mut out = Vec::new(); out.push(args[0]);
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        let mut parts: Vec<Term> = Vec::new();
+        if mode == 0 {
+            match find_subslice_cps(cps.as_slice(), pat.as_slice(), 0) {
+                Some(p) => {
+                    parts.push(alloc_same_str(heap, as_bin, &cps[0..p]));
+                    parts.push(rep);
+                    parts.push(alloc_same_str(heap, as_bin, &cps[p + pat.len()..cps.len()]));
+                }
+                None => parts.push(args[0]),
+            }
+        } else if mode == 1 {
+            match rfind_subslice_cps(cps.as_slice(), pat.as_slice()) {
+                Some(p) => {
+                    parts.push(alloc_same_str(heap, as_bin, &cps[0..p]));
+                    parts.push(rep);
+                    parts.push(alloc_same_str(heap, as_bin, &cps[p + pat.len()..cps.len()]));
+                }
+                None => parts.push(args[0]),
+            }
+        } else {
+            let mut cur: usize = 0;
+            let mut any = false;
+            loop {
+                match find_subslice_cps(cps.as_slice(), pat.as_slice(), cur) {
+                    Some(p) => {
+                        any = true;
+                        parts.push(alloc_same_str(heap, as_bin, &cps[cur..p]));
+                        parts.push(rep);
+                        cur = p + pat.len();
+                    }
+                    None => {
+                        if !any {
+                            parts.push(args[0]);
+                        } else {
+                            parts.push(alloc_same_str(heap, as_bin, &cps[cur..cps.len()]));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(parts.as_slice()));
+    }
+    if (args.len() == 2 && bytes_eq(f, b"lexemes")) || (args.len() == 3 && bytes_eq(f, b"nth_lexeme")) {
+        let is_nth = args.len() == 3;
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        let mut sep = Vec::new();
+        let nth_idx = if is_nth {
+            match args[1] { Term::Small(n) if n >= 1 => n as usize, _ => return BifResult::Err(ATOM_BADARG) }
+        } else { 0 };
+        let sep_arg = if is_nth { args[2] } else { args[1] };
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, sep_arg, 0, &mut sep)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let gcs = cps_to_graphemes(cps.as_slice());
+        let sep_gcs = cps_to_graphemes(sep.as_slice());
+        let mut lexs: Vec<Vec<u32>> = Vec::new();
+        let mut i: usize = 0;
+        while i < gcs.len() {
+            while i < gcs.len() && gc_in_set(gcs[i].as_slice(), sep_gcs.as_slice()) { i += 1; }
+            if i >= gcs.len() { break; }
+            let start = i;
+            while i < gcs.len() && !gc_in_set(gcs[i].as_slice(), sep_gcs.as_slice()) { i += 1; }
+            lexs.push(flatten_gcs(&gcs[start..i]));
+        }
+        if is_nth {
+            if nth_idx <= lexs.len() {
+                return BifResult::Ok(alloc_same_str(heap, as_bin, lexs[nth_idx - 1].as_slice()));
+            }
+            return BifResult::Ok(alloc_same_str(heap, as_bin, &[]));
+        }
+        let mut out = Vec::new();
+        let mut k: usize = 0;
+        while k < lexs.len() {
+            out.push(alloc_same_str(heap, as_bin, lexs[k].as_slice()));
+            k += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"to_integer") || bytes_eq(f, b"list_to_integer")) {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        return match parse_int_prefix(cps.as_slice()) {
+            Some((v, used)) => {
+                let rest = alloc_same_str(heap, as_bin, &cps[used..cps.len()]);
+                let mut tup = Vec::new(); tup.push(Term::Small(v)); tup.push(rest);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => {
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(ATOM_ERROR));
+                tup.push(Term::Atom(atoms.intern(b"no_integer")));
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+        };
+    }
+    if args.len() == 1 && (bytes_eq(f, b"to_float") || bytes_eq(f, b"list_to_float")) {
+        let as_bin = is_chardata_binary(heap, args[0]);
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        return match parse_float_prefix(cps.as_slice()) {
+            Some((bits, used)) => {
+                let ft = heap.alloc_float(bits);
+                let rest = alloc_same_str(heap, as_bin, &cps[used..cps.len()]);
+                let mut tup = Vec::new(); tup.push(ft); tup.push(rest);
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+            None => {
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(ATOM_ERROR));
+                tup.push(Term::Atom(atoms.intern(b"no_float")));
+                BifResult::Ok(heap.alloc_tuple(tup))
+            }
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"jaro_similarity") {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut a)
+            || !collect_chardata_cps(heap, args[1], 0, &mut b)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let ga = cps_to_graphemes(a.as_slice());
+        let gb = cps_to_graphemes(b.as_slice());
+        let sim = jaro_sim_f64(ga.as_slice(), gb.as_slice());
+        return BifResult::Ok(heap.alloc_float(sim));
+    }
+
+    // ── Legacy charlist `string` API ─────────────────────────────────────────
+    let _ = default_trim_gcs;
+    if args.len() == 1 && bytes_eq(f, b"len") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        return BifResult::Ok(Term::Small(cps.len() as i64));
+    }
+    if args.len() == 2 && bytes_eq(f, b"concat") {
+        let mut a = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut a)
+            || !collect_chardata_cps(heap, args[1], 0, &mut a)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        return BifResult::Ok(cps_to_list(heap, a.as_slice()));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"chr") || bytes_eq(f, b"rchr")) {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let ch = match args[1] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(f, b"chr") {
+            let mut i: usize = 0;
+            while i < cps.len() { if cps[i] == ch { return BifResult::Ok(Term::Small((i + 1) as i64)); } i += 1; }
+        } else {
+            let mut i = cps.len();
+            while i > 0 { i -= 1; if cps[i] == ch { return BifResult::Ok(Term::Small((i + 1) as i64)); } }
+        }
+        return BifResult::Ok(Term::Small(0));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"str") || bytes_eq(f, b"rstr")) {
+        let mut hay = Vec::new();
+        let mut pat = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut hay)
+            || !collect_chardata_cps(heap, args[1], 0, &mut pat)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if pat.is_empty() { return BifResult::Ok(Term::Small(0)); }
+        let pos = if bytes_eq(f, b"str") {
+            find_subslice_cps(hay.as_slice(), pat.as_slice(), 0)
+        } else {
+            rfind_subslice_cps(hay.as_slice(), pat.as_slice())
+        };
+        return match pos {
+            Some(p) => BifResult::Ok(Term::Small((p + 1) as i64)),
+            None => BifResult::Ok(Term::Small(0)),
+        };
+    }
+    if args.len() == 2 && (bytes_eq(f, b"span") || bytes_eq(f, b"cspan")) {
+        let is_c = bytes_eq(f, b"cspan");
+        let mut s = Vec::new();
+        let mut set = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut s)
+            || !collect_chardata_cps(heap, args[1], 0, &mut set)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let mut i: usize = 0;
+        while i < s.len() {
+            let mut found = false;
+            let mut j: usize = 0;
+            while j < set.len() { if set[j] == s[i] { found = true; break; } j += 1; }
+            if (is_c && found) || (!is_c && !found) { break; }
+            i += 1;
+        }
+        return BifResult::Ok(Term::Small(i as i64));
+    }
+    if (args.len() == 2 || args.len() == 3) && (bytes_eq(f, b"substr") || bytes_eq(f, b"sub_string")) {
+        let is_sub_string = bytes_eq(f, b"sub_string");
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let start1 = match args[1] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        if start1 >= cps.len() { return BifResult::Ok(Term::Nil); }
+        let end = if args.len() == 3 {
+            let a2 = match args[2] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+            let raw_e = if is_sub_string { a2 } else { start1 + a2 };
+            if raw_e > cps.len() { cps.len() } else if raw_e < start1 { start1 } else { raw_e }
+        } else { cps.len() };
+        return BifResult::Ok(cps_to_list(heap, &cps[start1..end]));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"chars") {
+        let ch = match args[0] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut acc = if args.len() == 3 { args[2] } else { Term::Nil };
+        let mut i: usize = 0;
+        while i < n {
+            acc = heap.alloc_cons(Term::Small(ch as i64), acc);
+            i += 1;
+        }
+        return BifResult::Ok(acc);
+    }
+    if args.len() == 2 && bytes_eq(f, b"copies") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            let mut j: usize = 0;
+            while j < cps.len() { out.push(cps[j]); j += 1; }
+            i += 1;
+        }
+        return BifResult::Ok(cps_to_list(heap, out.as_slice()));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"words") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let sep = if args.len() == 2 {
+            match args[1] { Term::Small(c) if c >= 0 => c as u32, _ => return BifResult::Err(ATOM_BADARG) }
+        } else { b' ' as u32 };
+        let mut count: i64 = 0;
+        let mut i: usize = 0;
+        while i < cps.len() {
+            while i < cps.len() && cps[i] == sep { i += 1; }
+            if i < cps.len() {
+                count += 1;
+                while i < cps.len() && cps[i] != sep { i += 1; }
+            }
+        }
+        return BifResult::Ok(Term::Small(count));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"sub_word") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let idx = match args[1] { Term::Small(n) if n >= 1 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let sep = if args.len() == 3 {
+            match args[2] { Term::Small(c) if c >= 0 => c as u32, _ => return BifResult::Err(ATOM_BADARG) }
+        } else { b' ' as u32 };
+        let mut cur: usize = 0;
+        let mut i: usize = 0;
+        while i < cps.len() {
+            while i < cps.len() && cps[i] == sep { i += 1; }
+            if i >= cps.len() { break; }
+            let start = i;
+            while i < cps.len() && cps[i] != sep { i += 1; }
+            cur += 1;
+            if cur == idx {
+                return BifResult::Ok(cps_to_list(heap, &cps[start..i]));
+            }
+        }
+        return BifResult::Ok(Term::Nil);
+    }
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"strip") {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let dir = if args.len() >= 2 {
+            match dir_atom_code(atoms, args[1]) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) }
+        } else { 2 };
+        let ch = if args.len() == 3 {
+            match args[2] { Term::Small(c) if c >= 0 => c as u32, _ => return BifResult::Err(ATOM_BADARG) }
+        } else { b' ' as u32 };
+        let mut lo: usize = 0;
+        let mut hi = cps.len();
+        if dir == 0 || dir == 2 { while lo < hi && cps[lo] == ch { lo += 1; } }
+        if dir == 1 || dir == 2 { while hi > lo && cps[hi - 1] == ch { hi -= 1; } }
+        return BifResult::Ok(cps_to_list(heap, &cps[lo..hi]));
+    }
+    if (args.len() == 2 || args.len() == 3) && (bytes_eq(f, b"left") || bytes_eq(f, b"right") || bytes_eq(f, b"centre")) {
+        let mut cps = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+        let n = match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let ch = if args.len() == 3 {
+            match args[2] { Term::Small(c) if c >= 0 => c as u32, _ => return BifResult::Err(ATOM_BADARG) }
+        } else { b' ' as u32 };
+        let len = cps.len();
+        let mut out = Vec::new();
+        if bytes_eq(f, b"left") {
+            if len >= n {
+                let mut i: usize = 0; while i < n { out.push(cps[i]); i += 1; }
+            } else {
+                let mut i: usize = 0; while i < len { out.push(cps[i]); i += 1; }
+                i = len; while i < n { out.push(ch); i += 1; }
+            }
+        } else if bytes_eq(f, b"right") {
+            if len >= n {
+                let mut i = len - n; while i < len { out.push(cps[i]); i += 1; }
+            } else {
+                let mut i: usize = 0; while i < n - len { out.push(ch); i += 1; }
+                i = 0; while i < len { out.push(cps[i]); i += 1; }
+            }
+        } else {
+            if len >= n {
+                let start = (len - n) / 2;
+                let mut i: usize = 0; while i < n { out.push(cps[start + i]); i += 1; }
+            } else {
+                let need = n - len;
+                let right_n = (need + 1) / 2;
+                let left_n = need - right_n;
+                let mut i: usize = 0; while i < left_n { out.push(ch); i += 1; }
+                i = 0; while i < len { out.push(cps[i]); i += 1; }
+                i = 0; while i < right_n { out.push(ch); i += 1; }
+            }
+        }
+        return BifResult::Ok(cps_to_list(heap, out.as_slice()));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"to_lower") || bytes_eq(f, b"to_upper")) {
+        let is_up = bytes_eq(f, b"to_upper");
+        match args[0] {
+            Term::Small(c) if c >= 0 => {
+                let mapped = if is_up { cp_to_upper(c as u32) } else { cp_to_lower(c as u32) };
+                return BifResult::Ok(Term::Small(mapped as i64));
+            }
+            _ => {
+                let mut cps = Vec::new();
+                if !collect_chardata_cps(heap, args[0], 0, &mut cps) { return BifResult::Err(ATOM_BADARG); }
+                let mut i: usize = 0;
+                while i < cps.len() {
+                    cps[i] = if is_up { cp_to_upper(cps[i]) } else { cp_to_lower(cps[i]) };
+                    i += 1;
+                }
+                return BifResult::Ok(cps_to_list(heap, cps.as_slice()));
+            }
+        }
+    }
+    if args.len() == 2 && bytes_eq(f, b"join") {
+        let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut sep = Vec::new();
+        if !collect_chardata_cps(heap, args[1], 0, &mut sep) { return BifResult::Err(ATOM_BADARG); }
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() {
+            if i > 0 {
+                let mut k: usize = 0;
+                while k < sep.len() { out.push(sep[k]); k += 1; }
+            }
+            if !collect_chardata_cps(heap, items[i], 0, &mut out) { return BifResult::Err(ATOM_BADARG); }
+            i += 1;
+        }
+        return BifResult::Ok(cps_to_list(heap, out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"tokens") {
+        let mut cps = Vec::new();
+        let mut sep = Vec::new();
+        if !collect_chardata_cps(heap, args[0], 0, &mut cps)
+            || !collect_chardata_cps(heap, args[1], 0, &mut sep)
+        {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < cps.len() {
+            while i < cps.len() {
+                let mut is_s = false;
+                let mut j: usize = 0;
+                while j < sep.len() { if sep[j] == cps[i] { is_s = true; break; } j += 1; }
+                if !is_s { break; }
+                i += 1;
+            }
+            if i >= cps.len() { break; }
+            let start = i;
+            while i < cps.len() {
+                let mut is_s = false;
+                let mut j: usize = 0;
+                while j < sep.len() { if sep[j] == cps[i] { is_s = true; break; } j += 1; }
+                if is_s { break; }
+                i += 1;
+            }
+            out.push(cps_to_list(heap, &cps[start..i]));
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    BifResult::NotFound
+}

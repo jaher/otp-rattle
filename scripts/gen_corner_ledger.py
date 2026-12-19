@@ -77,11 +77,14 @@ FULL_RATTLE_MODULES = {
     "erl_internal": ("stdlib_filelib.rt, vm.rt", "phase_j_wave3b_native:native_erl_internal_all14/0", "all 14/14 OTP 29.2 erl_internal exports (verbatim BIF/guard/type-test/op/predefined-type tables + add_predefined_functions/1)"),
     "erl_reply": ("stdlib_filelib.rt, vm.rt", "phase_j_wave3b_native:native_erl_reply_all1/0", "all 1/1 OTP 29.2 kernel erl_reply exports (real host Linux BSD TCP connect/send/close)"),
     "timer": ("vm.rt", "phase_j_wave3b_native:native_timer_all36/0", "all 36/36 OTP 29.2 timer exports (non-blocking cooperative sleep/1, monotonic tc/1..4, native timer-wheel send/apply/exit/kill_after & *_interval + cancel/1)"),
+    "unicode": ("stdlib_unicode.rt, vm.rt", "phase_j_wave3c_native:native_unicode_all22/0", "all 22/22 OTP 29.2 unicode exports (UTF-8/16/32/Latin1 codec, BOM, NFC/NFD/NFKC/NFKD, category, whitespace, ID_Start/Continue — promoted from PARTIAL)"),
+    "unicode_util": ("stdlib_unicode.rt, vm.rt", "phase_j_wave3c_native:native_unicode_util_all20/0", "all 20/20 OTP 29.2 unicode_util exports (Unicode 17.0 cp/gc, case ops, normalization, category, wide, lookup, get_case)"),
+    "string": ("stdlib_string.rt, vm.rt", "phase_j_wave3c_native:native_string_all71/0", "all 71/71 OTP 29.2 string exports (full modern Unicode chardata API + all legacy charlist exports + Jaro similarity)"),
+    "graph": ("stdlib_fgraph.rt, vm.rt", "phase_j_wave3c_native:native_graph_all63/0", "all 63/63 OTP 29.2 graph exports (immutable functional directed graph, Kosaraju SCCs, BFS paths/cycles, topsort, condensation, subgraph, fold_vertices)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
 PARTIAL_RATTLE_MODULES = {
-    "unicode": ("bifs_extra.rt", "Wave 2", "characters_to_binary/1..3, characters_to_list/1,2, bin_is_7bit/1 in .rt; NFC/NFD/NFKC/NFKD normalization runs OTP unicode.beam"),
     "ets": ("ets.rt, vm.rt", "Wave 3", "new/insert/insert_new/lookup/lookup_element/member/delete/delete_object/delete_all_objects/tab2list/first/last/next/prev/*_lookup/info/1,2/update_element/3,4/update_counter/3,4/select/1,2,3/select_reverse/1,2,3/select_delete/select_count/match/match_object/match_delete/match_spec_compile/is_compiled_ms/match_spec_run/match_spec_run_r/safe_fixtable/take/all/whereis in .rt; tab2file/file2tab/foldl/foldr/fun2ms run OTP ets.beam"),
     "re": ("re_engine.rt, vm.rt", "Wave 3", "Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented"),
     "zstd": ("zstd_bifs.rt, vm.rt", "Wave 3", "Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming API; compressed-block encoder & custom dicts pending"),

@@ -1,0 +1,935 @@
+//! Phase J(7): Pure-Rattle Native Implementation of OTP 29.2 `graph` (all 63 exports).
+//!
+//! Pure-functional immutable directed graph representation:
+//! `{graph, CyclicBool, NextVId, VerticesPairsList, EdgesTriplesList}`
+//! where `VerticesPairsList` is `[{V, Label}, ...]` and `EdgesTriplesList` is
+//! `[{V1, V2, Label}, ...]`.
+//!
+//! 62 pure exports execute here; `fold_vertices/3` uses `fgraph_unpack` in `vm.rt`
+//! via `eval_fun_sync`.
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, AtomTable, bytes_eq,
+};
+use crate::bifs_data::list_to_vec;
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::term_eq_exact;
+
+#[derive(Drop)]
+pub struct FGraph {
+    pub cyclic: bool,
+    pub next_vid: i64,
+    pub verts: Vec<(Term, Term)>,
+    pub edges: Vec<(Term, Term, Term)>,
+}
+
+pub fn fgraph_pack(heap: &mut Heap, atoms: &mut AtomTable, g: &FGraph) -> Term {
+    let mut vs = Vec::new();
+    let mut i: usize = 0;
+    while i < g.verts.len() {
+        let mut p = Vec::new();
+        p.push(g.verts[i].0);
+        p.push(g.verts[i].1);
+        vs.push(heap.alloc_tuple(p));
+        i += 1;
+    }
+    let vl = heap.alloc_list_from_slice(vs.as_slice());
+    let mut es = Vec::new();
+    i = 0;
+    while i < g.edges.len() {
+        let mut t = Vec::new();
+        t.push(g.edges[i].0);
+        t.push(g.edges[i].1);
+        t.push(g.edges[i].2);
+        es.push(heap.alloc_tuple(t));
+        i += 1;
+    }
+    let el = heap.alloc_list_from_slice(es.as_slice());
+    let mut tup = Vec::new();
+    tup.push(Term::Atom(atoms.intern(b"graph")));
+    tup.push(bool_term(g.cyclic));
+    tup.push(Term::Small(g.next_vid));
+    tup.push(vl);
+    tup.push(el);
+    heap.alloc_tuple(tup)
+}
+
+pub fn fgraph_unpack(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<FGraph> {
+    let idx = match t { Term::Boxed(i) => i, _ => return None };
+    let (cyclic, next_vid, vl, el) = match heap.get(idx) {
+        Some(HeapObj::Tuple(es)) if es.len() == 5 => {
+            let tag_ok = match es[0] {
+                Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"graph"),
+                _ => false,
+            };
+            if !tag_ok { return None; }
+            let cyc = match es[1] { Term::Atom(ATOM_TRUE) => true, Term::Atom(ATOM_FALSE) => false, _ => return None };
+            let nvid = match es[2] { Term::Small(n) => n, _ => return None };
+            (cyc, nvid, es[3], es[4])
+        }
+        _ => return None,
+    };
+    let v_items = match list_to_vec(heap, vl) { Some(v) => v, None => return None };
+    let e_items = match list_to_vec(heap, el) { Some(v) => v, None => return None };
+    let mut verts: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < v_items.len() {
+        match v_items[i] {
+            Term::Boxed(vi) => match heap.get(vi) {
+                Some(HeapObj::Tuple(ps)) if ps.len() == 2 => verts.push((ps[0], ps[1])),
+                _ => return None,
+            },
+            _ => return None,
+        }
+        i += 1;
+    }
+    let mut edges: Vec<(Term, Term, Term)> = Vec::new();
+    i = 0;
+    while i < e_items.len() {
+        match e_items[i] {
+            Term::Boxed(ei) => match heap.get(ei) {
+                Some(HeapObj::Tuple(ps)) if ps.len() == 3 => edges.push((ps[0], ps[1], ps[2])),
+                _ => return None,
+            },
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(FGraph { cyclic, next_vid, verts, edges })
+}
+
+fn fg_find_v(heap: &Heap, atoms: &AtomTable, g: &FGraph, v: Term) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < g.verts.len() {
+        if term_eq_exact(heap, atoms, g.verts[i].0, v) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn fg_build_adj(heap: &Heap, atoms: &AtomTable, g: &FGraph) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let n = g.verts.len();
+    let mut out_a: Vec<Vec<usize>> = Vec::new();
+    let mut in_a: Vec<Vec<usize>> = Vec::new();
+    let mut i: usize = 0;
+    while i < n { out_a.push(Vec::new()); in_a.push(Vec::new()); i += 1; }
+    let mut ei: usize = 0;
+    while ei < g.edges.len() {
+        if let (Some(u), Some(v)) = (
+            fg_find_v(heap, atoms, g, g.edges[ei].0),
+            fg_find_v(heap, atoms, g, g.edges[ei].1),
+        ) {
+            out_a[u].push(v);
+            in_a[v].push(u);
+        }
+        ei += 1;
+    }
+    (out_a, in_a)
+}
+
+fn fg_bfs_path(heap: &Heap, atoms: &AtomTable, g: &FGraph, src: usize, dst: usize) -> Option<Vec<usize>> {
+    let n = g.verts.len();
+    if src >= n || dst >= n { return None; }
+    let (out_a, _) = fg_build_adj(heap, atoms, g);
+    let mut parent: Vec<isize> = Vec::new();
+    let mut vis: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < n { parent.push(-1); vis.push(false); i += 1; }
+    let mut q: Vec<usize> = Vec::new();
+    let mut ni: usize = 0;
+    while ni < out_a[src].len() {
+        let nb = out_a[src][ni];
+        if nb == dst {
+            let mut p = Vec::new(); p.push(src); p.push(dst);
+            return Some(p);
+        }
+        if !vis[nb] { vis[nb] = true; parent[nb] = src as isize; q.push(nb); }
+        ni += 1;
+    }
+    let mut head: usize = 0;
+    while head < q.len() {
+        let cur = q[head];
+        head += 1;
+        let mut k: usize = 0;
+        while k < out_a[cur].len() {
+            let nb = out_a[cur][k];
+            if nb == dst {
+                let mut rev = Vec::new();
+                rev.push(dst);
+                let mut w = cur as isize;
+                while w >= 0 {
+                    rev.push(w as usize);
+                    if w as usize == src { break; }
+                    w = parent[w as usize];
+                }
+                let mut path = Vec::new();
+                let mut ri = rev.len();
+                while ri > 0 { ri -= 1; path.push(rev[ri]); }
+                return Some(path);
+            }
+            if !vis[nb] { vis[nb] = true; parent[nb] = cur as isize; q.push(nb); }
+            k += 1;
+        }
+    }
+    None
+}
+
+fn fg_dfs_pre(adj: &[Vec<usize>], start: usize, vis: &mut Vec<bool>, ord: &mut Vec<usize>) {
+    if vis[start] { return; }
+    vis[start] = true;
+    ord.push(start);
+    let mut st: Vec<(usize, usize)> = Vec::new();
+    st.push((start, 0));
+    while !st.is_empty() {
+        let top = st.len() - 1;
+        let u = st[top].0;
+        let ni = st[top].1;
+        if ni < adj[u].len() {
+            st[top].1 = ni + 1;
+            let w = adj[u][ni];
+            if !vis[w] { vis[w] = true; ord.push(w); st.push((w, 0)); }
+        } else {
+            let _ = st.pop();
+        }
+    }
+}
+
+fn fg_dfs_post(adj: &[Vec<usize>], start: usize, vis: &mut Vec<bool>, ord: &mut Vec<usize>) {
+    if vis[start] { return; }
+    vis[start] = true;
+    let mut st: Vec<(usize, usize)> = Vec::new();
+    st.push((start, 0));
+    while !st.is_empty() {
+        let top = st.len() - 1;
+        let u = st[top].0;
+        let ni = st[top].1;
+        if ni < adj[u].len() {
+            st[top].1 = ni + 1;
+            let w = adj[u][ni];
+            if !vis[w] { vis[w] = true; st.push((w, 0)); }
+        } else {
+            let _ = st.pop();
+            ord.push(u);
+        }
+    }
+}
+
+fn fg_sccs(heap: &Heap, atoms: &AtomTable, g: &FGraph) -> Vec<Vec<usize>> {
+    let n = g.verts.len();
+    let (out_a, in_a) = fg_build_adj(heap, atoms, g);
+    let mut vis: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < n { vis.push(false); i += 1; }
+    let mut fin: Vec<usize> = Vec::new();
+    i = 0;
+    while i < n { if !vis[i] { fg_dfs_post(out_a.as_slice(), i, &mut vis, &mut fin); } i += 1; }
+    i = 0;
+    while i < n { vis[i] = false; i += 1; }
+    let mut sccs: Vec<Vec<usize>> = Vec::new();
+    let mut fi = fin.len();
+    while fi > 0 {
+        fi -= 1;
+        let u = fin[fi];
+        if !vis[u] {
+            let mut c = Vec::new();
+            fg_dfs_pre(in_a.as_slice(), u, &mut vis, &mut c);
+            sccs.push(c);
+        }
+    }
+    let mut rev: Vec<Vec<usize>> = Vec::new();
+    let mut k = sccs.len();
+    while k > 0 {
+        k -= 1;
+        let mut c = Vec::new();
+        let mut j: usize = 0;
+        while j < sccs[k].len() { c.push(sccs[k][j]); j += 1; }
+        rev.push(c);
+    }
+    rev
+}
+
+fn fg_has_self_loop(heap: &Heap, atoms: &AtomTable, g: &FGraph, vi: usize) -> bool {
+    let vid = g.verts[vi].0;
+    let mut ei: usize = 0;
+    while ei < g.edges.len() {
+        if term_eq_exact(heap, atoms, g.edges[ei].0, vid) && term_eq_exact(heap, atoms, g.edges[ei].1, vid) {
+            return true;
+        }
+        ei += 1;
+    }
+    false
+}
+
+fn fg_has_cycle(heap: &Heap, atoms: &AtomTable, g: &FGraph) -> bool {
+    let sccs = fg_sccs(heap, atoms, g);
+    let mut i: usize = 0;
+    while i < sccs.len() {
+        if sccs[i].len() > 1 { return true; }
+        if sccs[i].len() == 1 && fg_has_self_loop(heap, atoms, g, sccs[i][0]) { return true; }
+        i += 1;
+    }
+    false
+}
+
+pub fn dispatch_fgraph_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"new") {
+        let mut cyclic = true;
+        if args.len() == 1 {
+            let opts = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < opts.len() {
+                match opts[i] {
+                    Term::Atom(a) => {
+                        let s = atoms.get_bytes(a);
+                        if bytes_eq(s, b"cyclic") { cyclic = true; }
+                        else if bytes_eq(s, b"acyclic") { cyclic = false; }
+                        else { return BifResult::Err(ATOM_BADARG); }
+                    }
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+                i += 1;
+            }
+        }
+        let g = FGraph { cyclic, next_vid: 0, verts: Vec::new(), edges: Vec::new() };
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+
+    if args.is_empty() { return BifResult::NotFound; }
+    let mut g = match fgraph_unpack(heap, atoms, args[0]) {
+        Some(v) => v,
+        None => return BifResult::Err(ATOM_BADARG),
+    };
+
+    if args.len() == 1 && bytes_eq(f, b"info") {
+        let mut t = Vec::new();
+        t.push(Term::Atom(atoms.intern(b"cyclicity")));
+        t.push(Term::Atom(atoms.intern(if g.cyclic { b"cyclic" } else { b"acyclic" })));
+        let pair = heap.alloc_tuple(t);
+        return BifResult::Ok(heap.alloc_cons(pair, Term::Nil));
+    }
+    if args.len() == 1 && bytes_eq(f, b"add_vertex") {
+        let v = Term::Small(g.next_vid);
+        g.next_vid += 1;
+        g.verts.push((v, Term::Nil));
+        let ng = fgraph_pack(heap, atoms, &g);
+        let mut tup = Vec::new(); tup.push(v); tup.push(ng);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"add_vertex") {
+        let v = args[1];
+        let lbl = if args.len() == 3 { args[2] } else { Term::Nil };
+        if let Some(vi) = fg_find_v(heap, atoms, &g, v) {
+            g.verts[vi].1 = lbl;
+        } else {
+            g.verts.push((v, lbl));
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 2 && bytes_eq(f, b"del_vertex") {
+        if let Some(vi) = fg_find_v(heap, atoms, &g, args[1]) {
+            let vid = g.verts[vi].0;
+            let _ = g.verts.remove(vi);
+            let mut ei: usize = 0;
+            while ei < g.edges.len() {
+                if term_eq_exact(heap, atoms, g.edges[ei].0, vid) || term_eq_exact(heap, atoms, g.edges[ei].1, vid) {
+                    let _ = g.edges.remove(ei);
+                } else { ei += 1; }
+            }
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 2 && bytes_eq(f, b"del_vertices") {
+        let vs = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < vs.len() {
+            if let Some(vi) = fg_find_v(heap, atoms, &g, vs[i]) {
+                let vid = g.verts[vi].0;
+                let _ = g.verts.remove(vi);
+                let mut ei: usize = 0;
+                while ei < g.edges.len() {
+                    if term_eq_exact(heap, atoms, g.edges[ei].0, vid) || term_eq_exact(heap, atoms, g.edges[ei].1, vid) {
+                        let _ = g.edges.remove(ei);
+                    } else { ei += 1; }
+                }
+            }
+            i += 1;
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"vertex") {
+        if let Some(vi) = fg_find_v(heap, atoms, &g, args[1]) {
+            return BifResult::Ok(g.verts[vi].1);
+        }
+        if args.len() == 3 {
+            return BifResult::Ok(args[2]);
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 2 && bytes_eq(f, b"has_vertex") {
+        return BifResult::Ok(bool_term(fg_find_v(heap, atoms, &g, args[1]).is_some()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"no_vertices") {
+        return BifResult::Ok(Term::Small(g.verts.len() as i64));
+    }
+    if args.len() == 1 && bytes_eq(f, b"vertices") {
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < g.verts.len() { out.push(g.verts[i].0); i += 1; }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"vertices_with_labels") {
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < g.verts.len() {
+            let mut p = Vec::new(); p.push(g.verts[i].0); p.push(g.verts[i].1);
+            out.push(heap.alloc_tuple(p));
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"source_vertices") || bytes_eq(f, b"roots")) {
+        let (_, in_a) = fg_build_adj(heap, atoms, &g);
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < g.verts.len() { if in_a[i].is_empty() { out.push(g.verts[i].0); } i += 1; }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"sink_vertices") {
+        let (out_a, _) = fg_build_adj(heap, atoms, &g);
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < g.verts.len() { if out_a[i].is_empty() { out.push(g.verts[i].0); } i += 1; }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"in_degree") || bytes_eq(f, b"out_degree")) {
+        let is_in = bytes_eq(f, b"in_degree");
+        let mut cnt: i64 = 0;
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            let target = if is_in { g.edges[ei].1 } else { g.edges[ei].0 };
+            if term_eq_exact(heap, atoms, target, args[1]) { cnt += 1; }
+            ei += 1;
+        }
+        return BifResult::Ok(Term::Small(cnt));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"in_neighbours") || bytes_eq(f, b"out_neighbours")) {
+        let is_in = bytes_eq(f, b"in_neighbours");
+        let mut out = Vec::new();
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if is_in {
+                if term_eq_exact(heap, atoms, g.edges[ei].1, args[1]) { out.push(g.edges[ei].0); }
+            } else {
+                if term_eq_exact(heap, atoms, g.edges[ei].0, args[1]) { out.push(g.edges[ei].1); }
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"in_edges") || bytes_eq(f, b"out_edges")) {
+        let is_in = bytes_eq(f, b"in_edges");
+        let mut out = Vec::new();
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            let m = if is_in { term_eq_exact(heap, atoms, g.edges[ei].1, args[1]) }
+                else { term_eq_exact(heap, atoms, g.edges[ei].0, args[1]) };
+            if m {
+                let mut t = Vec::new(); t.push(g.edges[ei].0); t.push(g.edges[ei].1); t.push(g.edges[ei].2);
+                out.push(heap.alloc_tuple(t));
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"add_edge") {
+        let v1 = args[1];
+        let v2 = args[2];
+        let lbl = if args.len() == 4 { args[3] } else { Term::Nil };
+        let vi1 = match fg_find_v(heap, atoms, &g, v1) {
+            Some(i) => i,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let vi2 = match fg_find_v(heap, atoms, &g, v2) {
+            Some(i) => i,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if !g.cyclic {
+            if vi1 == vi2 || fg_bfs_path(heap, atoms, &g, vi2, vi1).is_some() {
+                return BifResult::Err(ATOM_BADARG);
+            }
+        }
+        // Avoid exact duplicate {v1, v2, lbl}
+        let mut exists = false;
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(heap, atoms, g.edges[ei].0, v1)
+                && term_eq_exact(heap, atoms, g.edges[ei].1, v2)
+                && term_eq_exact(heap, atoms, g.edges[ei].2, lbl)
+            {
+                exists = true; break;
+            }
+            ei += 1;
+        }
+        if !exists {
+            g.edges.push((v1, v2, lbl));
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 2 && bytes_eq(f, b"del_edge") {
+        let parsed = match args[1] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => Some((es[0], es[1], es[2])),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (v1, v2, lbl) = match parsed { Some(p) => p, None => return BifResult::Err(ATOM_BADARG) };
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(heap, atoms, g.edges[ei].0, v1)
+                && term_eq_exact(heap, atoms, g.edges[ei].1, v2)
+                && term_eq_exact(heap, atoms, g.edges[ei].2, lbl)
+            {
+                let _ = g.edges.remove(ei);
+                break;
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 2 && bytes_eq(f, b"del_edges") {
+        let items = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut i: usize = 0;
+        while i < items.len() {
+            if let Term::Boxed(idx) = items[i] {
+                if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                    if es.len() == 3 {
+                        let (v1, v2, lbl) = (es[0], es[1], es[2]);
+                        let mut ei: usize = 0;
+                        while ei < g.edges.len() {
+                            if term_eq_exact(heap, atoms, g.edges[ei].0, v1)
+                                && term_eq_exact(heap, atoms, g.edges[ei].1, v2)
+                                && term_eq_exact(heap, atoms, g.edges[ei].2, lbl)
+                            {
+                                let _ = g.edges.remove(ei);
+                            } else { ei += 1; }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 3 && bytes_eq(f, b"del_edges") {
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(heap, atoms, g.edges[ei].0, args[1])
+                && term_eq_exact(heap, atoms, g.edges[ei].1, args[2])
+            {
+                let _ = g.edges.remove(ei);
+            } else { ei += 1; }
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 1 && bytes_eq(f, b"no_edges") {
+        return BifResult::Ok(Term::Small(g.edges.len() as i64));
+    }
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"edges") {
+        let mut out = Vec::new();
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            let keep = if args.len() == 1 {
+                true
+            } else if args.len() == 2 {
+                term_eq_exact(heap, atoms, g.edges[ei].0, args[1]) || term_eq_exact(heap, atoms, g.edges[ei].1, args[1])
+            } else {
+                term_eq_exact(heap, atoms, g.edges[ei].0, args[1]) && term_eq_exact(heap, atoms, g.edges[ei].1, args[2])
+            };
+            if keep {
+                let mut t = Vec::new(); t.push(g.edges[ei].0); t.push(g.edges[ei].1); t.push(g.edges[ei].2);
+                out.push(heap.alloc_tuple(t));
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"has_edge") {
+        let parsed = match args[1] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => Some((es[0], es[1], es[2])),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (v1, v2, lbl) = match parsed { Some(p) => p, None => return BifResult::Ok(Term::Atom(ATOM_FALSE)) };
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(heap, atoms, g.edges[ei].0, v1)
+                && term_eq_exact(heap, atoms, g.edges[ei].1, v2)
+                && term_eq_exact(heap, atoms, g.edges[ei].2, lbl)
+            {
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 3 && bytes_eq(f, b"has_edge") {
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if term_eq_exact(heap, atoms, g.edges[ei].0, args[1])
+                && term_eq_exact(heap, atoms, g.edges[ei].1, args[2])
+            {
+                return BifResult::Ok(Term::Atom(ATOM_TRUE));
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 3 && bytes_eq(f, b"has_path") {
+        let ok = match (fg_find_v(heap, atoms, &g, args[1]), fg_find_v(heap, atoms, &g, args[2])) {
+            (Some(i1), Some(i2)) => fg_bfs_path(heap, atoms, &g, i1, i2).is_some(),
+            _ => false,
+        };
+        return BifResult::Ok(bool_term(ok));
+    }
+    if args.len() == 3 && bytes_eq(f, b"del_path") {
+        if let (Some(i1), Some(i2)) = (fg_find_v(heap, atoms, &g, args[1]), fg_find_v(heap, atoms, &g, args[2])) {
+            let mut guard: usize = 0;
+            while guard < 1000 {
+                let p = match fg_bfs_path(heap, atoms, &g, i1, i2) { Some(v) => v, None => break };
+                let mut k: usize = 0;
+                while k + 1 < p.len() {
+                    let a = g.verts[p[k]].0;
+                    let b = g.verts[p[k + 1]].0;
+                    let mut ei: usize = 0;
+                    while ei < g.edges.len() {
+                        if term_eq_exact(heap, atoms, g.edges[ei].0, a) && term_eq_exact(heap, atoms, g.edges[ei].1, b) {
+                            let _ = g.edges.remove(ei);
+                        } else { ei += 1; }
+                    }
+                    k += 1;
+                }
+                guard += 1;
+            }
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &g));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"get_cycle") || bytes_eq(f, b"get_short_cycle")) {
+        if let Some(vi) = fg_find_v(heap, atoms, &g, args[1]) {
+            if let Some(p) = fg_bfs_path(heap, atoms, &g, vi, vi) {
+                let mut out = Vec::new();
+                let mut k: usize = 0;
+                while k < p.len() { out.push(g.verts[p[k]].0); k += 1; }
+                return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+            }
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 3 && (bytes_eq(f, b"get_path") || bytes_eq(f, b"get_short_path")) {
+        if let (Some(i1), Some(i2)) = (fg_find_v(heap, atoms, &g, args[1]), fg_find_v(heap, atoms, &g, args[2])) {
+            if let Some(p) = fg_bfs_path(heap, atoms, &g, i1, i2) {
+                let mut out = Vec::new();
+                let mut k: usize = 0;
+                while k < p.len() { out.push(g.verts[p[k]].0); k += 1; }
+                return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+            }
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if args.len() == 1 && bytes_eq(f, b"components") {
+        let n = g.verts.len();
+        let (out_a, in_a) = fg_build_adj(heap, atoms, &g);
+        let mut undir: Vec<Vec<usize>> = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            let mut v = Vec::new();
+            let mut j: usize = 0; while j < out_a[i].len() { v.push(out_a[i][j]); j += 1; }
+            j = 0; while j < in_a[i].len() { v.push(in_a[i][j]); j += 1; }
+            undir.push(v);
+            i += 1;
+        }
+        let mut vis: Vec<bool> = Vec::new();
+        i = 0; while i < n { vis.push(false); i += 1; }
+        let mut out = Vec::new();
+        i = 0;
+        while i < n {
+            if !vis[i] {
+                let mut c = Vec::new();
+                fg_dfs_pre(undir.as_slice(), i, &mut vis, &mut c);
+                let mut ct = Vec::new();
+                let mut k: usize = 0; while k < c.len() { ct.push(g.verts[c[k]].0); k += 1; }
+                out.push(heap.alloc_list_from_slice(ct.as_slice()));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"strong_components") || bytes_eq(f, b"cyclic_strong_components")) {
+        let only_cyc = bytes_eq(f, b"cyclic_strong_components");
+        let sccs = fg_sccs(heap, atoms, &g);
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < sccs.len() {
+            let keep = !only_cyc || sccs[i].len() > 1 || (sccs[i].len() == 1 && fg_has_self_loop(heap, atoms, &g, sccs[i][0]));
+            if keep {
+                let mut ct = Vec::new();
+                let mut k: usize = 0; while k < sccs[i].len() { ct.push(g.verts[sccs[i][k]].0); k += 1; }
+                out.push(heap.alloc_list_from_slice(ct.as_slice()));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"reachable") || bytes_eq(f, b"reachable_via_neighbours") || bytes_eq(f, b"reaching") || bytes_eq(f, b"reaching_via_neighbours")) {
+        let starts_t = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (out_a, in_a) = fg_build_adj(heap, atoms, &g);
+        let use_in = bytes_eq(f, b"reaching") || bytes_eq(f, b"reaching_via_neighbours");
+        let via = bytes_eq(f, b"reachable_via_neighbours") || bytes_eq(f, b"reaching_via_neighbours");
+        let adj = if use_in { in_a.as_slice() } else { out_a.as_slice() };
+        let n = g.verts.len();
+        let mut vis: Vec<bool> = Vec::new();
+        let mut i: usize = 0; while i < n { vis.push(false); i += 1; }
+        let mut res = Vec::new();
+        i = 0;
+        while i < starts_t.len() {
+            if let Some(vi) = fg_find_v(heap, atoms, &g, starts_t[i]) {
+                if via {
+                    let mut ni: usize = 0;
+                    while ni < adj[vi].len() {
+                        if !vis[adj[vi][ni]] { fg_dfs_pre(adj, adj[vi][ni], &mut vis, &mut res); }
+                        ni += 1;
+                    }
+                } else if !vis[vi] {
+                    fg_dfs_pre(adj, vi, &mut vis, &mut res);
+                }
+            }
+            i += 1;
+        }
+        let mut out = Vec::new();
+        i = 0; while i < res.len() { out.push(g.verts[res[i]].0); i += 1; }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_acyclic") {
+        return BifResult::Ok(bool_term(!fg_has_cycle(heap, atoms, &g)));
+    }
+    if args.len() == 1 && bytes_eq(f, b"topsort") {
+        let n = g.verts.len();
+        let (out_a, _) = fg_build_adj(heap, atoms, &g);
+        let mut vis: Vec<bool> = Vec::new();
+        let mut i: usize = 0; while i < n { vis.push(false); i += 1; }
+        let mut post = Vec::new();
+        i = 0; while i < n { if !vis[i] { fg_dfs_post(out_a.as_slice(), i, &mut vis, &mut post); } i += 1; }
+        let mut out = Vec::new();
+        let mut k = post.len();
+        while k > 0 { k -= 1; out.push(g.verts[post[k]].0); }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"preorder") || bytes_eq(f, b"postorder") || bytes_eq(f, b"reverse_postorder")) {
+        let n = g.verts.len();
+        let (out_a, _) = fg_build_adj(heap, atoms, &g);
+        let mut vis: Vec<bool> = Vec::new();
+        let mut i: usize = 0; while i < n { vis.push(false); i += 1; }
+        let mut starts: Vec<usize> = Vec::new();
+        if args.len() == 2 {
+            let st_t = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            i = 0;
+            while i < st_t.len() {
+                if let Some(vi) = fg_find_v(heap, atoms, &g, st_t[i]) { starts.push(vi); }
+                i += 1;
+            }
+        } else {
+            i = 0; while i < n { starts.push(i); i += 1; }
+        }
+        let mut ord = Vec::new();
+        let is_pre = bytes_eq(f, b"preorder");
+        let is_rpo = bytes_eq(f, b"reverse_postorder");
+        i = 0;
+        while i < starts.len() {
+            let s = starts[i];
+            if !vis[s] {
+                if is_pre { fg_dfs_pre(out_a.as_slice(), s, &mut vis, &mut ord); }
+                else { fg_dfs_post(out_a.as_slice(), s, &mut vis, &mut ord); }
+            }
+            i += 1;
+        }
+        let mut out = Vec::new();
+        if is_rpo {
+            let mut k = ord.len();
+            while k > 0 { k -= 1; out.push(g.verts[ord[k]].0); }
+        } else {
+            i = 0;
+            while i < ord.len() { out.push(g.verts[ord[i]].0); i += 1; }
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"loop_vertices") {
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < g.verts.len() {
+            if fg_has_self_loop(heap, atoms, &g, i) { out.push(g.verts[i].0); }
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"arborescence_root") || bytes_eq(f, b"is_arborescence")) {
+        let want_root = bytes_eq(f, b"arborescence_root");
+        let n = g.verts.len();
+        let m = g.edges.len();
+        let mut root_opt: Option<usize> = None;
+        if n > 0 && m + 1 == n {
+            let (out_a, in_a) = fg_build_adj(heap, atoms, &g);
+            let mut ok = true;
+            let mut i: usize = 0;
+            while i < n {
+                if in_a[i].is_empty() {
+                    if root_opt.is_some() { ok = false; break; }
+                    root_opt = Some(i);
+                } else if in_a[i].len() != 1 { ok = false; break; }
+                i += 1;
+            }
+            if !ok { root_opt = None; }
+            if let Some(r) = root_opt {
+                let mut vis: Vec<bool> = Vec::new();
+                let mut k: usize = 0; while k < n { vis.push(false); k += 1; }
+                let mut ord = Vec::new();
+                fg_dfs_pre(out_a.as_slice(), r, &mut vis, &mut ord);
+                if ord.len() != n { root_opt = None; }
+            }
+        }
+        if want_root {
+            return match root_opt {
+                Some(r) => {
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"yes")));
+                    tup.push(g.verts[r].0);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+                None => BifResult::Ok(Term::Atom(atoms.intern(b"no"))),
+            };
+        }
+        return BifResult::Ok(bool_term(root_opt.is_some()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_tree") {
+        let n = g.verts.len();
+        let m = g.edges.len();
+        if n == 0 || m + 1 != n { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+        let (out_a, in_a) = fg_build_adj(heap, atoms, &g);
+        let mut undir: Vec<Vec<usize>> = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            let mut v = Vec::new();
+            let mut j: usize = 0; while j < out_a[i].len() { v.push(out_a[i][j]); j += 1; }
+            j = 0; while j < in_a[i].len() { v.push(in_a[i][j]); j += 1; }
+            undir.push(v);
+            i += 1;
+        }
+        let mut vis: Vec<bool> = Vec::new();
+        i = 0; while i < n { vis.push(false); i += 1; }
+        let mut ord = Vec::new();
+        fg_dfs_pre(undir.as_slice(), 0, &mut vis, &mut ord);
+        return BifResult::Ok(bool_term(ord.len() == n));
+    }
+    if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"subgraph") {
+        let keep_vs = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut keep_labels = true;
+        let mut sub_cyclic = g.cyclic;
+        if args.len() == 3 {
+            if let Some(opts) = list_to_vec(heap, args[2]) {
+                let mut oi: usize = 0;
+                while oi < opts.len() {
+                    if let Term::Boxed(idx) = opts[oi] {
+                        if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                            if es.len() == 2 {
+                                if let Term::Atom(ka) = es[0] {
+                                    let ks = atoms.get_bytes(ka);
+                                    if bytes_eq(ks, b"keep_labels") {
+                                        keep_labels = match es[1] { Term::Atom(ATOM_TRUE) => true, _ => false };
+                                    } else if bytes_eq(ks, b"type") {
+                                        if let Term::Atom(ta) = es[1] {
+                                            let ts = atoms.get_bytes(ta);
+                                            if bytes_eq(ts, b"cyclic") { sub_cyclic = true; }
+                                            else if bytes_eq(ts, b"acyclic") { sub_cyclic = false; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    oi += 1;
+                }
+            }
+        }
+        let mut ng = FGraph { cyclic: sub_cyclic, next_vid: g.next_vid, verts: Vec::new(), edges: Vec::new() };
+        let mut i: usize = 0;
+        while i < keep_vs.len() {
+            if let Some(vi) = fg_find_v(heap, atoms, &g, keep_vs[i]) {
+                if fg_find_v(heap, atoms, &ng, g.verts[vi].0).is_none() {
+                    ng.verts.push((g.verts[vi].0, if keep_labels { g.verts[vi].1 } else { Term::Nil }));
+                }
+            }
+            i += 1;
+        }
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if fg_find_v(heap, atoms, &ng, g.edges[ei].0).is_some()
+                && fg_find_v(heap, atoms, &ng, g.edges[ei].1).is_some()
+            {
+                ng.edges.push((g.edges[ei].0, g.edges[ei].1, if keep_labels { g.edges[ei].2 } else { Term::Nil }));
+            }
+            ei += 1;
+        }
+        return BifResult::Ok(fgraph_pack(heap, atoms, &ng));
+    }
+    if args.len() == 1 && bytes_eq(f, b"condensation") {
+        let sccs = fg_sccs(heap, atoms, &g);
+        let n = g.verts.len();
+        let mut v_to_scc: Vec<usize> = Vec::new();
+        let mut i: usize = 0; while i < n { v_to_scc.push(0); i += 1; }
+        let mut ci: usize = 0;
+        while ci < sccs.len() {
+            let mut k: usize = 0;
+            while k < sccs[ci].len() { v_to_scc[sccs[ci][k]] = ci; k += 1; }
+            ci += 1;
+        }
+        let mut ng = FGraph { cyclic: false, next_vid: 0, verts: Vec::new(), edges: Vec::new() };
+        ci = 0;
+        while ci < sccs.len() {
+            let mut cs = Vec::new();
+            let mut k: usize = 0;
+            while k < sccs[ci].len() { cs.push(g.verts[sccs[ci][k]].0); k += 1; }
+            let cl = heap.alloc_list_from_slice(cs.as_slice());
+            ng.verts.push((cl, Term::Nil));
+            ci += 1;
+        }
+        let mut seen_pairs: Vec<(usize, usize)> = Vec::new();
+        let mut ei: usize = 0;
+        while ei < g.edges.len() {
+            if let (Some(u), Some(v)) = (fg_find_v(heap, atoms, &g, g.edges[ei].0), fg_find_v(heap, atoms, &g, g.edges[ei].1)) {
+                let cu = v_to_scc[u];
+                let cv = v_to_scc[v];
+                if cu != cv {
+                    let mut dup = false;
+                    let mut p: usize = 0;
+                    while p < seen_pairs.len() { if seen_pairs[p].0 == cu && seen_pairs[p].1 == cv { dup = true; break; } p += 1; }
+                    if !dup {
+                        seen_pairs.push((cu, cv));
+                        ng.edges.push((ng.verts[cu].0, ng.verts[cv].0, Term::Nil));
+                    }
+                }
+            }
+            ei += 1;
+        }
+        let _ = ATOM_ERROR;
+        return BifResult::Ok(fgraph_pack(heap, atoms, &ng));
+    }
+    BifResult::NotFound
+}
