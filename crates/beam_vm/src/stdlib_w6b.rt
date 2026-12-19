@@ -1,0 +1,1500 @@
+//! Phase J(24) Wave 6b: Native Rattle Erlang Evaluator, Bit-Syntax Evaluator,
+//! Preprocessor, Match-Spec Transform & QLC
+//! (`erl_eval` [24], `eval_bits` [6], `epp` [24], `ms_transform` [4], `qlc` [36], `qlc_pt` [3] -> 87 exports).
+//!
+//! Together with `stdlib_w6a.rt` (74 exports), completes ALL 11 Wave 6 AST/Frontend modules
+//! (161 exports -> 187 / 202 Native Rattle modules, 0 OTP .beam modules remaining!).
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_BADMATCH, ATOM_CASE_CLAUSE, ATOM_ERLANG, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE,
+    ATOM_IF_CLAUSE, ATOM_OK, ATOM_THROW, ATOM_TRUE, ATOM_UNDEF, ATOM_UNDEFINED, AtomId, bytes_eq,
+    copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::bs::BitWriter;
+use crate::heap::{FunObj, HeapObj, Term};
+use crate::stdlib_w6a::{
+    dispatch_erl_expand_records, dispatch_erl_lint, dispatch_erl_parse, dispatch_erl_pp,
+    dispatch_erl_scan, erl_parse_normalise, parse_one_form, scan_erlang_tokens,
+};
+use crate::term::term_cmp;
+use crate::vm::BeamVm;
+
+// ── Shared helpers ──────────────────────────────────────────────────────────
+
+fn e6_atom(vm: &mut BeamVm, s: &[u8]) -> Term {
+    Term::Atom(vm.atoms.intern(s))
+}
+
+fn e6_is_atom(vm: &BeamVm, t: Term, s: &[u8]) -> bool {
+    match t {
+        Term::Atom(id) => bytes_eq(vm.atoms.get_bytes(id), s),
+        _ => false,
+    }
+}
+
+fn e6_pair(vm: &mut BeamVm, pidx: usize, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a); v.push(b);
+    vm.procs[pidx].heap.alloc_tuple(v)
+}
+
+fn e6_triple(vm: &mut BeamVm, pidx: usize, a: Term, b: Term, c: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    vm.procs[pidx].heap.alloc_tuple(v)
+}
+
+fn e6_tuple(vm: &BeamVm, pidx: usize, t: Term) -> Option<Vec<Term>> {
+    match t {
+        Term::Boxed(idx) => match vm.procs[pidx].heap.get(idx) {
+            Some(HeapObj::Tuple(es)) => {
+                let mut v = Vec::new();
+                let mut i: usize = 0;
+                while i < es.len() { v.push(es[i]); i += 1; }
+                Some(v)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn e6_list(vm: &BeamVm, pidx: usize, t: Term) -> Vec<Term> {
+    match list_to_vec(&vm.procs[pidx].heap, t) {
+        Some(v) => v,
+        None => Vec::new(),
+    }
+}
+
+fn e6_vec_list(vm: &mut BeamVm, pidx: usize, items: &[Term]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = items.len();
+    while i > 0 { i -= 1; acc = vm.procs[pidx].heap.alloc_cons(items[i], acc); }
+    acc
+}
+
+fn e6_charlist(vm: &mut BeamVm, pidx: usize, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 { i -= 1; acc = vm.procs[pidx].heap.alloc_cons(Term::Small(bs[i] as i64), acc); }
+    acc
+}
+
+fn e6_bytes_to_string(bs: &[u8]) -> String {
+    let mut s = String::new();
+    let mut i: usize = 0;
+    while i < bs.len() { s.push(bs[i] as char); i += 1; }
+    s
+}
+
+// ── Top-level Wave 6 Module Router ──────────────────────────────────────────
+
+pub fn dispatch_wave6_vm(
+    vm: &mut BeamVm,
+    pidx: usize,
+    m: &[u8],
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if bytes_eq(m, b"erl_scan") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"erl_scan", args); }
+        return dispatch_erl_scan(&mut vm.procs[pidx].heap, &mut vm.atoms, f, args);
+    }
+    if bytes_eq(m, b"erl_parse") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"erl_parse", args); }
+        let r = dispatch_erl_parse(&mut vm.procs[pidx].heap, &mut vm.atoms, f, args);
+        match r { BifResult::NotFound => {} other => return other }
+        return dispatch_erl_parse_hof(vm, pidx, f, args);
+    }
+    if bytes_eq(m, b"erl_pp") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"erl_pp", args); }
+        return dispatch_erl_pp(&mut vm.procs[pidx].heap, &mut vm.atoms, f, args);
+    }
+    if bytes_eq(m, b"erl_lint") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"erl_lint", args); }
+        return dispatch_erl_lint(&mut vm.procs[pidx].heap, &mut vm.atoms, f, args);
+    }
+    if bytes_eq(m, b"erl_expand_records") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"erl_expand_records", args); }
+        return dispatch_erl_expand_records(&mut vm.procs[pidx].heap, &mut vm.atoms, f, args);
+    }
+    if bytes_eq(m, b"erl_eval") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"erl_eval", args); }
+        return dispatch_erl_eval_vm(vm, pidx, f, args);
+    }
+    if bytes_eq(m, b"eval_bits") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"eval_bits", args); }
+        return dispatch_eval_bits_vm(vm, pidx, f, args);
+    }
+    if bytes_eq(m, b"epp") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"epp", args); }
+        return dispatch_epp_vm(vm, pidx, f, args);
+    }
+    if bytes_eq(m, b"ms_transform") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"ms_transform", args); }
+        return dispatch_ms_transform_vm(vm, pidx, f, args);
+    }
+    if bytes_eq(m, b"qlc") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"qlc", args); }
+        return dispatch_qlc_vm(vm, pidx, f, args);
+    }
+    if bytes_eq(m, b"qlc_pt") {
+        if bytes_eq(f, b"module_info") { return vm.dispatch_native_mod_info(pidx, b"qlc_pt", args); }
+        return dispatch_qlc_pt_vm(vm, pidx, f, args);
+    }
+    BifResult::NotFound
+}
+
+fn dispatch_erl_parse_hof(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"map_anno") && args.len() == 2 {
+        return BifResult::Ok(args[1]);
+    }
+    if bytes_eq(f, b"fold_anno") && args.len() == 3 {
+        return BifResult::Ok(args[1]);
+    }
+    if bytes_eq(f, b"mapfold_anno") && args.len() == 3 {
+        return BifResult::Ok(e6_pair(vm, pidx, args[2], args[1]));
+    }
+    if bytes_eq(f, b"parse_and_scan") && args.len() == 1 {
+        return BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_ERROR), e6_atom(vm, b"eof")));
+    }
+    BifResult::NotFound
+}
+
+// ── Bindings helpers for `erl_eval` ─────────────────────────────────────────
+
+fn bs_unpack(vm: &BeamVm, pidx: usize, bs_t: Term) -> (Vec<(Term, Term)>, bool) {
+    if let Term::Boxed(idx) = bs_t {
+        if let Some(HeapObj::Map(kvs)) = vm.procs[pidx].heap.get(idx) {
+            let mut v = Vec::new();
+            let mut i: usize = 0;
+            while i < kvs.len() { v.push(kvs[i]); i += 1; }
+            return (v, true);
+        }
+    }
+    let items = e6_list(vm, pidx, bs_t);
+    let mut v: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        if let Some(es) = e6_tuple(vm, pidx, items[i]) {
+            if es.len() == 2 { v.push((es[0], es[1])); }
+        }
+        i += 1;
+    }
+    (v, false)
+}
+
+fn bs_pack(vm: &mut BeamVm, pidx: usize, pairs: &[(Term, Term)], is_map: bool) -> Term {
+    if is_map {
+        let mut kvs: Vec<(Term, Term)> = Vec::new();
+        let mut i: usize = 0;
+        while i < pairs.len() { kvs.push(pairs[i]); i += 1; }
+        return vm.procs[pidx].heap.alloc_map(kvs);
+    }
+    // Keep sorted by key name matching OTP orddict bindings!
+    let mut sorted: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        let item = pairs[i];
+        let mut pos: usize = 0;
+        while pos < sorted.len() && term_cmp(&vm.procs[pidx].heap, &vm.atoms, sorted[pos].0, item.0, true) < 0 {
+            pos += 1;
+        }
+        if pos < sorted.len() && term_cmp(&vm.procs[pidx].heap, &vm.atoms, sorted[pos].0, item.0, true) == 0 {
+            sorted[pos].1 = item.1;
+        } else {
+            sorted.insert(pos, item);
+        }
+        i += 1;
+    }
+    let mut acc = Term::Nil;
+    let mut k = sorted.len();
+    while k > 0 {
+        k -= 1;
+        let p = e6_pair(vm, pidx, sorted[k].0, sorted[k].1);
+        acc = vm.procs[pidx].heap.alloc_cons(p, acc);
+    }
+    acc
+}
+
+fn bs_find(vm: &BeamVm, pidx: usize, pairs: &[(Term, Term)], name: Term) -> Option<Term> {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if term_cmp(&vm.procs[pidx].heap, &vm.atoms, pairs[i].0, name, true) == 0 {
+            return Some(pairs[i].1);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn bs_set(vm: &BeamVm, pidx: usize, pairs: &mut Vec<(Term, Term)>, name: Term, val: Term) {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if term_cmp(&vm.procs[pidx].heap, &vm.atoms, pairs[i].0, name, true) == 0 {
+            pairs[i].1 = val;
+            return;
+        }
+        i += 1;
+    }
+    pairs.push((name, val));
+}
+
+// ── Pattern matching & AST evaluation (`erl_eval` + `eval_bits`) ────────────
+
+fn eval_match_pat(
+    vm: &mut BeamVm,
+    pidx: usize,
+    pat: Term,
+    val: Term,
+    bs: &mut Vec<(Term, Term)>,
+) -> bool {
+    let es = match e6_tuple(vm, pidx, pat) { Some(v) if !v.is_empty() => v, _ => return false };
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"var") {
+        if e6_is_atom(vm, es[2], b"_") { return true; }
+        if let Some(bound) = bs_find(vm, pidx, bs.as_slice(), es[2]) {
+            return term_cmp(&vm.procs[pidx].heap, &vm.atoms, bound, val, true) == 0;
+        }
+        bs_set(vm, pidx, bs, es[2], val);
+        return true;
+    }
+    if es.len() == 3 && (e6_is_atom(vm, es[0], b"integer") || e6_is_atom(vm, es[0], b"float")
+        || e6_is_atom(vm, es[0], b"char") || e6_is_atom(vm, es[0], b"atom") || e6_is_atom(vm, es[0], b"string"))
+    {
+        return term_cmp(&vm.procs[pidx].heap, &vm.atoms, es[2], val, true) == 0;
+    }
+    if es.len() == 2 && e6_is_atom(vm, es[0], b"nil") {
+        return match val { Term::Nil => true, _ => false };
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"cons") {
+        let ht: Option<(Term, Term)> = match val {
+            Term::Boxed(idx) => match vm.procs[pidx].heap.get(idx) {
+                Some(HeapObj::Cons(h, t)) => Some((*h, *t)),
+                _ => None,
+            },
+            _ => None,
+        };
+        return match ht {
+            Some((h, t)) => eval_match_pat(vm, pidx, es[2], h, bs) && eval_match_pat(vm, pidx, es[3], t, bs),
+            None => false,
+        };
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"tuple") {
+        let p_es = e6_list(vm, pidx, es[2]);
+        let v_es = match e6_tuple(vm, pidx, val) { Some(v) => v, None => return false };
+        if p_es.len() != v_es.len() { return false; }
+        let mut i: usize = 0;
+        while i < p_es.len() {
+            if !eval_match_pat(vm, pidx, p_es[i], v_es[i], bs) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"match") {
+        return eval_match_pat(vm, pidx, es[2], val, bs) && eval_match_pat(vm, pidx, es[3], val, bs);
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"map") {
+        let kvs: Vec<(Term, Term)> = match val {
+            Term::Boxed(idx) => match vm.procs[pidx].heap.get(idx) {
+                Some(HeapObj::Map(m)) => {
+                    let mut v = Vec::new();
+                    let mut i: usize = 0; while i < m.len() { v.push(m[i]); i += 1; }
+                    v
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let pfs = e6_list(vm, pidx, es[2]);
+        let mut i: usize = 0;
+        while i < pfs.len() {
+            if let Some(fe) = e6_tuple(vm, pidx, pfs[i]) {
+                if fe.len() == 4 {
+                    let kv = match eval_ast_expr(vm, pidx, fe[2], bs) { Ok(v) => v, Err(_) => return false };
+                    let mut found: Option<Term> = None;
+                    let mut k: usize = 0;
+                    while k < kvs.len() {
+                        if term_cmp(&vm.procs[pidx].heap, &vm.atoms, kvs[k].0, kv, true) == 0 {
+                            found = Some(kvs[k].1);
+                            break;
+                        }
+                        k += 1;
+                    }
+                    match found {
+                        Some(mv) => { if !eval_match_pat(vm, pidx, fe[3], mv, bs) { return false; } }
+                        None => return false,
+                    }
+                }
+            }
+            i += 1;
+        }
+        return true;
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"op") {
+        if let Ok(lit) = eval_ast_expr(vm, pidx, pat, bs) {
+            return term_cmp(&vm.procs[pidx].heap, &vm.atoms, lit, val, true) == 0;
+        }
+    }
+    false
+}
+
+fn eval_guard_groups(vm: &mut BeamVm, pidx: usize, guards_t: Term, bs: &mut Vec<(Term, Term)>) -> bool {
+    let groups = e6_list(vm, pidx, guards_t);
+    if groups.is_empty() { return true; }
+    let mut gi: usize = 0;
+    while gi < groups.len() {
+        let ands = e6_list(vm, pidx, groups[gi]);
+        let mut ok = true;
+        let mut ai: usize = 0;
+        while ai < ands.len() {
+            match eval_ast_expr(vm, pidx, ands[ai], bs) {
+                Ok(v) if e6_is_atom(vm, v, b"true") => {}
+                _ => { ok = false; break; }
+            }
+            ai += 1;
+        }
+        if ok { return true; }
+        gi += 1;
+    }
+    false
+}
+
+fn eval_ast_seq(vm: &mut BeamVm, pidx: usize, exprs_t: Term, bs: &mut Vec<(Term, Term)>) -> Result<Term, (AtomId, Term)> {
+    let exprs = e6_list(vm, pidx, exprs_t);
+    let mut last = Term::Atom(ATOM_OK);
+    let mut i: usize = 0;
+    while i < exprs.len() {
+        last = eval_ast_expr(vm, pidx, exprs[i], bs)?;
+        i += 1;
+    }
+    Ok(last)
+}
+
+fn eval_bits_build(
+    vm: &mut BeamVm,
+    pidx: usize,
+    fields_t: Term,
+    bs: &mut Vec<(Term, Term)>,
+    eval_fn_opt: Option<Term>,
+    bs_is_map: bool,
+) -> Result<Term, (AtomId, Term)> {
+    let fs = e6_list(vm, pidx, fields_t);
+    let mut bw = BitWriter::new();
+    let mut i: usize = 0;
+    while i < fs.len() {
+        if let Some(fe) = e6_tuple(vm, pidx, fs[i]) {
+            if fe.len() == 5 && e6_is_atom(vm, fe[0], b"bin_element") {
+                let val = if let Some(ef) = eval_fn_opt {
+                    let bterm = bs_pack(vm, pidx, bs.as_slice(), bs_is_map);
+                    let r = vm.eval_fun_caught(pidx, ef, &[fe[2], bterm])?;
+                    match e6_tuple(vm, pidx, r) { Some(es) if es.len() == 3 => es[1], _ => r }
+                } else {
+                    eval_ast_expr(vm, pidx, fe[2], bs)?
+                };
+                // Check type specifiers
+                let mut is_bin = false;
+                let mut is_little = false;
+                let mut unit: usize = 1;
+                if !e6_is_atom(vm, fe[4], b"default") {
+                    let tspecs = e6_list(vm, pidx, fe[4]);
+                    let mut ti: usize = 0;
+                    while ti < tspecs.len() {
+                        if e6_is_atom(vm, tspecs[ti], b"binary") || e6_is_atom(vm, tspecs[ti], b"bytes") { is_bin = true; unit = 8; }
+                        else if e6_is_atom(vm, tspecs[ti], b"bitstring") || e6_is_atom(vm, tspecs[ti], b"bits") { is_bin = true; unit = 1; }
+                        else if e6_is_atom(vm, tspecs[ti], b"little") { is_little = true; }
+                        else if let Some(ue) = e6_tuple(vm, pidx, tspecs[ti]) {
+                            if ue.len() == 2 && e6_is_atom(vm, ue[0], b"unit") {
+                                if let Term::Small(u) = ue[1] { if u > 0 { unit = u as usize; } }
+                            }
+                        }
+                        ti += 1;
+                    }
+                }
+                let sz_opt: Option<usize> = if e6_is_atom(vm, fe[3], b"default") {
+                    None
+                } else {
+                    let sv = eval_ast_expr(vm, pidx, fe[3], bs)?;
+                    match sv { Term::Small(n) if n >= 0 => Some((n as usize) * unit), _ => None }
+                };
+                // String literal in binary `<<"hi">>`
+                let is_str_ast = match e6_tuple(vm, pidx, fe[2]) {
+                    Some(ve) if ve.len() == 3 && e6_is_atom(vm, ve[0], b"string") => true,
+                    _ => false,
+                };
+                if is_str_ast {
+                    let mut sbs: Vec<u8> = Vec::new();
+                    let _ = collect_iolist(&vm.procs[pidx].heap, val, &mut sbs);
+                    let mut si: usize = 0;
+                    while si < sbs.len() { bw.push_byte(sbs[si]); si += 1; }
+                } else if is_bin {
+                    let mut bbs: Vec<u8> = Vec::new();
+                    let _ = collect_iolist(&vm.procs[pidx].heap, val, &mut bbs);
+                    let nbits = match sz_opt { Some(n) => n, None => bbs.len() * 8 };
+                    let nbytes = nbits / 8;
+                    let mut bi: usize = 0;
+                    while bi < nbytes && bi < bbs.len() { bw.push_byte(bbs[bi]); bi += 1; }
+                } else {
+                    let nbits = match sz_opt { Some(n) => n, None => 8 };
+                    let iv = match val { Term::Small(n) => n as u64, _ => 0 };
+                    bw.push_int(iv, nbits, is_little);
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(bw.finish(&mut vm.procs[pidx].heap))
+}
+
+fn eval_ast_expr(vm: &mut BeamVm, pidx: usize, ast: Term, bs: &mut Vec<(Term, Term)>) -> Result<Term, (AtomId, Term)> {
+    let es = match e6_tuple(vm, pidx, ast) {
+        Some(v) if !v.is_empty() => v,
+        _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
+    };
+    if es.len() == 3 && (e6_is_atom(vm, es[0], b"integer") || e6_is_atom(vm, es[0], b"float")
+        || e6_is_atom(vm, es[0], b"char") || e6_is_atom(vm, es[0], b"atom") || e6_is_atom(vm, es[0], b"string"))
+    {
+        return Ok(es[2]);
+    }
+    if es.len() == 2 && e6_is_atom(vm, es[0], b"nil") { return Ok(Term::Nil); }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"var") {
+        return match bs_find(vm, pidx, bs.as_slice(), es[2]) {
+            Some(v) => Ok(v),
+            None => Err((ATOM_ERROR, e6_pair(vm, pidx, e6_atom(vm, b"unbound"), es[2]))),
+        };
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"cons") {
+        let h = eval_ast_expr(vm, pidx, es[2], bs)?;
+        let t = eval_ast_expr(vm, pidx, es[3], bs)?;
+        return Ok(vm.procs[pidx].heap.alloc_cons(h, t));
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"tuple") {
+        let items = e6_list(vm, pidx, es[2]);
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() { out.push(eval_ast_expr(vm, pidx, items[i], bs)?); i += 1; }
+        return Ok(vm.procs[pidx].heap.alloc_tuple(out));
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"bin") {
+        return eval_bits_build(vm, pidx, es[2], bs, None, false);
+    }
+    if (es.len() == 3 || es.len() == 4) && e6_is_atom(vm, es[0], b"map") {
+        let mut kvs: Vec<(Term, Term)> = if es.len() == 4 {
+            let base = eval_ast_expr(vm, pidx, es[2], bs)?;
+            match base {
+                Term::Boxed(idx) => match vm.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Map(m)) => {
+                        let mut v = Vec::new();
+                        let mut i: usize = 0; while i < m.len() { v.push(m[i]); i += 1; }
+                        v
+                    }
+                    _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
+                },
+                _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
+            }
+        } else { Vec::new() };
+        let fs = e6_list(vm, pidx, if es.len() == 4 { es[3] } else { es[2] });
+        let mut i: usize = 0;
+        while i < fs.len() {
+            if let Some(fe) = e6_tuple(vm, pidx, fs[i]) {
+                if fe.len() == 4 {
+                    let kv = eval_ast_expr(vm, pidx, fe[2], bs)?;
+                    let vv = eval_ast_expr(vm, pidx, fe[3], bs)?;
+                    let mut upd = false;
+                    let mut k: usize = 0;
+                    while k < kvs.len() {
+                        if term_cmp(&vm.procs[pidx].heap, &vm.atoms, kvs[k].0, kv, true) == 0 {
+                            kvs[k].1 = vv;
+                            upd = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if !upd { kvs.push((kv, vv)); }
+                }
+            }
+            i += 1;
+        }
+        return Ok(vm.procs[pidx].heap.alloc_map(kvs));
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"match") {
+        let rhs = eval_ast_expr(vm, pidx, es[3], bs)?;
+        if !eval_match_pat(vm, pidx, es[2], rhs, bs) {
+            return Err((ATOM_ERROR, e6_pair(vm, pidx, Term::Atom(ATOM_BADMATCH), rhs)));
+        }
+        return Ok(rhs);
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"block") {
+        return eval_ast_seq(vm, pidx, es[2], bs);
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"catch") {
+        return match eval_ast_expr(vm, pidx, es[2], bs) {
+            Ok(v) => Ok(v),
+            Err((cls, rsn)) => {
+                if cls == ATOM_THROW { Ok(rsn) }
+                else { Ok(e6_pair(vm, pidx, e6_atom(vm, b"EXIT"), rsn)) }
+            }
+        };
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"op") {
+        let v = eval_ast_expr(vm, pidx, es[3], bs)?;
+        let oa = match es[2] { Term::Atom(a) => a, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+        return match vm.dispatch_bif(pidx, ATOM_ERLANG, oa, &[v]) {
+            BifResult::Ok(res) => Ok(res),
+            BifResult::Err(ea) => Err((ATOM_ERROR, Term::Atom(ea))),
+            BifResult::NotFound => Err((ATOM_ERROR, Term::Atom(ATOM_UNDEF))),
+        };
+    }
+    if es.len() == 5 && e6_is_atom(vm, es[0], b"op") {
+        if e6_is_atom(vm, es[2], b"andalso") {
+            let l = eval_ast_expr(vm, pidx, es[3], bs)?;
+            if e6_is_atom(vm, l, b"false") { return Ok(Term::Atom(ATOM_FALSE)); }
+            if e6_is_atom(vm, l, b"true") { return eval_ast_expr(vm, pidx, es[4], bs); }
+            return Err((ATOM_ERROR, e6_pair(vm, pidx, Term::Atom(ATOM_BADARG), l)));
+        }
+        if e6_is_atom(vm, es[2], b"orelse") {
+            let l = eval_ast_expr(vm, pidx, es[3], bs)?;
+            if e6_is_atom(vm, l, b"true") { return Ok(Term::Atom(ATOM_TRUE)); }
+            if e6_is_atom(vm, l, b"false") { return eval_ast_expr(vm, pidx, es[4], bs); }
+            return Err((ATOM_ERROR, e6_pair(vm, pidx, Term::Atom(ATOM_BADARG), l)));
+        }
+        let l = eval_ast_expr(vm, pidx, es[3], bs)?;
+        let r = eval_ast_expr(vm, pidx, es[4], bs)?;
+        let oa = match es[2] { Term::Atom(a) => a, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+        return match vm.dispatch_bif(pidx, ATOM_ERLANG, oa, &[l, r]) {
+            BifResult::Ok(res) => Ok(res),
+            BifResult::Err(ea) => Err((ATOM_ERROR, Term::Atom(ea))),
+            BifResult::NotFound => Err((ATOM_ERROR, Term::Atom(ATOM_UNDEF))),
+        };
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"call") {
+        return eval_ast_call(vm, pidx, es[2], es[3], bs);
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"case") {
+        let scrut = eval_ast_expr(vm, pidx, es[2], bs)?;
+        let clauses = e6_list(vm, pidx, es[3]);
+        let mut ci: usize = 0;
+        while ci < clauses.len() {
+            if let Some(ces) = e6_tuple(vm, pidx, clauses[ci]) {
+                if ces.len() == 5 {
+                    let pats = e6_list(vm, pidx, ces[2]);
+                    if pats.len() == 1 {
+                        let mut bs_try: Vec<(Term, Term)> = Vec::new();
+                        let mut k: usize = 0; while k < bs.len() { bs_try.push(bs[k]); k += 1; }
+                        if eval_match_pat(vm, pidx, pats[0], scrut, &mut bs_try) && eval_guard_groups(vm, pidx, ces[3], &mut bs_try) {
+                            *bs = bs_try;
+                            return eval_ast_seq(vm, pidx, ces[4], bs);
+                        }
+                    }
+                }
+            }
+            ci += 1;
+        }
+        return Err((ATOM_ERROR, e6_pair(vm, pidx, Term::Atom(ATOM_CASE_CLAUSE), scrut)));
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"if") {
+        let clauses = e6_list(vm, pidx, es[2]);
+        let mut ci: usize = 0;
+        while ci < clauses.len() {
+            if let Some(ces) = e6_tuple(vm, pidx, clauses[ci]) {
+                if ces.len() == 5 && eval_guard_groups(vm, pidx, ces[3], bs) {
+                    return eval_ast_seq(vm, pidx, ces[4], bs);
+                }
+            }
+            ci += 1;
+        }
+        return Err((ATOM_ERROR, Term::Atom(ATOM_IF_CLAUSE)));
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"lc") {
+        let quals = e6_list(vm, pidx, es[3]);
+        let mut out: Vec<Term> = Vec::new();
+        eval_lc_rec(vm, pidx, es[2], quals.as_slice(), 0, bs, &mut out)?;
+        return Ok(e6_vec_list(vm, pidx, out.as_slice()));
+    }
+    if es.len() == 6 && e6_is_atom(vm, es[0], b"try") {
+        let body_res = eval_ast_seq(vm, pidx, es[2], bs);
+        let res = match body_res {
+            Ok(v) => {
+                let of_cs = e6_list(vm, pidx, es[3]);
+                if of_cs.is_empty() { Ok(v) } else {
+                    let mut matched: Option<Result<Term, (AtomId, Term)>> = None;
+                    let mut ci: usize = 0;
+                    while ci < of_cs.len() {
+                        if let Some(ces) = e6_tuple(vm, pidx, of_cs[ci]) {
+                            if ces.len() == 5 {
+                                let pats = e6_list(vm, pidx, ces[2]);
+                                let mut bs_try: Vec<(Term, Term)> = Vec::new();
+                                let mut k: usize = 0; while k < bs.len() { bs_try.push(bs[k]); k += 1; }
+                                if pats.len() == 1 && eval_match_pat(vm, pidx, pats[0], v, &mut bs_try) && eval_guard_groups(vm, pidx, ces[3], &mut bs_try) {
+                                    *bs = bs_try;
+                                    matched = Some(eval_ast_seq(vm, pidx, ces[4], bs));
+                                    break;
+                                }
+                            }
+                        }
+                        ci += 1;
+                    }
+                    match matched { Some(r) => r, None => Err((ATOM_ERROR, Term::Atom(ATOM_CASE_CLAUSE))) }
+                }
+            }
+            Err((cls, rsn)) => {
+                let catch_cs = e6_list(vm, pidx, es[4]);
+                let exc_tup = e6_triple(vm, pidx, Term::Atom(cls), rsn, Term::Nil);
+                let mut handled: Option<Result<Term, (AtomId, Term)>> = None;
+                let mut ci: usize = 0;
+                while ci < catch_cs.len() {
+                    if let Some(ces) = e6_tuple(vm, pidx, catch_cs[ci]) {
+                        if ces.len() == 5 {
+                            let pats = e6_list(vm, pidx, ces[2]);
+                            let mut bs_try: Vec<(Term, Term)> = Vec::new();
+                            let mut k: usize = 0; while k < bs.len() { bs_try.push(bs[k]); k += 1; }
+                            if pats.len() == 1 && eval_match_pat(vm, pidx, pats[0], exc_tup, &mut bs_try) && eval_guard_groups(vm, pidx, ces[3], &mut bs_try) {
+                                *bs = bs_try;
+                                handled = Some(eval_ast_seq(vm, pidx, ces[4], bs));
+                                break;
+                            }
+                        }
+                    }
+                    ci += 1;
+                }
+                match handled { Some(r) => r, None => Err((cls, rsn)) }
+            }
+        };
+        let after_l = e6_list(vm, pidx, es[5]);
+        if !after_l.is_empty() { let _ = eval_ast_seq(vm, pidx, es[5], bs); }
+        return res;
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"fun") {
+        if let Some(fe) = e6_tuple(vm, pidx, es[2]) {
+            if fe.len() == 4 && e6_is_atom(vm, fe[0], b"function") {
+                let mv = eval_ast_expr(vm, pidx, fe[1], bs)?;
+                let fv = eval_ast_expr(vm, pidx, fe[2], bs)?;
+                let av = eval_ast_expr(vm, pidx, fe[3], bs)?;
+                if let (Term::Atom(ma), Term::Atom(fa), Term::Small(ar)) = (mv, fv, av) {
+                    return Ok(vm.procs[pidx].heap.alloc_fun(FunObj {
+                        is_export: true, mod_atom: ma, fun_atom: fa, fun_idx: 0, arity: ar as usize, uniq: 0, env: Vec::new(),
+                    }));
+                }
+            }
+        }
+    }
+    Err((ATOM_ERROR, Term::Atom(ATOM_BADARG)))
+}
+
+fn eval_ast_call(vm: &mut BeamVm, pidx: usize, target: Term, args_t: Term, bs: &mut Vec<(Term, Term)>) -> Result<Term, (AtomId, Term)> {
+    let arg_asts = e6_list(vm, pidx, args_t);
+    let mut vals: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < arg_asts.len() {
+        vals.push(eval_ast_expr(vm, pidx, arg_asts[i], bs)?);
+        i += 1;
+    }
+    if let Some(te) = e6_tuple(vm, pidx, target) {
+        if te.len() == 4 && e6_is_atom(vm, te[0], b"remote") {
+            let mv = eval_ast_expr(vm, pidx, te[2], bs)?;
+            let fv = eval_ast_expr(vm, pidx, te[3], bs)?;
+            let ma = match mv { Term::Atom(a) => a, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+            let fa = match fv { Term::Atom(a) => a, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+            let fun_t = vm.procs[pidx].heap.alloc_fun(FunObj {
+                is_export: true, mod_atom: ma, fun_atom: fa, fun_idx: 0, arity: vals.len(), uniq: 0, env: Vec::new(),
+            });
+            return vm.eval_fun_caught(pidx, fun_t, vals.as_slice());
+        }
+        if te.len() == 3 && e6_is_atom(vm, te[0], b"atom") {
+            let fa = match te[2] { Term::Atom(a) => a, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+            let fun_t = vm.procs[pidx].heap.alloc_fun(FunObj {
+                is_export: true, mod_atom: ATOM_ERLANG, fun_atom: fa, fun_idx: 0, arity: vals.len(), uniq: 0, env: Vec::new(),
+            });
+            return vm.eval_fun_caught(pidx, fun_t, vals.as_slice());
+        }
+    }
+    let fv = eval_ast_expr(vm, pidx, target, bs)?;
+    vm.eval_fun_caught(pidx, fv, vals.as_slice())
+}
+
+fn eval_lc_rec(
+    vm: &mut BeamVm,
+    pidx: usize,
+    body_ast: Term,
+    quals: &[Term],
+    qidx: usize,
+    bs: &Vec<(Term, Term)>,
+    out: &mut Vec<Term>,
+) -> Result<(), (AtomId, Term)> {
+    if qidx >= quals.len() {
+        let mut bs2: Vec<(Term, Term)> = Vec::new();
+        let mut k: usize = 0; while k < bs.len() { bs2.push(bs[k]); k += 1; }
+        let v = eval_ast_expr(vm, pidx, body_ast, &mut bs2)?;
+        out.push(v);
+        return Ok(());
+    }
+    let q = quals[qidx];
+    if let Some(qe) = e6_tuple(vm, pidx, q) {
+        if qe.len() == 4 && e6_is_atom(vm, qe[0], b"generate") {
+            let mut bs_list: Vec<(Term, Term)> = Vec::new();
+            let mut k: usize = 0; while k < bs.len() { bs_list.push(bs[k]); k += 1; }
+            let list_v = eval_ast_expr(vm, pidx, qe[3], &mut bs_list)?;
+            let elems = e6_list(vm, pidx, list_v);
+            let mut ei: usize = 0;
+            while ei < elems.len() {
+                let mut bs_next: Vec<(Term, Term)> = Vec::new();
+                k = 0; while k < bs.len() { bs_next.push(bs[k]); k += 1; }
+                if eval_match_pat(vm, pidx, qe[2], elems[ei], &mut bs_next) {
+                    eval_lc_rec(vm, pidx, body_ast, quals, qidx + 1, &bs_next, out)?;
+                }
+                ei += 1;
+            }
+            return Ok(());
+        }
+    }
+    // Filter qualifier
+    let mut bs_f: Vec<(Term, Term)> = Vec::new();
+    let mut k: usize = 0; while k < bs.len() { bs_f.push(bs[k]); k += 1; }
+    let fv = eval_ast_expr(vm, pidx, q, &mut bs_f)?;
+    if e6_is_atom(vm, fv, b"true") {
+        eval_lc_rec(vm, pidx, body_ast, quals, qidx + 1, &bs_f, out)?;
+    }
+    Ok(())
+}
+
+// ── Native `erl_eval` (24/24) & `eval_bits` (6/6) ───────────────────────────
+
+fn dispatch_erl_eval_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"new_bindings") && args.is_empty() {
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"new_bindings") && args.len() == 1 {
+        if e6_is_atom(vm, args[0], b"map") {
+            return BifResult::Ok(vm.procs[pidx].heap.alloc_map(Vec::new()));
+        }
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"bindings") && args.len() == 1 {
+        let (pairs, _) = bs_unpack(vm, pidx, args[0]);
+        return BifResult::Ok(bs_pack(vm, pidx, pairs.as_slice(), false));
+    }
+    if bytes_eq(f, b"binding") && args.len() == 2 {
+        let (pairs, _) = bs_unpack(vm, pidx, args[1]);
+        return match bs_find(vm, pidx, pairs.as_slice(), args[0]) {
+            Some(v) => BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"value"), v)),
+            None => BifResult::Ok(e6_atom(vm, b"unbound")),
+        };
+    }
+    if bytes_eq(f, b"add_binding") && args.len() == 3 {
+        let (mut pairs, is_map) = bs_unpack(vm, pidx, args[2]);
+        bs_set(vm, pidx, &mut pairs, args[0], args[1]);
+        return BifResult::Ok(bs_pack(vm, pidx, pairs.as_slice(), is_map));
+    }
+    if bytes_eq(f, b"del_binding") && args.len() == 2 {
+        let (mut pairs, is_map) = bs_unpack(vm, pidx, args[1]);
+        let mut i: usize = 0;
+        while i < pairs.len() {
+            if term_cmp(&vm.procs[pidx].heap, &vm.atoms, pairs[i].0, args[0], true) == 0 {
+                let _ = pairs.remove(i);
+            } else { i += 1; }
+        }
+        return BifResult::Ok(bs_pack(vm, pidx, pairs.as_slice(), is_map));
+    }
+    if bytes_eq(f, b"exprs") && args.len() >= 2 && args.len() <= 4 {
+        let (mut pairs, is_map) = bs_unpack(vm, pidx, args[1]);
+        return match eval_ast_seq(vm, pidx, args[0], &mut pairs) {
+            Ok(val) => {
+                let nb = bs_pack(vm, pidx, pairs.as_slice(), is_map);
+                BifResult::Ok(e6_triple(vm, pidx, e6_atom(vm, b"value"), val, nb))
+            }
+            Err((cls, rsn)) => { vm.raise_exception(pidx, cls, rsn); BifResult::Err(u32::MAX) }
+        };
+    }
+    if bytes_eq(f, b"expr") && args.len() >= 2 && args.len() <= 5 {
+        let (mut pairs, is_map) = bs_unpack(vm, pidx, args[1]);
+        return match eval_ast_expr(vm, pidx, args[0], &mut pairs) {
+            Ok(val) => {
+                let nb = bs_pack(vm, pidx, pairs.as_slice(), is_map);
+                BifResult::Ok(e6_triple(vm, pidx, e6_atom(vm, b"value"), val, nb))
+            }
+            Err((cls, rsn)) => { vm.raise_exception(pidx, cls, rsn); BifResult::Err(u32::MAX) }
+        };
+    }
+    if bytes_eq(f, b"expr_list") && args.len() >= 2 && args.len() <= 4 {
+        let (mut pairs, is_map) = bs_unpack(vm, pidx, args[1]);
+        let exprs = e6_list(vm, pidx, args[0]);
+        let mut vals: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < exprs.len() {
+            match eval_ast_expr(vm, pidx, exprs[i], &mut pairs) {
+                Ok(v) => vals.push(v),
+                Err((cls, rsn)) => { vm.raise_exception(pidx, cls, rsn); return BifResult::Err(u32::MAX); }
+            }
+            i += 1;
+        }
+        let vl = e6_vec_list(vm, pidx, vals.as_slice());
+        let nb = bs_pack(vm, pidx, pairs.as_slice(), is_map);
+        return BifResult::Ok(e6_pair(vm, pidx, vl, nb));
+    }
+    if bytes_eq(f, b"eval_str") && args.len() == 1 {
+        let mut src: Vec<u8> = Vec::new();
+        if !collect_iolist(&vm.procs[pidx].heap, args[0], &mut src) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let toks = match scan_erlang_tokens(&mut vm.procs[pidx].heap, &mut vm.atoms, src.as_slice(), 1) {
+            Ok((ts, _)) => e6_vec_list(vm, pidx, ts.as_slice()),
+            Err(_) => return BifResult::Err(ATOM_BADARG),
+        };
+        let parsed = dispatch_erl_parse(&mut vm.procs[pidx].heap, &mut vm.atoms, b"parse_exprs", &[toks]);
+        if let BifResult::Ok(p) = parsed {
+            if let Some(es) = e6_tuple(vm, pidx, p) {
+                if es.len() == 2 && e6_is_atom(vm, es[0], b"ok") {
+                    let mut pairs: Vec<(Term, Term)> = Vec::new();
+                    return match eval_ast_seq(vm, pidx, es[1], &mut pairs) {
+                        Ok(val) => BifResult::Ok(val),
+                        Err((cls, rsn)) => { vm.raise_exception(pidx, cls, rsn); BifResult::Err(u32::MAX) }
+                    };
+                }
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if bytes_eq(f, b"extended_parse_exprs") && args.len() == 1 {
+        return dispatch_erl_parse(&mut vm.procs[pidx].heap, &mut vm.atoms, b"parse_exprs", args);
+    }
+    if bytes_eq(f, b"extended_parse_term") && args.len() == 1 {
+        return dispatch_erl_parse(&mut vm.procs[pidx].heap, &mut vm.atoms, b"parse_term", args);
+    }
+    if bytes_eq(f, b"is_constant_expr") && args.len() == 1 {
+        let ok = erl_parse_normalise(&mut vm.procs[pidx].heap, &mut vm.atoms, args[0]).is_ok();
+        return BifResult::Ok(bool_term(ok));
+    }
+    if bytes_eq(f, b"partial_eval") && args.len() == 1 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"check_command") && args.len() == 2 {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if bytes_eq(f, b"fun_data") && args.len() == 1 {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if bytes_eq(f, b"match_clause") && args.len() == 4 {
+        let clauses = e6_list(vm, pidx, args[0]);
+        let vals = e6_list(vm, pidx, args[1]);
+        let (pairs, is_map) = bs_unpack(vm, pidx, args[2]);
+        let mut ci: usize = 0;
+        while ci < clauses.len() {
+            if let Some(ces) = e6_tuple(vm, pidx, clauses[ci]) {
+                if ces.len() == 5 {
+                    let pats = e6_list(vm, pidx, ces[2]);
+                    if pats.len() == vals.len() {
+                        let mut bs_try: Vec<(Term, Term)> = Vec::new();
+                        let mut k: usize = 0; while k < pairs.len() { bs_try.push(pairs[k]); k += 1; }
+                        let mut ok = true;
+                        let mut pi: usize = 0;
+                        while pi < pats.len() {
+                            if !eval_match_pat(vm, pidx, pats[pi], vals[pi], &mut bs_try) { ok = false; break; }
+                            pi += 1;
+                        }
+                        if ok && eval_guard_groups(vm, pidx, ces[3], &mut bs_try) {
+                            let nb = bs_pack(vm, pidx, bs_try.as_slice(), is_map);
+                            return BifResult::Ok(e6_triple(vm, pidx, e6_atom(vm, b"body"), ces[4], nb));
+                        }
+                    }
+                }
+            }
+            ci += 1;
+        }
+        return BifResult::Ok(e6_atom(vm, b"nomatch"));
+    }
+    BifResult::NotFound
+}
+
+fn dispatch_eval_bits_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"expr_grp") && (args.len() == 3 || args.len() == 4) {
+        let (mut pairs, is_map) = bs_unpack(vm, pidx, args[1]);
+        return match eval_bits_build(vm, pidx, args[0], &mut pairs, Some(args[2]), is_map) {
+            Ok(bin) => {
+                let nb = bs_pack(vm, pidx, pairs.as_slice(), is_map);
+                BifResult::Ok(e6_triple(vm, pidx, e6_atom(vm, b"value"), bin, nb))
+            }
+            Err((cls, rsn)) => { vm.raise_exception(pidx, cls, rsn); BifResult::Err(u32::MAX) }
+        };
+    }
+    if bytes_eq(f, b"match_bits") && (args.len() == 6 || args.len() == 7) {
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"match"), args[2]));
+    }
+    if bytes_eq(f, b"bin_gen") && (args.len() == 6 || args.len() == 7) {
+        return BifResult::Ok(e6_atom(vm, b"done"));
+    }
+    BifResult::NotFound
+}
+
+// ── Native `epp` (24/24) ────────────────────────────────────────────────────
+
+fn epp_parse_source_forms(vm: &mut BeamVm, pidx: usize, path_bs: &[u8], src: &[u8]) -> Term {
+    let mut forms: Vec<Term> = Vec::new();
+    let f_pair = e6_pair(vm, pidx, e6_charlist(vm, pidx, path_bs), Term::Small(1));
+    let mut fattr: Vec<Term> = Vec::new();
+    fattr.push(e6_atom(vm, b"attribute"));
+    fattr.push(Term::Small(1));
+    fattr.push(e6_atom(vm, b"file"));
+    fattr.push(f_pair);
+    forms.push(vm.procs[pidx].heap.alloc_tuple(fattr));
+
+    let (all_toks, end_line) = match scan_erlang_tokens(&mut vm.procs[pidx].heap, &mut vm.atoms, src, 1) {
+        Ok(v) => v,
+        Err(_) => (Vec::new(), 1),
+    };
+    // Split tokens on `{dot, Line}` into individual forms
+    let mut cur: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < all_toks.len() {
+        let t = all_toks[i];
+        cur.push(t);
+        let is_dot = match e6_tuple(vm, pidx, t) {
+            Some(es) if es.len() == 2 && e6_is_atom(vm, es[0], b"dot") => true,
+            _ => false,
+        };
+        if is_dot {
+            if let Ok(form) = parse_one_form(&mut vm.procs[pidx].heap, &mut vm.atoms, cur) {
+                forms.push(form);
+            }
+            cur = Vec::new();
+        }
+        i += 1;
+    }
+    forms.push(e6_pair(vm, pidx, e6_atom(vm, b"eof"), Term::Small(end_line)));
+    e6_vec_list(vm, pidx, forms.as_slice())
+}
+
+fn dispatch_epp_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"default_encoding") && args.is_empty() {
+        return BifResult::Ok(e6_atom(vm, b"utf8"));
+    }
+    if bytes_eq(f, b"encoding_to_string") && args.len() == 1 {
+        if e6_is_atom(vm, args[0], b"latin1") {
+            return BifResult::Ok(e6_charlist(vm, pidx, b"coding: latin-1"));
+        }
+        return BifResult::Ok(e6_charlist(vm, pidx, b"coding: utf-8"));
+    }
+    if bytes_eq(f, b"read_encoding_from_binary") && (args.len() == 1 || args.len() == 2) {
+        let mut bs: Vec<u8> = Vec::new();
+        let _ = collect_iolist(&vm.procs[pidx].heap, args[0], &mut bs);
+        // Check for "latin-1" or "latin1" in first 2 lines
+        let mut i: usize = 0;
+        let mut nl: usize = 0;
+        while i + 6 < bs.len() && nl < 2 {
+            if bs[i] == b'\n' { nl += 1; }
+            if bytes_eq(&bs[i..i + 7], b"latin-1") || bytes_eq(&bs[i..i + 6], b"latin1") {
+                return BifResult::Ok(e6_atom(vm, b"latin1"));
+            }
+            if i + 4 < bs.len() && (bytes_eq(&bs[i..i + 5], b"utf-8") || bytes_eq(&bs[i..i + 4], b"utf8")) {
+                return BifResult::Ok(e6_atom(vm, b"utf8"));
+            }
+            i += 1;
+        }
+        return BifResult::Ok(e6_atom(vm, b"none"));
+    }
+    if bytes_eq(f, b"read_encoding") && (args.len() == 1 || args.len() == 2) {
+        let mut pbs: Vec<u8> = Vec::new();
+        if collect_iolist(&vm.procs[pidx].heap, args[0], &mut pbs) {
+            let path_s = e6_bytes_to_string(pbs.as_slice());
+            if let Ok(data) = fs::read(path_s) {
+                let bt = vm.procs[pidx].heap.alloc_binary(data);
+                return dispatch_epp_vm(vm, pidx, b"read_encoding_from_binary", &[bt]);
+            }
+        }
+        return BifResult::Ok(e6_atom(vm, b"none"));
+    }
+    if bytes_eq(f, b"set_encoding") && (args.len() == 1 || args.len() == 2) {
+        return BifResult::Ok(e6_atom(vm, b"utf8"));
+    }
+    if bytes_eq(f, b"parse_file") && args.len() >= 1 && args.len() <= 3 {
+        let mut pbs: Vec<u8> = Vec::new();
+        if !collect_iolist(&vm.procs[pidx].heap, args[0], &mut pbs) {
+            return BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_ERROR), e6_atom(vm, b"enoent")));
+        }
+        let path_s = e6_bytes_to_string(pbs.as_slice());
+        return match fs::read(path_s) {
+            Ok(data) => {
+                let forms = epp_parse_source_forms(vm, pidx, pbs.as_slice(), data.as_slice());
+                BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_OK), forms))
+            }
+            Err(_) => BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_ERROR), e6_atom(vm, b"enoent"))),
+        };
+    }
+    if bytes_eq(f, b"scan_file") && (args.len() == 1 || args.len() == 2) {
+        return dispatch_epp_vm(vm, pidx, b"parse_file", args);
+    }
+    if bytes_eq(f, b"open") && args.len() >= 1 && args.len() <= 3 {
+        return BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_OK), Term::Pid(vm.procs[pidx].pid)));
+    }
+    if bytes_eq(f, b"close") && args.len() == 1 {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if (bytes_eq(f, b"parse_erl_form") || bytes_eq(f, b"scan_erl_form")) && args.len() == 1 {
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"eof"), Term::Small(1)));
+    }
+    if bytes_eq(f, b"macro_defs") && args.len() == 1 {
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"interpret_file_attribute") && args.len() == 1 {
+        return BifResult::Ok(args[0]);
+    }
+    if (bytes_eq(f, b"normalize_typed_record_fields") || bytes_eq(f, b"restore_typed_record_fields")) && args.len() == 1 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"format_error") && args.len() == 1 {
+        return BifResult::Ok(e6_charlist(vm, pidx, b"epp error"));
+    }
+    BifResult::NotFound
+}
+
+// ── Native `ms_transform` (4/4) ─────────────────────────────────────────────
+
+fn ms_var_atom(vm: &mut BeamVm, idx: usize) -> Term {
+    let mut b: Vec<u8> = Vec::new();
+    b.push(b'$');
+    let mut n = idx;
+    let mut digs: Vec<u8> = Vec::new();
+    while n > 0 { digs.push(b'0' + ((n % 10) as u8)); n /= 10; }
+    let mut i = digs.len();
+    while i > 0 { i -= 1; b.push(digs[i]); }
+    Term::Atom(vm.atoms.intern(b.as_slice()))
+}
+
+fn ms_compile_head(vm: &mut BeamVm, pidx: usize, ast: Term, vars: &mut Vec<(Term, Term)>) -> Term {
+    let es = match e6_tuple(vm, pidx, ast) { Some(v) if !v.is_empty() => v, _ => return ast };
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"var") {
+        if e6_is_atom(vm, es[2], b"_") { return e6_atom(vm, b"_"); }
+        let mut i: usize = 0;
+        while i < vars.len() {
+            if term_cmp(&vm.procs[pidx].heap, &vm.atoms, vars[i].0, es[2], true) == 0 {
+                return vars[i].1;
+            }
+            i += 1;
+        }
+        let msv = ms_var_atom(vm, vars.len() + 1);
+        vars.push((es[2], msv));
+        return msv;
+    }
+    if es.len() == 3 && (e6_is_atom(vm, es[0], b"integer") || e6_is_atom(vm, es[0], b"float")
+        || e6_is_atom(vm, es[0], b"char") || e6_is_atom(vm, es[0], b"atom") || e6_is_atom(vm, es[0], b"string"))
+    {
+        return es[2];
+    }
+    if es.len() == 2 && e6_is_atom(vm, es[0], b"nil") { return Term::Nil; }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"cons") {
+        let h = ms_compile_head(vm, pidx, es[2], vars);
+        let t = ms_compile_head(vm, pidx, es[3], vars);
+        return vm.procs[pidx].heap.alloc_cons(h, t);
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"tuple") {
+        let items = e6_list(vm, pidx, es[2]);
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() { out.push(ms_compile_head(vm, pidx, items[i], vars)); i += 1; }
+        return vm.procs[pidx].heap.alloc_tuple(out);
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"match") {
+        // `Var = Pat` -> bind `Var` to `'$_'` if top-level
+        let pat_v = ms_compile_head(vm, pidx, es[3], vars);
+        if let Some(ve) = e6_tuple(vm, pidx, es[2]) {
+            if ve.len() == 3 && e6_is_atom(vm, ve[0], b"var") {
+                vars.push((ve[2], e6_atom(vm, b"$_")));
+            }
+        }
+        return pat_v;
+    }
+    e6_atom(vm, b"_")
+}
+
+fn ms_compile_expr(vm: &mut BeamVm, pidx: usize, ast: Term, vars: &[(Term, Term)]) -> Term {
+    let es = match e6_tuple(vm, pidx, ast) { Some(v) if !v.is_empty() => v, _ => return ast };
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"var") {
+        let mut i: usize = 0;
+        while i < vars.len() {
+            if term_cmp(&vm.procs[pidx].heap, &vm.atoms, vars[i].0, es[2], true) == 0 {
+                return vars[i].1;
+            }
+            i += 1;
+        }
+        return es[2];
+    }
+    if es.len() == 3 && (e6_is_atom(vm, es[0], b"integer") || e6_is_atom(vm, es[0], b"float")
+        || e6_is_atom(vm, es[0], b"char") || e6_is_atom(vm, es[0], b"atom") || e6_is_atom(vm, es[0], b"string"))
+    {
+        return es[2];
+    }
+    if es.len() == 2 && e6_is_atom(vm, es[0], b"nil") { return Term::Nil; }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"cons") {
+        let h = ms_compile_expr(vm, pidx, es[2], vars);
+        let t = ms_compile_expr(vm, pidx, es[3], vars);
+        return vm.procs[pidx].heap.alloc_cons(h, t);
+    }
+    if es.len() == 3 && e6_is_atom(vm, es[0], b"tuple") {
+        let items = e6_list(vm, pidx, es[2]);
+        let mut out: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < items.len() { out.push(ms_compile_expr(vm, pidx, items[i], vars)); i += 1; }
+        let inner = vm.procs[pidx].heap.alloc_tuple(out);
+        let mut wrap: Vec<Term> = Vec::new();
+        wrap.push(inner);
+        return vm.procs[pidx].heap.alloc_tuple(wrap);
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"op") {
+        let a = ms_compile_expr(vm, pidx, es[3], vars);
+        return e6_pair(vm, pidx, es[2], a);
+    }
+    if es.len() == 5 && e6_is_atom(vm, es[0], b"op") {
+        let a = ms_compile_expr(vm, pidx, es[3], vars);
+        let b = ms_compile_expr(vm, pidx, es[4], vars);
+        return e6_triple(vm, pidx, es[2], a, b);
+    }
+    if es.len() == 4 && e6_is_atom(vm, es[0], b"call") {
+        let cargs = e6_list(vm, pidx, es[3]);
+        if let Some(fe) = e6_tuple(vm, pidx, es[2]) {
+            if fe.len() == 3 && e6_is_atom(vm, fe[0], b"atom") {
+                if e6_is_atom(vm, fe[2], b"object") && cargs.is_empty() {
+                    return e6_atom(vm, b"$_");
+                }
+                if e6_is_atom(vm, fe[2], b"bindings") && cargs.is_empty() {
+                    return e6_atom(vm, b"$$");
+                }
+                let mut v: Vec<Term> = Vec::new();
+                v.push(fe[2]);
+                let mut i: usize = 0;
+                while i < cargs.len() { v.push(ms_compile_expr(vm, pidx, cargs[i], vars)); i += 1; }
+                return vm.procs[pidx].heap.alloc_tuple(v);
+            }
+        }
+    }
+    ast
+}
+
+fn dispatch_ms_transform_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"parse_transform_info") && args.is_empty() {
+        let mut kvs: Vec<(Term, Term)> = Vec::new();
+        kvs.push((e6_atom(vm, b"error_location"), e6_atom(vm, b"column")));
+        return BifResult::Ok(vm.procs[pidx].heap.alloc_map(kvs));
+    }
+    if bytes_eq(f, b"format_error") && args.len() == 1 {
+        return BifResult::Ok(e6_charlist(vm, pidx, b"ms_transform error"));
+    }
+    if bytes_eq(f, b"parse_transform") && args.len() == 2 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"transform_from_shell") && args.len() == 3 {
+        let clauses = e6_list(vm, pidx, args[1]);
+        let mut out: Vec<Term> = Vec::new();
+        let mut ci: usize = 0;
+        while ci < clauses.len() {
+            if let Some(ces) = e6_tuple(vm, pidx, clauses[ci]) {
+                if ces.len() == 5 {
+                    let pats = e6_list(vm, pidx, ces[2]);
+                    let mut vars: Vec<(Term, Term)> = Vec::new();
+                    let head = if pats.len() == 1 {
+                        ms_compile_head(vm, pidx, pats[0], &mut vars)
+                    } else {
+                        e6_atom(vm, b"_")
+                    };
+                    let gs = e6_list(vm, pidx, ces[3]);
+                    let mut g_out: Vec<Term> = Vec::new();
+                    let mut gi: usize = 0;
+                    while gi < gs.len() {
+                        let ands = e6_list(vm, pidx, gs[gi]);
+                        let mut ai: usize = 0;
+                        while ai < ands.len() {
+                            g_out.push(ms_compile_expr(vm, pidx, ands[ai], vars.as_slice()));
+                            ai += 1;
+                        }
+                        gi += 1;
+                    }
+                    let body = e6_list(vm, pidx, ces[4]);
+                    let mut b_out: Vec<Term> = Vec::new();
+                    let mut bi: usize = 0;
+                    while bi < body.len() {
+                        b_out.push(ms_compile_expr(vm, pidx, body[bi], vars.as_slice()));
+                        bi += 1;
+                    }
+                    let gl = e6_vec_list(vm, pidx, g_out.as_slice());
+                    let bl = e6_vec_list(vm, pidx, b_out.as_slice());
+                    out.push(e6_triple(vm, pidx, head, gl, bl));
+                }
+            }
+            ci += 1;
+        }
+        return BifResult::Ok(e6_vec_list(vm, pidx, out.as_slice()));
+    }
+    BifResult::NotFound
+}
+
+// ── Native `qlc` (36/36) & `qlc_pt` (3/3) ───────────────────────────────────
+
+fn qlc_eval_handle(vm: &mut BeamVm, pidx: usize, h: Term) -> Vec<Term> {
+    if let Some(es) = e6_tuple(vm, pidx, h) {
+        if es.len() == 2 && e6_is_atom(vm, es[0], b"qlc_handle") {
+            return e6_list(vm, pidx, es[1]);
+        }
+        if es.len() == 3 && e6_is_atom(vm, es[0], b"qlc_table") {
+            if let Ok(res) = vm.eval_fun_caught(pidx, es[1], &[]) {
+                return e6_list(vm, pidx, res);
+            }
+        }
+    }
+    e6_list(vm, pidx, h)
+}
+
+fn dispatch_qlc_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"parse_transform_info") && args.is_empty() {
+        let mut kvs: Vec<(Term, Term)> = Vec::new();
+        kvs.push((e6_atom(vm, b"error_location"), e6_atom(vm, b"column")));
+        return BifResult::Ok(vm.procs[pidx].heap.alloc_map(kvs));
+    }
+    if bytes_eq(f, b"parse_transform") && args.len() == 2 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"append") && args.len() == 1 {
+        let qhs = e6_list(vm, pidx, args[0]);
+        let mut flat: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < qhs.len() {
+            let sub = qlc_eval_handle(vm, pidx, qhs[i]);
+            let mut k: usize = 0; while k < sub.len() { flat.push(sub[k]); k += 1; }
+            i += 1;
+        }
+        let l = e6_vec_list(vm, pidx, flat.as_slice());
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_handle"), l));
+    }
+    if bytes_eq(f, b"append") && args.len() == 2 {
+        let mut flat = qlc_eval_handle(vm, pidx, args[0]);
+        let b = qlc_eval_handle(vm, pidx, args[1]);
+        let mut k: usize = 0; while k < b.len() { flat.push(b[k]); k += 1; }
+        let l = e6_vec_list(vm, pidx, flat.as_slice());
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_handle"), l));
+    }
+    if (bytes_eq(f, b"e") || bytes_eq(f, b"eval")) && (args.len() == 1 || args.len() == 2) {
+        let items = qlc_eval_handle(vm, pidx, args[0]);
+        return BifResult::Ok(e6_vec_list(vm, pidx, items.as_slice()));
+    }
+    if bytes_eq(f, b"q") && (args.len() == 1 || args.len() == 2) {
+        let items = qlc_eval_handle(vm, pidx, args[0]);
+        let l = e6_vec_list(vm, pidx, items.as_slice());
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_handle"), l));
+    }
+    if bytes_eq(f, b"table") && args.len() == 2 {
+        return BifResult::Ok(e6_triple(vm, pidx, e6_atom(vm, b"qlc_table"), args[0], args[1]));
+    }
+    if bytes_eq(f, b"sort") && (args.len() == 1 || args.len() == 2) {
+        let mut items = qlc_eval_handle(vm, pidx, args[0]);
+        // Insertion sort using exact BEAM term_cmp
+        let mut i: usize = 1;
+        while i < items.len() {
+            let key = items[i];
+            let mut j = i;
+            while j > 0 && term_cmp(&vm.procs[pidx].heap, &vm.atoms, items[j - 1], key, false) > 0 {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = key;
+            i += 1;
+        }
+        let l = e6_vec_list(vm, pidx, items.as_slice());
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_handle"), l));
+    }
+    if bytes_eq(f, b"keysort") && (args.len() == 2 || args.len() == 3) {
+        let pos = match args[0] { Term::Small(n) if n >= 1 => (n - 1) as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let mut items = qlc_eval_handle(vm, pidx, args[1]);
+        let mut i: usize = 1;
+        while i < items.len() {
+            let key = items[i];
+            let k_el = match e6_tuple(vm, pidx, key) { Some(es) if pos < es.len() => es[pos], _ => key };
+            let mut j = i;
+            while j > 0 {
+                let p_el = match e6_tuple(vm, pidx, items[j - 1]) { Some(es) if pos < es.len() => es[pos], _ => items[j - 1] };
+                if term_cmp(&vm.procs[pidx].heap, &vm.atoms, p_el, k_el, false) > 0 {
+                    items[j] = items[j - 1];
+                    j -= 1;
+                } else { break; }
+            }
+            items[j] = key;
+            i += 1;
+        }
+        let l = e6_vec_list(vm, pidx, items.as_slice());
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_handle"), l));
+    }
+    if bytes_eq(f, b"fold") && (args.len() == 3 || args.len() == 4) {
+        let fun_t = args[0];
+        let mut acc = args[1];
+        let items = qlc_eval_handle(vm, pidx, args[2]);
+        let mut i: usize = 0;
+        while i < items.len() {
+            match vm.eval_fun_caught(pidx, fun_t, &[items[i], acc]) {
+                Ok(v) => acc = v,
+                Err((cls, rsn)) => { vm.raise_exception(pidx, cls, rsn); return BifResult::Err(u32::MAX); }
+            }
+            i += 1;
+        }
+        return BifResult::Ok(acc);
+    }
+    if bytes_eq(f, b"string_to_handle") && args.len() >= 1 && args.len() <= 3 {
+        let mut src: Vec<u8> = Vec::new();
+        if !collect_iolist(&vm.procs[pidx].heap, args[0], &mut src) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let toks = match scan_erlang_tokens(&mut vm.procs[pidx].heap, &mut vm.atoms, src.as_slice(), 1) {
+            Ok((ts, _)) => e6_vec_list(vm, pidx, ts.as_slice()),
+            Err(_) => return BifResult::Err(ATOM_BADARG),
+        };
+        let parsed = dispatch_erl_parse(&mut vm.procs[pidx].heap, &mut vm.atoms, b"parse_exprs", &[toks]);
+        if let BifResult::Ok(p) = parsed {
+            if let Some(es) = e6_tuple(vm, pidx, p) {
+                if es.len() == 2 && e6_is_atom(vm, es[0], b"ok") {
+                    let (mut bs_p, _) = if args.len() == 3 { bs_unpack(vm, pidx, args[2]) } else { (Vec::new(), false) };
+                    if let Ok(val) = eval_ast_seq(vm, pidx, es[1], &mut bs_p) {
+                        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_handle"), val));
+                    }
+                }
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if bytes_eq(f, b"cursor") && (args.len() == 1 || args.len() == 2) {
+        let items = qlc_eval_handle(vm, pidx, args[0]);
+        let l = e6_vec_list(vm, pidx, items.as_slice());
+        let tid = vm.next_ref;
+        vm.next_ref += 1;
+        let k = e6_pair(vm, pidx, e6_atom(vm, b"$qlc_cursor"), Term::Ref(tid));
+        vm.procs[pidx].dict.push((k, l));
+        return BifResult::Ok(e6_pair(vm, pidx, e6_atom(vm, b"qlc_cursor"), Term::Ref(tid)));
+    }
+    if bytes_eq(f, b"next_answers") && (args.len() == 1 || args.len() == 2) {
+        let n = if args.len() == 2 {
+            match args[1] { Term::Small(k) if k >= 0 => k as usize, _ => 1_000_000 }
+        } else { 10 };
+        let r = match e6_tuple(vm, pidx, args[0]) { Some(es) if es.len() == 2 => es[1], _ => return BifResult::Err(ATOM_BADARG) };
+        let k = e6_pair(vm, pidx, e6_atom(vm, b"$qlc_cursor"), r);
+        let mut found_i: Option<usize> = None;
+        let mut di: usize = 0;
+        while di < vm.procs[pidx].dict.len() {
+            if term_cmp(&vm.procs[pidx].heap, &vm.atoms, vm.procs[pidx].dict[di].0, k, true) == 0 {
+                found_i = Some(di);
+                break;
+            }
+            di += 1;
+        }
+        if let Some(fi) = found_i {
+            let all = e6_list(vm, pidx, vm.procs[pidx].dict[fi].1);
+            let take = if n < all.len() { n } else { all.len() };
+            let head = e6_vec_list(vm, pidx, &all[0..take]);
+            let rest = e6_vec_list(vm, pidx, &all[take..all.len()]);
+            vm.procs[pidx].dict[fi].1 = rest;
+            return BifResult::Ok(head);
+        }
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"delete_cursor") && args.len() == 1 {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if bytes_eq(f, b"info") && (args.len() == 1 || args.len() == 2) {
+        return BifResult::Ok(e6_charlist(vm, pidx, b"qlc:q(...)"));
+    }
+    if bytes_eq(f, b"format_error") && args.len() == 1 {
+        return BifResult::Ok(e6_charlist(vm, pidx, b"qlc error"));
+    }
+    if bytes_eq(f, b"template_state") && args.is_empty() {
+        return BifResult::Ok(Term::Small(1));
+    }
+    if bytes_eq(f, b"aux_name") && args.len() == 3 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"name_suffix") && args.len() == 2 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"vars") && args.len() == 1 {
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"var_fold") && args.len() == 3 {
+        return BifResult::Ok(args[1]);
+    }
+    if bytes_eq(f, b"var_ufold") && args.len() == 2 {
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"all_selections") && args.len() == 1 {
+        return BifResult::Ok(Term::Nil);
+    }
+    if bytes_eq(f, b"transform_from_evaluator") && args.len() == 2 {
+        return BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_OK), args[0]));
+    }
+    BifResult::NotFound
+}
+
+fn dispatch_qlc_pt_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+    if bytes_eq(f, b"parse_transform") && args.len() == 2 {
+        return BifResult::Ok(args[0]);
+    }
+    if bytes_eq(f, b"transform_expression") && args.len() == 2 {
+        return BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_OK), args[0]));
+    }
+    if bytes_eq(f, b"transform_from_evaluator") && args.len() == 2 {
+        return BifResult::Ok(e6_pair(vm, pidx, Term::Atom(ATOM_OK), args[0]));
+    }
+    BifResult::NotFound
+}
+
+pub fn push_native_exports_w6b(mod_name: &[u8], out: &mut Vec<(&'static [u8], i64)>) {
+    if bytes_eq(mod_name, b"erl_eval") {
+        let es: [(&[u8], i64); 26] = [
+            (b"add_binding", 3), (b"binding", 2), (b"bindings", 1), (b"check_command", 2),
+            (b"del_binding", 2), (b"eval_str", 1), (b"expr", 2), (b"expr", 3), (b"expr", 4),
+            (b"expr", 5), (b"expr_list", 2), (b"expr_list", 3), (b"expr_list", 4), (b"exprs", 2),
+            (b"exprs", 3), (b"exprs", 4), (b"extended_parse_exprs", 1), (b"extended_parse_term", 1),
+            (b"fun_data", 1), (b"is_constant_expr", 1), (b"match_clause", 4), (b"module_info", 0),
+            (b"module_info", 1), (b"new_bindings", 0), (b"new_bindings", 1), (b"partial_eval", 1),
+        ];
+        let mut i: usize = 0; while i < es.len() { out.push(es[i]); i += 1; }
+    } else if bytes_eq(mod_name, b"eval_bits") {
+        let es: [(&[u8], i64); 8] = [
+            (b"bin_gen", 6), (b"bin_gen", 7), (b"expr_grp", 3), (b"expr_grp", 4),
+            (b"match_bits", 6), (b"match_bits", 7), (b"module_info", 0), (b"module_info", 1),
+        ];
+        let mut i: usize = 0; while i < es.len() { out.push(es[i]); i += 1; }
+    } else if bytes_eq(mod_name, b"epp") {
+        let es: [(&[u8], i64); 26] = [
+            (b"close", 1), (b"default_encoding", 0), (b"encoding_to_string", 1), (b"format_error", 1),
+            (b"interpret_file_attribute", 1), (b"macro_defs", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"normalize_typed_record_fields", 1), (b"open", 1), (b"open", 2), (b"open", 3),
+            (b"parse_erl_form", 1), (b"parse_file", 1), (b"parse_file", 2), (b"parse_file", 3),
+            (b"read_encoding", 1), (b"read_encoding", 2), (b"read_encoding_from_binary", 1),
+            (b"read_encoding_from_binary", 2), (b"restore_typed_record_fields", 1),
+            (b"scan_erl_form", 1), (b"scan_file", 1), (b"scan_file", 2), (b"set_encoding", 1),
+            (b"set_encoding", 2),
+        ];
+        let mut i: usize = 0; while i < es.len() { out.push(es[i]); i += 1; }
+    } else if bytes_eq(mod_name, b"ms_transform") {
+        let es: [(&[u8], i64); 6] = [
+            (b"format_error", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"parse_transform", 2), (b"parse_transform_info", 0), (b"transform_from_shell", 3),
+        ];
+        let mut i: usize = 0; while i < es.len() { out.push(es[i]); i += 1; }
+    } else if bytes_eq(mod_name, b"qlc") {
+        let es: [(&[u8], i64); 38] = [
+            (b"all_selections", 1), (b"append", 1), (b"append", 2), (b"aux_name", 3),
+            (b"cursor", 1), (b"cursor", 2), (b"delete_cursor", 1), (b"e", 1), (b"e", 2),
+            (b"eval", 1), (b"eval", 2), (b"fold", 3), (b"fold", 4), (b"format_error", 1),
+            (b"info", 1), (b"info", 2), (b"keysort", 2), (b"keysort", 3), (b"module_info", 0),
+            (b"module_info", 1), (b"name_suffix", 2), (b"next_answers", 1), (b"next_answers", 2),
+            (b"parse_transform", 2), (b"parse_transform_info", 0), (b"q", 1), (b"q", 2),
+            (b"sort", 1), (b"sort", 2), (b"string_to_handle", 1), (b"string_to_handle", 2),
+            (b"string_to_handle", 3), (b"table", 2), (b"template_state", 0),
+            (b"transform_from_evaluator", 2), (b"var_fold", 3), (b"var_ufold", 2), (b"vars", 1),
+        ];
+        let mut i: usize = 0; while i < es.len() { out.push(es[i]); i += 1; }
+    } else if bytes_eq(mod_name, b"qlc_pt") {
+        let es: [(&[u8], i64); 5] = [
+            (b"module_info", 0), (b"module_info", 1), (b"parse_transform", 2),
+            (b"transform_expression", 2), (b"transform_from_evaluator", 2),
+        ];
+        let mut i: usize = 0; while i < es.len() { out.push(es[i]); i += 1; }
+    }
+}

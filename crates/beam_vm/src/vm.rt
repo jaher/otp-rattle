@@ -163,6 +163,8 @@ use crate::stdlib_w5e::{
     dispatch_edlin_expand_pure, dispatch_edlin_pure, dispatch_group_pure,
     dispatch_prim_tty_extra, dispatch_shell_docs_pure, os_find_executable_path,
 };
+use crate::stdlib_w6a::push_native_exports_w6a;
+use crate::stdlib_w6b::{dispatch_wave6_vm, push_native_exports_w6b};
 use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
@@ -2205,6 +2207,8 @@ impl BeamVm {
         match w5d1_r { BifResult::NotFound => {} other => return other }
         let w5d2_r = dispatch_wave5d2_vm(self, pidx, m, f, args);
         match w5d2_r { BifResult::NotFound => {} other => return other }
+        let w6_r = dispatch_wave6_vm(self, pidx, m, f, args);
+        match w6_r { BifResult::NotFound => {} other => return other }
         if bytes_eq(m, b"prim_net") {
             let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -23518,12 +23522,14 @@ fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
     } else {
         push_native_exports_w5d1(mod_bytes, exps);
         push_native_exports_w5d2(mod_bytes, exps);
+        push_native_exports_w6a(mod_bytes, exps);
+        push_native_exports_w6b(mod_bytes, exps);
     }
 }
 
 
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 187] = [
+    let mods: [&[u8]; 198] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -23561,6 +23567,8 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"edlin_expand", b"edlin", b"group", b"shell_docs", b"shell", b"c", b"shell_default",
         b"proc_lib", b"sys", b"gen", b"gen_server", b"gen_event", b"gen_fsm",
         b"supervisor", b"supervisor_bridge", b"gen_statem",
+        b"erl_scan", b"erl_parse", b"erl_eval", b"eval_bits", b"erl_pp",
+        b"erl_lint", b"erl_expand_records", b"epp", b"ms_transform", b"qlc", b"qlc_pt",
         b"crypto",
     ];
     let mut i: usize = 0;
