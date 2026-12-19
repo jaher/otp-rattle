@@ -81,6 +81,14 @@ FULL_RATTLE_MODULES = {
     "unicode_util": ("stdlib_unicode.rt, vm.rt", "phase_j_wave3c_native:native_unicode_util_all20/0", "all 20/20 OTP 29.2 unicode_util exports (Unicode 17.0 cp/gc, case ops, normalization, category, wide, lookup, get_case)"),
     "string": ("stdlib_string.rt, vm.rt", "phase_j_wave3c_native:native_string_all71/0", "all 71/71 OTP 29.2 string exports (full modern Unicode chardata API + all legacy charlist exports + Jaro similarity)"),
     "graph": ("stdlib_fgraph.rt, vm.rt", "phase_j_wave3c_native:native_graph_all63/0", "all 63/63 OTP 29.2 graph exports (immutable functional directed graph, Kosaraju SCCs, BFS paths/cycles, topsort, condensation, subgraph, fold_vertices)"),
+    "io_ansi": ("stdlib_ansi.rt, vm.rt", "phase_j_wave3d_native:test_io_ansi/0", "all 153/153 OTP 29.2 io_ansi exports (all 108 VTS static sequences, parameterized color/cursor/scroll/hyperlink, format/fwrite/render/scan/enabled/terminfo)"),
+    "records": ("sys_bifs.rt, vm.rt", "phase_j_wave3d_native:test_records/0", "all 8/8 OTP 29.2 records exports (create/4, get/2, update/4, get_module/1, get_name/1, is_exported/1, get_field_names/1, get_definition/2 — promoted from PARTIAL)"),
+    "erl_features": ("stdlib_kernel_misc.rt, vm.rt", "phase_j_wave3d_native:test_erl_features/0", "all 15/15 OTP 29.2 erl_features exports (all/configurable/enabled/keywords/info/short/long/used/format_error + native-closure init_parse_state/update_parse_state/keyword_fun)"),
+    "otp_internal": ("stdlib_kernel_misc.rt, vm.rt", "phase_j_wave3d_native:test_otp_internal/0", "all 3/3 OTP 29.2 otp_internal exports (verbatim full deprecation/removal/unsafe tables for obsolete/3, obsolete_type/3, obsolete_callback/3)"),
+    "logger_filters": ("stdlib_kernel_misc.rt, vm.rt", "phase_j_wave3d_native:test_logger_filters/0", "all 4/4 OTP 29.2 kernel logger_filters exports (domain/2, level/2, progress/2, remote_gl/2)"),
+    "prim_tty_sighandler": ("vm.rt", "phase_j_wave3d_native:test_prim_tty_sighandler/0", "all 4/4 OTP 29.2 kernel prim_tty_sighandler exports (gen_event init/handle_event real signal dispatch/handle_call/code_change)"),
+    "auth": ("vm.rt", "phase_j_wave3d_native:test_auth/0", "all 18/18 OTP 29.2 kernel auth exports (cookie/get_cookie/set_cookie/node_cookie/is_auth/sync_cookie/print/start_link + all gen_server callbacks)"),
+    "kernel_refc": ("vm.rt", "phase_j_wave3d_native:test_kernel_refc/0", "all 8/8 OTP 29.2 kernel kernel_refc exports (start_link/scheduler_wall_time + gen_server refcount/monitor/DOWN-cleanup callbacks)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
@@ -88,7 +96,6 @@ PARTIAL_RATTLE_MODULES = {
     "ets": ("ets.rt, vm.rt", "Wave 3", "new/insert/insert_new/lookup/lookup_element/member/delete/delete_object/delete_all_objects/tab2list/first/last/next/prev/*_lookup/info/1,2/update_element/3,4/update_counter/3,4/select/1,2,3/select_reverse/1,2,3/select_delete/select_count/match/match_object/match_delete/match_spec_compile/is_compiled_ms/match_spec_run/match_spec_run_r/safe_fixtable/take/all/whereis in .rt; tab2file/file2tab/foldl/foldr/fun2ms run OTP ets.beam"),
     "re": ("re_engine.rt, vm.rt", "Wave 3", "Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented"),
     "zstd": ("zstd_bifs.rt, vm.rt", "Wave 3", "Pure-Rattle RFC 8878 Raw/RLE encode + full Raw/RLE/Compressed (FSE+Huffman+LZ77) decode + streaming API; compressed-block encoder & custom dicts pending"),
-    "records": ("sys_bifs.rt", "Wave 3", "Pure-Rattle OTP 29 native records create/4, get/2, update/4, get_module/1, get_name/1, is_exported/1, get_field_names/1; compiler record defs deferred"),
     "seq_trace": ("sys_bifs.rt", "Wave 3", "Pure-Rattle per-process sequential trace token BIFs; trace output delivery hooks still partial"),
     "trace": ("sys_bifs.rt", "Wave 3", "Pure-Rattle trace session create/process/info/delivered/destroy; live VM per-event emission pending"),
     "prim_tty": ("sys_bifs.rt, host_net.rt", "Wave 5", "Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5"),

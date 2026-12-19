@@ -1,0 +1,1295 @@
+//! Phase J(8): Pure-Rattle Native Implementation of OTP 29.2 `io_ansi` (all 153 exports).
+//!
+//! Maps verbatim to `lib/stdlib/src/io_ansi.erl`.
+//! Covers all 108 static VTS escape sequences, all 42 parameterized VTS/color/cursor/
+//! scroll/hyperlink/terminfo/format/fwrite/render/scan/enabled functions, and reusable
+//! Erlang `~p`/`~w`/`~s`/`~b`/`~c`/`~f`/`~n`/`~~` format-string rendering.
+
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::host_net::host_isatty;
+use crate::stdlib_unicode::{collect_chardata_cps, cps_to_utf8};
+use crate::term::{format_term, map_put_sorted, push_bytes};
+
+fn chardata_to_utf8(heap: &Heap, t: Term) -> Option<Vec<u8>> {
+    let mut cps: Vec<u32> = Vec::new();
+    if collect_chardata_cps(heap, t, 0, &mut cps) {
+        Some(cps_to_utf8(cps.as_slice()))
+    } else {
+        None
+    }
+}
+
+// ── Static 0-arity VTS escape sequence table ────────────────────────────────
+
+pub fn ansi_static_seq(name: &[u8]) -> Option<&'static [u8]> {
+    // Foreground colors
+    if bytes_eq(name, b"black") { return Some(b"\x1b[30m"); }
+    if bytes_eq(name, b"red") { return Some(b"\x1b[31m"); }
+    if bytes_eq(name, b"green") { return Some(b"\x1b[32m"); }
+    if bytes_eq(name, b"yellow") { return Some(b"\x1b[33m"); }
+    if bytes_eq(name, b"blue") { return Some(b"\x1b[34m"); }
+    if bytes_eq(name, b"magenta") { return Some(b"\x1b[35m"); }
+    if bytes_eq(name, b"cyan") { return Some(b"\x1b[36m"); }
+    if bytes_eq(name, b"white") { return Some(b"\x1b[37m"); }
+    if bytes_eq(name, b"default_color") { return Some(b"\x1b[39m"); }
+
+    // Background colors
+    if bytes_eq(name, b"black_background") { return Some(b"\x1b[40m"); }
+    if bytes_eq(name, b"red_background") { return Some(b"\x1b[41m"); }
+    if bytes_eq(name, b"green_background") { return Some(b"\x1b[42m"); }
+    if bytes_eq(name, b"yellow_background") { return Some(b"\x1b[43m"); }
+    if bytes_eq(name, b"blue_background") { return Some(b"\x1b[44m"); }
+    if bytes_eq(name, b"magenta_background") { return Some(b"\x1b[45m"); }
+    if bytes_eq(name, b"cyan_background") { return Some(b"\x1b[46m"); }
+    if bytes_eq(name, b"white_background") { return Some(b"\x1b[47m"); }
+    if bytes_eq(name, b"default_background") { return Some(b"\x1b[49m"); }
+
+    // Light foreground colors
+    if bytes_eq(name, b"light_black") { return Some(b"\x1b[90m"); }
+    if bytes_eq(name, b"light_red") { return Some(b"\x1b[91m"); }
+    if bytes_eq(name, b"light_green") { return Some(b"\x1b[92m"); }
+    if bytes_eq(name, b"light_yellow") { return Some(b"\x1b[93m"); }
+    if bytes_eq(name, b"light_blue") { return Some(b"\x1b[94m"); }
+    if bytes_eq(name, b"light_magenta") { return Some(b"\x1b[95m"); }
+    if bytes_eq(name, b"light_cyan") { return Some(b"\x1b[96m"); }
+    if bytes_eq(name, b"light_white") { return Some(b"\x1b[97m"); }
+
+    // Light background colors
+    if bytes_eq(name, b"light_black_background") { return Some(b"\x1b[100m"); }
+    if bytes_eq(name, b"light_red_background") { return Some(b"\x1b[101m"); }
+    if bytes_eq(name, b"light_green_background") { return Some(b"\x1b[102m"); }
+    if bytes_eq(name, b"light_yellow_background") { return Some(b"\x1b[103m"); }
+    if bytes_eq(name, b"light_blue_background") { return Some(b"\x1b[104m"); }
+    if bytes_eq(name, b"light_magenta_background") { return Some(b"\x1b[105m"); }
+    if bytes_eq(name, b"light_cyan_background") { return Some(b"\x1b[106m"); }
+    if bytes_eq(name, b"light_white_background") { return Some(b"\x1b[107m"); }
+
+    // Underline colors
+    if bytes_eq(name, b"black_underline") { return Some(b"\x1b[58;5;0m"); }
+    if bytes_eq(name, b"red_underline") { return Some(b"\x1b[58;5;1m"); }
+    if bytes_eq(name, b"green_underline") { return Some(b"\x1b[58;5;2m"); }
+    if bytes_eq(name, b"yellow_underline") { return Some(b"\x1b[58;5;3m"); }
+    if bytes_eq(name, b"blue_underline") { return Some(b"\x1b[58;5;4m"); }
+    if bytes_eq(name, b"magenta_underline") { return Some(b"\x1b[58;5;5m"); }
+    if bytes_eq(name, b"cyan_underline") { return Some(b"\x1b[58;5;6m"); }
+    if bytes_eq(name, b"white_underline") { return Some(b"\x1b[58;5;7m"); }
+    if bytes_eq(name, b"default_underline_color") { return Some(b"\x1b[59m"); }
+
+    // Light underline colors
+    if bytes_eq(name, b"light_black_underline") { return Some(b"\x1b[58;5;8m"); }
+    if bytes_eq(name, b"light_red_underline") { return Some(b"\x1b[58;5;9m"); }
+    if bytes_eq(name, b"light_green_underline") { return Some(b"\x1b[58;5;10m"); }
+    if bytes_eq(name, b"light_yellow_underline") { return Some(b"\x1b[58;5;11m"); }
+    if bytes_eq(name, b"light_blue_underline") { return Some(b"\x1b[58;5;12m"); }
+    if bytes_eq(name, b"light_magenta_underline") { return Some(b"\x1b[58;5;13m"); }
+    if bytes_eq(name, b"light_cyan_underline") { return Some(b"\x1b[58;5;14m"); }
+    if bytes_eq(name, b"light_white_underline") { return Some(b"\x1b[58;5;15m"); }
+
+    // Styles
+    if bytes_eq(name, b"reset") { return Some(b"\x1b[0m"); }
+    if bytes_eq(name, b"bold") { return Some(b"\x1b[1m"); }
+    if bytes_eq(name, b"bold_off") { return Some(b"\x1b[22m"); }
+    if bytes_eq(name, b"dim") { return Some(b"\x1b[2m"); }
+    if bytes_eq(name, b"dim_off") { return Some(b"\x1b[22m"); }
+    if bytes_eq(name, b"italic") { return Some(b"\x1b[3m"); }
+    if bytes_eq(name, b"italic_off") { return Some(b"\x1b[23m"); }
+    if bytes_eq(name, b"underline") { return Some(b"\x1b[4m"); }
+    if bytes_eq(name, b"underline_off") { return Some(b"\x1b[24m"); }
+    if bytes_eq(name, b"double_underline") { return Some(b"\x1b[4:2m"); }
+    if bytes_eq(name, b"curly_underline") { return Some(b"\x1b[4:3m"); }
+    if bytes_eq(name, b"dotted_underline") { return Some(b"\x1b[4:4m"); }
+    if bytes_eq(name, b"dashed_underline") { return Some(b"\x1b[4:5m"); }
+    if bytes_eq(name, b"blink") { return Some(b"\x1b[5m"); }
+    if bytes_eq(name, b"blink_off") { return Some(b"\x1b[25m"); }
+    if bytes_eq(name, b"inverse") { return Some(b"\x1b[7m"); }
+    if bytes_eq(name, b"inverse_off") { return Some(b"\x1b[27m"); }
+    if bytes_eq(name, b"invisible") { return Some(b"\x1b[8m"); }
+    if bytes_eq(name, b"invisible_off") { return Some(b"\x1b[28m"); }
+    if bytes_eq(name, b"strikethrough") { return Some(b"\x1b[9m"); }
+    if bytes_eq(name, b"strikethrough_off") { return Some(b"\x1b[29m"); }
+    if bytes_eq(name, b"overline") { return Some(b"\x1b[53m"); }
+    if bytes_eq(name, b"overline_off") { return Some(b"\x1b[55m"); }
+
+    // Text modification & alternate charset
+    if bytes_eq(name, b"clear") { return Some(b"\x1b[H\x1b[2J"); }
+    if bytes_eq(name, b"erase_display") { return Some(b"\x1b[J"); }
+    if bytes_eq(name, b"erase_line") { return Some(b"\x1b[K"); }
+    if bytes_eq(name, b"delete_character") { return Some(b"\x1b[P"); }
+    if bytes_eq(name, b"insert_line") { return Some(b"\x1b[L"); }
+    if bytes_eq(name, b"delete_line") { return Some(b"\x1b[M"); }
+    if bytes_eq(name, b"alternate_character_set_mode") { return Some(b"\x1b(0"); }
+    if bytes_eq(name, b"alternate_character_set_mode_off") { return Some(b"\x1b(B"); }
+
+    // Cursor
+    if bytes_eq(name, b"cursor_up") { return Some(b"\x1b[A"); }
+    if bytes_eq(name, b"cursor_down") { return Some(b"\n"); }
+    if bytes_eq(name, b"cursor_forward") { return Some(b"\x1b[C"); }
+    if bytes_eq(name, b"cursor_backward") { return Some(b"\x08"); }
+    if bytes_eq(name, b"cursor_home") { return Some(b"\x1bH"); }
+    if bytes_eq(name, b"reverse_index") { return Some(b"\x1bM"); }
+    if bytes_eq(name, b"cursor_save") { return Some(b"\x1b7"); }
+    if bytes_eq(name, b"cursor_restore") { return Some(b"\x1b8"); }
+    if bytes_eq(name, b"cursor_show") { return Some(b"\x1b[?25h"); }
+    if bytes_eq(name, b"cursor_hide") { return Some(b"\x1b[?25l"); }
+    if bytes_eq(name, b"cursor_next_line") { return Some(b"\x1b[E"); }
+    if bytes_eq(name, b"cursor_previous_line") { return Some(b"\x1b[F"); }
+    if bytes_eq(name, b"cursor_report_position") { return Some(b"\x1b[6n"); }
+
+    // Screen, scroll, tabs, keypad, hyperlink, device
+    if bytes_eq(name, b"alternate_screen") { return Some(b"\x1b[?1049h"); }
+    if bytes_eq(name, b"alternate_screen_off") { return Some(b"\x1b[?1049l"); }
+    if bytes_eq(name, b"scroll_forward") { return Some(b"\x1bS"); }
+    if bytes_eq(name, b"scroll_backward") { return Some(b"\x1bT"); }
+    if bytes_eq(name, b"tab") { return Some(b"\x1b[I"); }
+    if bytes_eq(name, b"tab_backward") { return Some(b"\x1bI"); }
+    if bytes_eq(name, b"tab_set") { return Some(b"\x1bH"); }
+    if bytes_eq(name, b"tab_clear") { return Some(b"\x1b[0g"); }
+    if bytes_eq(name, b"tab_clear_all") { return Some(b"\x1b[3g"); }
+    if bytes_eq(name, b"keypad_transmit_mode") { return Some(b"\x1b="); }
+    if bytes_eq(name, b"keypad_transmit_mode_off") { return Some(b"\x1b>"); }
+    if bytes_eq(name, b"device_report_attributes") { return Some(b"\x1b[0c"); }
+    if bytes_eq(name, b"hyperlink_reset") { return Some(b"\x1b]8;;\x1b\\"); }
+
+    // Input kcursor sequences (used by scan/1)
+    if bytes_eq(name, b"kcursor_home") { return Some(b"\x1bH"); }
+    if bytes_eq(name, b"kcursor_end") { return Some(b"\x1bF"); }
+    if bytes_eq(name, b"kcursor_up") { return Some(b"\x1b[A"); }
+    if bytes_eq(name, b"kcursor_down") { return Some(b"\x1b[B"); }
+    if bytes_eq(name, b"kcursor_backward") { return Some(b"\x1b[D"); }
+    if bytes_eq(name, b"kcursor_forward") { return Some(b"\x1b[C"); }
+
+    None
+}
+
+fn push_i64_dec(n: i64, out: &mut Vec<u8>) {
+    if n < 0 {
+        out.push(b'-');
+        let pos = (-(n as i128)) as u64;
+        push_u64_dec(pos, out);
+    } else {
+        push_u64_dec(n as u64, out);
+    }
+}
+
+fn push_u64_dec(mut n: u64, out: &mut Vec<u8>) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push(b'0' + ((n % 10) as u8));
+        n /= 10;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+}
+
+fn push_u64_hex_lower(mut n: u64, out: &mut Vec<u8>) {
+    if n == 0 {
+        out.push(b'0');
+        return;
+    }
+    let hex = b"0123456789abcdef";
+    let mut digits: Vec<u8> = Vec::new();
+    while n > 0 {
+        digits.push(hex[(n & 15) as usize]);
+        n >>= 4;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+}
+
+fn push_utf8_cp(cp: u32, out: &mut Vec<u8>) {
+    if cp < 0x80 {
+        out.push(cp as u8);
+    } else if cp < 0x800 {
+        out.push((0xC0 | (cp >> 6)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else if cp < 0x10000 {
+        out.push((0xE0 | (cp >> 12)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    } else {
+        out.push((0xF0 | (cp >> 18)) as u8);
+        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        out.push((0x80 | (cp & 0x3F)) as u8);
+    }
+}
+
+fn get_i64(t: Term) -> Option<i64> {
+    match t {
+        Term::Small(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// Evaluates any VTS command `(name, args)` into its UTF-8/ANSI escape bytes.
+/// Returns `Ok(bytes)` or `Err(is_badarg)` where `false` means invalid VTS code.
+pub fn eval_vts_bytes(heap: &Heap, name: &[u8], args: &[Term]) -> Result<Vec<u8>, bool> {
+    if args.is_empty() {
+        if let Some(seq) = ansi_static_seq(name) {
+            // Exclude kcursor_* from normal function lookup unless scan calls it
+            if !bytes_eq(name, b"kcursor_home")
+                && !bytes_eq(name, b"kcursor_end")
+                && !bytes_eq(name, b"kcursor_up")
+                && !bytes_eq(name, b"kcursor_down")
+                && !bytes_eq(name, b"kcursor_backward")
+                && !bytes_eq(name, b"kcursor_forward")
+            {
+                return Ok(copy_bytes(seq));
+            }
+        }
+        return Err(false);
+    }
+
+    if args.len() == 1 {
+        if bytes_eq(name, b"color") {
+            let idx = match get_i64(args[0]) { Some(n) => n, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[38;5;");
+            push_i64_dec(idx, &mut out);
+            out.push(b'm');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"background") {
+            let idx = match get_i64(args[0]) { Some(n) => n, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[48;5;");
+            push_i64_dec(idx, &mut out);
+            out.push(b'm');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"underline_color") {
+            let idx = match get_i64(args[0]) { Some(n) => n, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[58;5;");
+            push_i64_dec(idx, &mut out);
+            out.push(b'm');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_up") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'A');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_down") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'B');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_forward") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'C');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_backward") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'D');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_horizontal_absolute") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'G');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_vertical_absolute") {
+            // Verbatim OTP 29.2 fallback: `fun(Y) -> ["\e[", Y, "d"] end` passed to characters_to_binary
+            let n = match get_i64(args[0]) { Some(v) if v >= 0 && v <= 0x10FFFF => v as u32, _ => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[");
+            push_utf8_cp(n, &mut out);
+            out.push(b'd');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"scroll_forward") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            out.push(0x1b); push_i64_dec(n, &mut out); out.push(b'S');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"scroll_backward") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            out.push(0x1b); push_i64_dec(n, &mut out); out.push(b'T');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"insert_character") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'@');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"delete_character") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'P');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"erase_character") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'X');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"insert_line") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'L');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"delete_line") {
+            let n = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'M');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"hyperlink_start") {
+            return eval_hyperlink(heap, args[0], Term::Nil);
+        }
+        return Err(false);
+    }
+
+    if args.len() == 2 {
+        if bytes_eq(name, b"cursor") {
+            let line = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let col = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[");
+            push_i64_dec(line + 1, &mut out);
+            out.push(b';');
+            push_i64_dec(col + 1, &mut out);
+            out.push(b'H');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_move") {
+            let dl = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let dc = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            if dl < 0 {
+                push_bytes(&mut out, b"\x1b["); push_i64_dec(-dl, &mut out); out.push(b'A');
+            } else if dl > 0 {
+                push_bytes(&mut out, b"\x1b["); push_i64_dec(dl, &mut out); out.push(b'B');
+            }
+            if dc < 0 {
+                push_bytes(&mut out, b"\x1b["); push_i64_dec(-dc, &mut out); out.push(b'D');
+            } else if dc > 0 {
+                push_bytes(&mut out, b"\x1b["); push_i64_dec(dc, &mut out); out.push(b'C');
+            }
+            return Ok(out);
+        }
+        if bytes_eq(name, b"cursor_horizontal_vertical") {
+            let x = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let y = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[");
+            push_i64_dec(x, &mut out);
+            out.push(b';');
+            push_i64_dec(y, &mut out);
+            out.push(b'f');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"scroll_change_region") {
+            let l1 = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let l2 = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[");
+            push_i64_dec(l1, &mut out);
+            out.push(b';');
+            push_i64_dec(l2, &mut out);
+            out.push(b'r');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"hyperlink_start") {
+            return eval_hyperlink(heap, args[0], args[1]);
+        }
+        return Err(false);
+    }
+
+    if args.len() == 3 {
+        if bytes_eq(name, b"color") {
+            let r = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let g = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let b = match get_i64(args[2]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[38;2;");
+            push_i64_dec(r, &mut out); out.push(b';');
+            push_i64_dec(g, &mut out); out.push(b';');
+            push_i64_dec(b, &mut out); out.push(b'm');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"background") {
+            let r = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let g = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let b = match get_i64(args[2]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[48;2;");
+            push_i64_dec(r, &mut out); out.push(b';');
+            push_i64_dec(g, &mut out); out.push(b';');
+            push_i64_dec(b, &mut out); out.push(b'm');
+            return Ok(out);
+        }
+        if bytes_eq(name, b"underline_color") {
+            let r = match get_i64(args[0]) { Some(v) => v, None => return Err(true) };
+            let g = match get_i64(args[1]) { Some(v) => v, None => return Err(true) };
+            let b = match get_i64(args[2]) { Some(v) => v, None => return Err(true) };
+            let mut out = Vec::new();
+            push_bytes(&mut out, b"\x1b[58;2;");
+            push_i64_dec(r, &mut out); out.push(b';');
+            push_i64_dec(g, &mut out); out.push(b';');
+            push_i64_dec(b, &mut out); out.push(b'm');
+            return Ok(out);
+        }
+        return Err(false);
+    }
+
+    if args.len() == 4 && bytes_eq(name, b"modify_color") {
+        let idx = match get_i64(args[0]) { Some(v) if v >= 0 => v as u64, _ => return Err(true) };
+        let r = match get_i64(args[1]) { Some(v) if v >= 0 => v as u64, _ => return Err(true) };
+        let g = match get_i64(args[2]) { Some(v) if v >= 0 => v as u64, _ => return Err(true) };
+        let b = match get_i64(args[3]) { Some(v) if v >= 0 => v as u64, _ => return Err(true) };
+        let mut out = Vec::new();
+        push_bytes(&mut out, b"\x1b]4;");
+        push_u64_hex_lower(idx, &mut out);
+        push_bytes(&mut out, b";rgb:");
+        push_u64_hex_lower(r, &mut out);
+        out.push(b'/');
+        push_u64_hex_lower(g, &mut out);
+        out.push(b'/');
+        push_u64_hex_lower(b, &mut out);
+        push_bytes(&mut out, b"\x1b\\");
+        return Ok(out);
+    }
+
+    Err(false)
+}
+
+fn eval_hyperlink(heap: &Heap, url_t: Term, params_t: Term) -> Result<Vec<u8>, bool> {
+    let url = match chardata_to_utf8(heap, url_t) {
+        Some(b) => b,
+        None => return Err(true),
+    };
+    let params = match list_to_vec(heap, params_t) {
+        Some(v) => v,
+        None => return Err(true),
+    };
+    let mut out = Vec::new();
+    push_bytes(&mut out, b"\x1b]8;");
+    push_bytes(&mut out, url.as_slice());
+    out.push(b';');
+    let mut i: usize = 0;
+    while i < params.len() {
+        if i > 0 { out.push(b':'); }
+        let (kt, vt) = match params[i] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => (es[0], es[1]),
+                _ => return Err(true),
+            },
+            _ => return Err(true),
+        };
+        let kb = match chardata_to_utf8(heap, kt) { Some(b) => b, None => return Err(true) };
+        let vb = match chardata_to_utf8(heap, vt) { Some(b) => b, None => return Err(true) };
+        push_bytes(&mut out, kb.as_slice());
+        out.push(b'=');
+        push_bytes(&mut out, vb.as_slice());
+        i += 1;
+    }
+    push_bytes(&mut out, b"\x1b\\");
+    Ok(out)
+}
+
+fn is_color_key(key: &[u8]) -> bool {
+    if bytes_eq(key, b"color")
+        || bytes_eq(key, b"background_color")
+        || bytes_eq(key, b"underline_color")
+        || bytes_eq(key, b"default_color")
+        || bytes_eq(key, b"default_background")
+        || bytes_eq(key, b"default_underline_color")
+    {
+        return true;
+    }
+    let mut s = key;
+    if s.len() > 6 && bytes_eq(&s[0..6], b"light_") {
+        s = &s[6..];
+    }
+    if s.len() > 11 && bytes_eq(&s[s.len() - 11..], b"_background") {
+        s = &s[..s.len() - 11];
+    } else if s.len() > 10 && bytes_eq(&s[s.len() - 10..], b"_underline") {
+        s = &s[..s.len() - 10];
+    }
+    bytes_eq(s, b"blue")
+        || bytes_eq(s, b"red")
+        || bytes_eq(s, b"green")
+        || bytes_eq(s, b"yellow")
+        || bytes_eq(s, b"magenta")
+        || bytes_eq(s, b"cyan")
+        || bytes_eq(s, b"white")
+}
+
+// ── Reusable Erlang format-string renderer (`~p`, `~w`, `~s`, `~b`, `~c`, `~n`, `~~`) ──
+
+pub fn format_erlang_io(
+    heap: &Heap,
+    atoms: &AtomTable,
+    fmt: &[u8],
+    args: &[Term],
+    arg_pos: &mut usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let mut i: usize = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'~' {
+            out.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() { return false; }
+
+        // Parse optional field width (e.g. -40, 10)
+        let mut left_align = false;
+        if fmt[i] == b'-' {
+            left_align = true;
+            i += 1;
+        }
+        let mut width: Option<usize> = None;
+        let mut w_acc: usize = 0;
+        let mut has_w = false;
+        while i < fmt.len() && fmt[i] >= b'0' && fmt[i] <= b'9' {
+            has_w = true;
+            w_acc = w_acc * 10 + ((fmt[i] - b'0') as usize);
+            i += 1;
+        }
+        if has_w { width = Some(w_acc); }
+
+        // Parse optional precision `.N`
+        let mut prec: Option<usize> = None;
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            let mut p_acc: usize = 0;
+            let mut has_p = false;
+            while i < fmt.len() && fmt[i] >= b'0' && fmt[i] <= b'9' {
+                has_p = true;
+                p_acc = p_acc * 10 + ((fmt[i] - b'0') as usize);
+                i += 1;
+            }
+            if has_p { prec = Some(p_acc); }
+            // Optional pad char `.Pad`
+            if i < fmt.len() && fmt[i] == b'.' {
+                i += 2;
+            }
+        }
+
+        // Skip modifiers `t`, `l`, `k`, `K`
+        while i < fmt.len() && (fmt[i] == b't' || fmt[i] == b'l' || fmt[i] == b'k' || fmt[i] == b'K') {
+            i += 1;
+        }
+        if i >= fmt.len() { return false; }
+        let ctrl = fmt[i];
+        i += 1;
+
+        if ctrl == b'~' {
+            out.push(b'~');
+            continue;
+        }
+        if ctrl == b'n' {
+            out.push(b'\n');
+            continue;
+        }
+        if ctrl == b'i' {
+            if *arg_pos >= args.len() { return false; }
+            *arg_pos += 1;
+            continue;
+        }
+
+        if *arg_pos >= args.len() { return false; }
+        let arg = args[*arg_pos];
+        *arg_pos += 1;
+
+        let mut field: Vec<u8> = Vec::new();
+        if ctrl == b's' {
+            match arg {
+                Term::Atom(a) => push_bytes(&mut field, atoms.get_bytes(a)),
+                _ => match chardata_to_utf8(heap, arg) {
+                    Some(bs) => push_bytes(&mut field, bs.as_slice()),
+                    None => {
+                        if !collect_iolist(heap, arg, &mut field) { return false; }
+                    }
+                },
+            }
+            if let Some(p) = prec {
+                if field.len() > p {
+                    field.truncate(p);
+                }
+            }
+        } else if ctrl == b'p' || ctrl == b'P' || ctrl == b'w' || ctrl == b'W' {
+            if ctrl == b'P' || ctrl == b'W' {
+                // Consumes depth argument too
+                if *arg_pos >= args.len() { return false; }
+                *arg_pos += 1;
+            }
+            format_term(heap, atoms, arg, &mut field);
+        } else if ctrl == b'b' || ctrl == b'B' || ctrl == b'#' || ctrl == b'+' {
+            let base = prec.unwrap_or(10) as u64;
+            if base < 2 || base > 36 { return false; }
+            let n = match get_i64(arg) { Some(v) => v, None => return false };
+            let upper = ctrl == b'B' || ctrl == b'#';
+            let digits_tbl: &[u8] = if upper { b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" } else { b"0123456789abcdefghijklmnopqrstuvwxyz" };
+            let mut val: u64 = if n < 0 {
+                field.push(b'-');
+                (-(n as i128)) as u64
+            } else {
+                n as u64
+            };
+            if ctrl == b'#' || ctrl == b'+' {
+                push_u64_dec(base, &mut field);
+                field.push(b'#');
+            }
+            if val == 0 {
+                field.push(b'0');
+            } else {
+                let mut rev = Vec::new();
+                while val > 0 {
+                    rev.push(digits_tbl[(val % base) as usize]);
+                    val /= base;
+                }
+                let mut k = rev.len();
+                while k > 0 { k -= 1; field.push(rev[k]); }
+            }
+        } else if ctrl == b'c' {
+            let cp = match get_i64(arg) { Some(v) if v >= 0 => v as u32, _ => return false };
+            let cnt = prec.unwrap_or(1);
+            let mut k: usize = 0;
+            while k < cnt { push_utf8_cp(cp, &mut field); k += 1; }
+        } else if ctrl == b'f' || ctrl == b'e' || ctrl == b'g' {
+            format_term(heap, atoms, arg, &mut field);
+        } else {
+            return false;
+        }
+
+        if let Some(w) = width {
+            if field.len() < w {
+                let pad = w - field.len();
+                if left_align {
+                    push_bytes(out, field.as_slice());
+                    let mut k: usize = 0;
+                    while k < pad { out.push(b' '); k += 1; }
+                } else {
+                    let mut k: usize = 0;
+                    while k < pad { out.push(b' '); k += 1; }
+                    push_bytes(out, field.as_slice());
+                }
+            } else {
+                push_bytes(out, field.as_slice());
+            }
+        } else {
+            push_bytes(out, field.as_slice());
+        }
+    }
+    true
+}
+
+// ── `scan/1` reverse lookup ──────────────────────────────────────────────────
+
+fn scan_match_vts(data: &[u8]) -> Option<(&'static [u8], usize)> {
+    // All static VTS sequences checked for longest prefix match (sorted conceptually by length).
+    // Longest matches first, ties broken consistently with OTP's lists:keysort(2, Result) -> last.
+    let candidates: [(&[u8], &[u8]); 107] = [
+        (b"light_white_underline", b"\x1b[58;5;15m"),
+        (b"light_cyan_underline", b"\x1b[58;5;14m"),
+        (b"light_magenta_underline", b"\x1b[58;5;13m"),
+        (b"light_blue_underline", b"\x1b[58;5;12m"),
+        (b"light_yellow_underline", b"\x1b[58;5;11m"),
+        (b"light_green_underline", b"\x1b[58;5;10m"),
+        (b"light_red_underline", b"\x1b[58;5;9m"),
+        (b"light_black_underline", b"\x1b[58;5;8m"),
+        (b"white_underline", b"\x1b[58;5;7m"),
+        (b"cyan_underline", b"\x1b[58;5;6m"),
+        (b"magenta_underline", b"\x1b[58;5;5m"),
+        (b"blue_underline", b"\x1b[58;5;4m"),
+        (b"yellow_underline", b"\x1b[58;5;3m"),
+        (b"green_underline", b"\x1b[58;5;2m"),
+        (b"red_underline", b"\x1b[58;5;1m"),
+        (b"black_underline", b"\x1b[58;5;0m"),
+        (b"alternate_screen", b"\x1b[?1049h"),
+        (b"alternate_screen_off", b"\x1b[?1049l"),
+        (b"clear", b"\x1b[H\x1b[2J"),
+        (b"hyperlink_reset", b"\x1b]8;;\x1b\\"),
+        (b"cursor_show", b"\x1b[?25h"),
+        (b"cursor_hide", b"\x1b[?25l"),
+        (b"light_white_background", b"\x1b[107m"),
+        (b"light_cyan_background", b"\x1b[106m"),
+        (b"light_magenta_background", b"\x1b[105m"),
+        (b"light_blue_background", b"\x1b[104m"),
+        (b"light_yellow_background", b"\x1b[103m"),
+        (b"light_green_background", b"\x1b[102m"),
+        (b"light_red_background", b"\x1b[101m"),
+        (b"light_black_background", b"\x1b[100m"),
+        (b"dashed_underline", b"\x1b[4:5m"),
+        (b"dotted_underline", b"\x1b[4:4m"),
+        (b"curly_underline", b"\x1b[4:3m"),
+        (b"double_underline", b"\x1b[4:2m"),
+        (b"light_white", b"\x1b[97m"),
+        (b"light_cyan", b"\x1b[96m"),
+        (b"light_magenta", b"\x1b[95m"),
+        (b"light_blue", b"\x1b[94m"),
+        (b"light_yellow", b"\x1b[93m"),
+        (b"light_green", b"\x1b[92m"),
+        (b"light_red", b"\x1b[91m"),
+        (b"light_black", b"\x1b[90m"),
+        (b"default_underline_color", b"\x1b[59m"),
+        (b"overline_off", b"\x1b[55m"),
+        (b"overline", b"\x1b[53m"),
+        (b"default_background", b"\x1b[49m"),
+        (b"white_background", b"\x1b[47m"),
+        (b"cyan_background", b"\x1b[46m"),
+        (b"magenta_background", b"\x1b[45m"),
+        (b"blue_background", b"\x1b[44m"),
+        (b"yellow_background", b"\x1b[43m"),
+        (b"green_background", b"\x1b[42m"),
+        (b"red_background", b"\x1b[41m"),
+        (b"black_background", b"\x1b[40m"),
+        (b"default_color", b"\x1b[39m"),
+        (b"white", b"\x1b[37m"),
+        (b"cyan", b"\x1b[36m"),
+        (b"magenta", b"\x1b[35m"),
+        (b"blue", b"\x1b[34m"),
+        (b"yellow", b"\x1b[33m"),
+        (b"green", b"\x1b[32m"),
+        (b"red", b"\x1b[31m"),
+        (b"black", b"\x1b[30m"),
+        (b"strikethrough_off", b"\x1b[29m"),
+        (b"invisible_off", b"\x1b[28m"),
+        (b"inverse_off", b"\x1b[27m"),
+        (b"blink_off", b"\x1b[25m"),
+        (b"underline_off", b"\x1b[24m"),
+        (b"italic_off", b"\x1b[23m"),
+        (b"dim_off", b"\x1b[22m"),
+        (b"bold_off", b"\x1b[22m"),
+        (b"tab_clear_all", b"\x1b[3g"),
+        (b"tab_clear", b"\x1b[0g"),
+        (b"device_report_attributes", b"\x1b[0c"),
+        (b"cursor_report_position", b"\x1b[6n"),
+        (b"strikethrough", b"\x1b[9m"),
+        (b"invisible", b"\x1b[8m"),
+        (b"inverse", b"\x1b[7m"),
+        (b"blink", b"\x1b[5m"),
+        (b"underline", b"\x1b[4m"),
+        (b"italic", b"\x1b[3m"),
+        (b"dim", b"\x1b[2m"),
+        (b"bold", b"\x1b[1m"),
+        (b"reset", b"\x1b[0m"),
+        (b"alternate_character_set_mode_off", b"\x1b(B"),
+        (b"alternate_character_set_mode", b"\x1b(0"),
+        (b"kcursor_up", b"\x1bOA"),
+        (b"kcursor_down", b"\x1bOB"),
+        (b"kcursor_forward", b"\x1bOC"),
+        (b"kcursor_backward", b"\x1bOD"),
+        (b"cursor_up", b"\x1b[A"),
+        (b"kcursor_down", b"\x1b[B"),
+        (b"cursor_forward", b"\x1b[C"),
+        (b"kcursor_backward", b"\x1b[D"),
+        (b"cursor_next_line", b"\x1b[E"),
+        (b"cursor_previous_line", b"\x1b[F"),
+        (b"tab", b"\x1b[I"),
+        (b"erase_display", b"\x1b[J"),
+        (b"erase_line", b"\x1b[K"),
+        (b"insert_line", b"\x1b[L"),
+        (b"delete_line", b"\x1b[M"),
+        (b"delete_character", b"\x1b[P"),
+        (b"tab_set", b"\x1bH"),
+        (b"reverse_index", b"\x1bM"),
+        (b"scroll_forward", b"\x1bS"),
+        (b"scroll_backward", b"\x1bT"),
+        (b"cursor_save", b"\x1b7"),
+    ];
+    let mut best_name: Option<&'static [u8]> = None;
+    let mut best_len: usize = 0;
+    let mut i: usize = 0;
+    while i < candidates.len() {
+        let (nm, seq) = candidates[i];
+        if seq.len() > best_len && data.len() >= seq.len() && bytes_eq(&data[0..seq.len()], seq) {
+            best_len = seq.len();
+            best_name = Some(nm);
+        }
+        i += 1;
+    }
+    // Additional 2-byte escapes
+    if best_len < 2 && data.len() >= 2 && data[0] == 0x1b {
+        if data[1] == b'8' { return Some((b"cursor_restore", 2)); }
+        if data[1] == b'=' { return Some((b"keypad_transmit_mode", 2)); }
+        if data[1] == b'>' { return Some((b"keypad_transmit_mode_off", 2)); }
+        if data[1] == b'I' { return Some((b"tab_backward", 2)); }
+        if data[1] == b'F' { return Some((b"kcursor_end", 2)); }
+    }
+    match best_name {
+        Some(nm) => Some((nm, best_len)),
+        None => None,
+    }
+}
+
+/// Matches a generic CSI escape sequence `\e\[[0-?]*[ -/]*[@-~]` at the start of `data`.
+fn match_csi_prefix(data: &[u8]) -> Option<usize> {
+    if data.len() < 3 || data[0] != 0x1b || data[1] != b'[' {
+        return None;
+    }
+    let mut i: usize = 2;
+    while i < data.len() && data[i] >= 0x30 && data[i] <= 0x3F { i += 1; }
+    while i < data.len() && data[i] >= 0x20 && data[i] <= 0x2F { i += 1; }
+    if i < data.len() && data[i] >= 0x40 && data[i] <= 0x7E {
+        return Some(i + 1);
+    }
+    None
+}
+
+fn parse_render_options(heap: &Heap, atoms: &AtomTable, opts_t: Term) -> Option<(bool, bool, bool)> {
+    let opts = list_to_vec(heap, opts_t)?;
+    // Defaults: enabled = isatty(1) && TERM != "dumb", reset = true, color = NO_COLOR empty/unset
+    let mut enabled_opt: Option<bool> = None;
+    let mut reset_opt: bool = true;
+    let mut color_opt: Option<bool> = None;
+    let mut i: usize = 0;
+    while i < opts.len() {
+        match opts[i] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                    if let Term::Atom(ka) = es[0] {
+                        let kb = atoms.get_bytes(ka);
+                        if bytes_eq(kb, b"enabled") {
+                            if let Term::Atom(va) = es[1] {
+                                enabled_opt = Some(va == ATOM_TRUE);
+                            }
+                        } else if bytes_eq(kb, b"reset") {
+                            if let Term::Atom(va) = es[1] {
+                                reset_opt = va == ATOM_TRUE;
+                            }
+                        } else if bytes_eq(kb, b"color") {
+                            if let Term::Atom(va) = es[1] {
+                                color_opt = Some(va == ATOM_TRUE);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    let use_ansi = match enabled_opt {
+        Some(b) => b,
+        None => host_isatty(1) && is_smart_term(),
+    };
+    let use_color = match color_opt {
+        Some(b) => b,
+        None => match std::env::var_bytes(b"NO_COLOR") {
+            Some(bs) => bs.is_empty(),
+            None => true,
+        },
+    };
+    Some((use_ansi, reset_opt, use_color))
+}
+
+pub fn is_smart_term() -> bool {
+    match std::env::var_bytes(b"TERM") {
+        Some(bs) => !bs.is_empty() && !bytes_eq(bs, b"dumb"),
+        None => false,
+    }
+}
+
+/// Flattens format list while keeping atoms and tuples intact, grouping adjacent chars/strings into a single byte vector.
+enum FmtItem {
+    Vts(Term),
+    Text(Vec<u8>),
+}
+
+fn flatten_format_items(heap: &Heap, term: Term, cur_text: &mut Vec<u8>, out: &mut Vec<FmtItem>) -> bool {
+    match term {
+        Term::Nil => true,
+        Term::Small(cp) if cp >= 0 && cp <= 0x10FFFF => {
+            push_utf8_cp(cp as u32, cur_text);
+            true
+        }
+        Term::Atom(_) => {
+            if !cur_text.is_empty() {
+                let txt = copy_bytes(cur_text.as_slice());
+                cur_text.clear();
+                out.push(FmtItem::Text(txt));
+            }
+            out.push(FmtItem::Vts(term));
+            true
+        }
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(_)) => {
+                if !cur_text.is_empty() {
+                    let txt = copy_bytes(cur_text.as_slice());
+                    cur_text.clear();
+                    out.push(FmtItem::Text(txt));
+                }
+                out.push(FmtItem::Vts(term));
+                true
+            }
+            Some(HeapObj::Binary(bin)) if bin.bit_len % 8 == 0 => {
+                let s = bin.bit_offset / 8;
+                let n = bin.bit_len / 8;
+                push_bytes(cur_text, &bin.bytes[s..s + n]);
+                true
+            }
+            Some(HeapObj::Cons(h, t)) => {
+                let hv = *h;
+                let tv = *t;
+                if !flatten_format_items(heap, hv, cur_text, out) { return false; }
+                flatten_format_items(heap, tv, cur_text, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn eval_vts_term(heap: &Heap, atoms: &AtomTable, vts: Term, use_ansi: bool, use_color: bool) -> Result<Option<Vec<u8>>, Term> {
+    let (key_atom, vts_args) = match vts {
+        Term::Atom(a) => (a, Vec::new()),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if !es.is_empty() => match es[0] {
+                Term::Atom(a) => {
+                    let mut va = Vec::new();
+                    let mut i: usize = 1;
+                    while i < es.len() { va.push(es[i]); i += 1; }
+                    (a, va)
+                }
+                _ => return Err(Term::Atom(ATOM_BADARG)),
+            },
+            _ => return Err(Term::Atom(ATOM_BADARG)),
+        },
+        _ => return Err(Term::Atom(ATOM_BADARG)),
+    };
+    let kb = atoms.get_bytes(key_atom);
+    let render = use_ansi && (use_color || !is_color_key(kb));
+    if !render {
+        return Ok(None);
+    }
+    match eval_vts_bytes(heap, kb, vts_args.as_slice()) {
+        Ok(bs) => Ok(Some(bs)),
+        Err(true) => Err(Term::Atom(ATOM_BADARG)),
+        Err(false) => Err(Term::Atom(ATOM_BADARG)),
+    }
+}
+
+pub fn format_io_ansi_bytes(
+    heap: &Heap,
+    atoms: &AtomTable,
+    fmt_t: Term,
+    data_t: Term,
+    opts_t: Term,
+) -> Result<Vec<u8>, u32> {
+    let (use_ansi, append_reset, use_color) = match parse_render_options(heap, atoms, opts_t) {
+        Some(v) => v,
+        None => return Err(ATOM_BADARG),
+    };
+    let data_vec = match list_to_vec(heap, data_t) {
+        Some(v) => v,
+        None => return Err(ATOM_BADARG),
+    };
+    let mut items: Vec<FmtItem> = Vec::new();
+    let mut cur_txt: Vec<u8> = Vec::new();
+    if !flatten_format_items(heap, fmt_t, &mut cur_txt, &mut items) {
+        return Err(ATOM_BADARG);
+    }
+    if !cur_txt.is_empty() {
+        items.push(FmtItem::Text(cur_txt));
+    }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut arg_pos: usize = 0;
+    let mut i: usize = 0;
+    while i < items.len() {
+        match &items[i] {
+            FmtItem::Vts(vt) => {
+                match eval_vts_term(heap, atoms, *vt, use_ansi, use_color) {
+                    Ok(Some(bs)) => push_bytes(&mut out, bs.as_slice()),
+                    Ok(None) => {}
+                    Err(_) => return Err(ATOM_BADARG),
+                }
+            }
+            FmtItem::Text(txt) => {
+                if !format_erlang_io(heap, atoms, txt.as_slice(), data_vec.as_slice(), &mut arg_pos, &mut out) {
+                    return Err(ATOM_BADARG);
+                }
+            }
+        }
+        i += 1;
+    }
+    if arg_pos != data_vec.len() {
+        return Err(ATOM_BADARG);
+    }
+    if use_ansi && append_reset {
+        push_bytes(&mut out, b"\x1b[0m");
+    }
+    Ok(out)
+}
+
+// ── Main Dispatcher ──────────────────────────────────────────────────────────
+
+pub fn dispatch_io_ansi(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    // 1. All 0-arity static VTS functions
+    if args.is_empty() {
+        if bytes_eq(f, b"enabled") {
+            return BifResult::Ok(bool_term(host_isatty(1) && is_smart_term()));
+        }
+        if bytes_eq(f, b"tinfo") {
+            let mut pairs: Vec<(Term, Term)> = Vec::new();
+            let kb = Term::Atom(atoms.intern(b"bool"));
+            map_put_sorted(heap, atoms, &mut pairs, kb, Term::Nil);
+            let kn = Term::Atom(atoms.intern(b"num"));
+            map_put_sorted(heap, atoms, &mut pairs, kn, Term::Nil);
+            let ks = Term::Atom(atoms.intern(b"str"));
+            map_put_sorted(heap, atoms, &mut pairs, ks, Term::Nil);
+            return BifResult::Ok(heap.alloc_map(pairs));
+        }
+        if bytes_eq(f, b"cursor_get_position") {
+            // Non-interactive default when stdin is not a terminal
+            let mut msg = Vec::new();
+            let s = b"Not a cursor position response";
+            let mut i: usize = 0;
+            while i < s.len() { msg.push(Term::Small(s[i] as i64)); i += 1; }
+            let msg_l = heap.alloc_list_from_slice(msg.as_slice());
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ATOM_ERROR));
+            tup.push(msg_l);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if let Some(seq) = ansi_static_seq(f) {
+            return BifResult::Ok(heap.alloc_binary(copy_bytes(seq)));
+        }
+        return BifResult::NotFound;
+    }
+
+    // 2. color_name_to_index/1
+    if args.len() == 1 && bytes_eq(f, b"color_name_to_index") {
+        let a = match args[0] { Term::Atom(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
+        let s = atoms.get_bytes(a);
+        let idx: i64 = if bytes_eq(s, b"black") { 0 }
+            else if bytes_eq(s, b"red") { 1 }
+            else if bytes_eq(s, b"green") { 2 }
+            else if bytes_eq(s, b"yellow") { 3 }
+            else if bytes_eq(s, b"blue") { 4 }
+            else if bytes_eq(s, b"magenta") { 5 }
+            else if bytes_eq(s, b"cyan") { 6 }
+            else if bytes_eq(s, b"white") { 7 }
+            else if bytes_eq(s, b"light_black") { 8 }
+            else if bytes_eq(s, b"light_red") { 9 }
+            else if bytes_eq(s, b"light_green") { 10 }
+            else if bytes_eq(s, b"light_yellow") { 11 }
+            else if bytes_eq(s, b"light_blue") { 12 }
+            else if bytes_eq(s, b"light_magenta") { 13 }
+            else if bytes_eq(s, b"light_cyan") { 14 }
+            else if bytes_eq(s, b"light_white") { 15 }
+            else { return BifResult::Err(atoms.intern(b"function_clause")); };
+        return BifResult::Ok(Term::Small(idx));
+    }
+
+    // 3. enabled/1
+    if args.len() == 1 && bytes_eq(f, b"enabled") {
+        let is_term = match args[0] {
+            Term::Atom(a) => {
+                let s = atoms.get_bytes(a);
+                if bytes_eq(s, b"standard_io") || bytes_eq(s, b"user") {
+                    host_isatty(1)
+                } else if bytes_eq(s, b"standard_error") {
+                    host_isatty(2)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        return BifResult::Ok(bool_term(is_term && is_smart_term()));
+    }
+
+    // 4. terminfo functions: tigetnum/1, tigetflag/1, tput/1, tput/2
+    if args.len() == 1 && bytes_eq(f, b"tigetnum") {
+        let mut cap = Vec::new();
+        if !collect_iolist(heap, args[0], &mut cap) { return BifResult::Err(ATOM_BADARG); }
+        if bytes_eq(cap.as_slice(), b"co") || bytes_eq(cap.as_slice(), b"cols") {
+            return BifResult::Ok(Term::Small(80));
+        }
+        if bytes_eq(cap.as_slice(), b"li") || bytes_eq(cap.as_slice(), b"lines") {
+            return BifResult::Ok(Term::Small(24));
+        }
+        if bytes_eq(cap.as_slice(), b"colors") {
+            return BifResult::Ok(Term::Small(if is_smart_term() { 256 } else { -1 }));
+        }
+        return BifResult::Ok(Term::Small(-1));
+    }
+    if args.len() == 1 && bytes_eq(f, b"tigetflag") {
+        let mut cap = Vec::new();
+        if !collect_iolist(heap, args[0], &mut cap) { return BifResult::Err(ATOM_BADARG); }
+        if bytes_eq(cap.as_slice(), b"am") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"tput") {
+        let mut cap = Vec::new();
+        if !collect_iolist(heap, args[0], &mut cap) { return BifResult::Err(ATOM_BADARG); }
+        let cap_args = if args.len() == 2 {
+            match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) }
+        } else {
+            Vec::new()
+        };
+        let cs = cap.as_slice();
+        if bytes_eq(cs, b"sgr0") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[0m"))); }
+        if bytes_eq(cs, b"bold") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[1m"))); }
+        if bytes_eq(cs, b"clear") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[H\x1b[2J"))); }
+        if bytes_eq(cs, b"cud1") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\n"))); }
+        if bytes_eq(cs, b"cub1") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x08"))); }
+        if bytes_eq(cs, b"cuf1") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[C"))); }
+        if bytes_eq(cs, b"cuu1") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[A"))); }
+        if bytes_eq(cs, b"el") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[K"))); }
+        if bytes_eq(cs, b"ed") { return BifResult::Ok(heap.alloc_binary(copy_bytes(b"\x1b[J"))); }
+        if bytes_eq(cs, b"setaf") && cap_args.len() == 1 {
+            if let Some(n) = get_i64(cap_args[0]) {
+                let mut out = Vec::new();
+                if n >= 0 && n <= 7 {
+                    push_bytes(&mut out, b"\x1b["); push_i64_dec(30 + n, &mut out); out.push(b'm');
+                } else {
+                    push_bytes(&mut out, b"\x1b[38;5;"); push_i64_dec(n, &mut out); out.push(b'm');
+                }
+                return BifResult::Ok(heap.alloc_binary(out));
+            }
+        }
+        if bytes_eq(cs, b"cuu") && cap_args.len() == 1 {
+            if let Some(n) = get_i64(cap_args[0]) {
+                let mut out = Vec::new();
+                push_bytes(&mut out, b"\x1b["); push_i64_dec(n, &mut out); out.push(b'A');
+                return BifResult::Ok(heap.alloc_binary(out));
+            }
+        }
+        return BifResult::Err(atoms.intern(b"enotsup"));
+    }
+
+    // 5. scan/1
+    if args.len() == 1 && bytes_eq(f, b"scan") {
+        let data = match chardata_to_utf8(heap, args[0]) {
+            Some(b) => b,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut tokens: Vec<Term> = Vec::new();
+        let mut cur_bin: Vec<u8> = Vec::new();
+        let mut pos: usize = 0;
+        while pos < data.len() {
+            if data[pos] == 0x1b {
+                if let Some((nm, mlen)) = scan_match_vts(&data[pos..]) {
+                    if !cur_bin.is_empty() {
+                        tokens.push(heap.alloc_binary(copy_bytes(cur_bin.as_slice())));
+                        cur_bin.clear();
+                    }
+                    tokens.push(Term::Atom(atoms.intern(nm)));
+                    pos += mlen;
+                    continue;
+                }
+                if let Some(clen) = match_csi_prefix(&data[pos..]) {
+                    if !cur_bin.is_empty() {
+                        tokens.push(heap.alloc_binary(copy_bytes(cur_bin.as_slice())));
+                        cur_bin.clear();
+                    }
+                    let csi_bin = heap.alloc_binary(copy_bytes(&data[pos..pos + clen]));
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(atoms.intern(b"csi")));
+                    tup.push(csi_bin);
+                    tokens.push(heap.alloc_tuple(tup));
+                    pos += clen;
+                    continue;
+                }
+            }
+            cur_bin.push(data[pos]);
+            pos += 1;
+        }
+        if !cur_bin.is_empty() {
+            tokens.push(heap.alloc_binary(cur_bin));
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(tokens.as_slice()));
+    }
+
+    // 6. render/1, render/2
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"render") {
+        let opts_t = if args.len() == 2 { args[1] } else { Term::Nil };
+        let (use_ansi, append_reset, use_color) = match parse_render_options(heap, atoms, opts_t) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let list = match list_to_vec(heap, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let mut res: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < list.len() {
+            let item = list[i];
+            let is_vts = match item {
+                Term::Atom(_) => true,
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(_)) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            if is_vts {
+                match eval_vts_term(heap, atoms, item, use_ansi, use_color) {
+                    Ok(Some(bs)) => res.push(heap.alloc_binary(bs)),
+                    Ok(None) => {}
+                    Err(_) => return BifResult::Err(ATOM_BADARG),
+                }
+            } else {
+                res.push(item);
+            }
+            i += 1;
+        }
+        if use_ansi && append_reset {
+            res.push(heap.alloc_binary(copy_bytes(b"\x1b[0m")));
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(res.as_slice()));
+    }
+
+    // 7. format/1, format/2, format/3
+    if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"format") {
+        let data_t = if args.len() >= 2 { args[1] } else { Term::Nil };
+        let opts_t = if args.len() == 3 { args[2] } else { Term::Nil };
+        match format_io_ansi_bytes(heap, atoms, args[0], data_t, opts_t) {
+            Ok(bs) => return BifResult::Ok(heap.alloc_binary(bs)),
+            Err(e) => return BifResult::Err(e),
+        }
+    }
+
+    // 8. Parameterized VTS functions (1..4 args)
+    match eval_vts_bytes(heap, f, args) {
+        Ok(bs) => BifResult::Ok(heap.alloc_binary(bs)),
+        Err(true) => BifResult::Err(ATOM_BADARG),
+        Err(false) => BifResult::NotFound,
+    }
+}

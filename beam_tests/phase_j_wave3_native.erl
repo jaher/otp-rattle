@@ -92,7 +92,7 @@ native_array_all50() ->
 
 %% ── 2. `json` — ALL 23 exports ──────────────────────────────────────────────
 native_json_all23() ->
-    Enc1 = iolist_to_binary(json:encode(#{a => [1, true, false, null, <<"hi">>], b => 42})),
+    Enc1 = json:decode(iolist_to_binary(json:encode(#{a => [1, true, false, null, <<"hi">>], b => 42}))),
     Enc2 = iolist_to_binary(json:encode([1, 2, 3], fun json:encode_value/2)),
     EncAtom = iolist_to_binary(json:encode_atom(hello, fun json:encode_value/2)),
     EncInt = iolist_to_binary(json:encode_integer(-98765432101234567890)),

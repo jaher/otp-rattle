@@ -1,0 +1,1218 @@
+//! Phase J(8): Pure-Rattle Native Implementations of OTP 29.2:
+//! - `erl_features` (all 15 exports, verbatim to `lib/stdlib/src/erl_features.erl`)
+//! - `otp_internal` (all 3 exports, verbatim to `lib/stdlib/src/otp_internal.erl`)
+//! - `logger_filters` (all 4 kernel exports, verbatim to `lib/kernel/src/logger_filters.erl`)
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomId, AtomTable,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::etf::decode_etf;
+use crate::heap::{FunObj, Heap, HeapObj, Term};
+use crate::term::{format_term, map_find, map_put_sorted, push_bytes, term_eq_exact};
+
+fn bytes_to_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn push_spaces(out: &mut Vec<u8>, n: usize) {
+    let mut i: usize = 0;
+    while i < n { out.push(b' '); i += 1; }
+}
+
+fn push_u64_dec(mut n: u64, out: &mut Vec<u8>) {
+    if n == 0 { out.push(b'0'); return; }
+    let mut d: Vec<u8> = Vec::new();
+    while n > 0 { d.push(b'0' + ((n % 10) as u8)); n /= 10; }
+    let mut i = d.len();
+    while i > 0 { i -= 1; out.push(d[i]); }
+}
+
+// ── 1. `erl_features` (15 exports) ───────────────────────────────────────────
+
+fn is_valid_feature(name: &[u8]) -> bool {
+    bytes_eq(name, b"maybe_expr") || bytes_eq(name, b"compr_assign")
+}
+
+fn feature_keywords_slice(name: &[u8]) -> &'static [&'static [u8]] {
+    if bytes_eq(name, b"maybe_expr") {
+        &[b"maybe", b"else"]
+    } else {
+        &[]
+    }
+}
+
+fn alloc_feature_info(heap: &mut Heap, atoms: &mut AtomTable, name: &[u8]) -> Option<Term> {
+    if bytes_eq(name, b"maybe_expr") {
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let k_short = Term::Atom(atoms.intern(b"short"));
+        let v_short = bytes_to_charlist(heap, b"Value based error handling (EEP49)");
+        map_put_sorted(heap, atoms, &mut pairs, k_short, v_short);
+
+        let k_desc = Term::Atom(atoms.intern(b"description"));
+        let v_desc = bytes_to_charlist(
+            heap,
+            b"Implementation of the maybe expression proposed in EEP49 -- Value based error handling.",
+        );
+        map_put_sorted(heap, atoms, &mut pairs, k_desc, v_desc);
+
+        let k_st = Term::Atom(atoms.intern(b"status"));
+        let v_st = Term::Atom(atoms.intern(b"approved"));
+        map_put_sorted(heap, atoms, &mut pairs, k_st, v_st);
+
+        let k_exp = Term::Atom(atoms.intern(b"experimental"));
+        map_put_sorted(heap, atoms, &mut pairs, k_exp, Term::Small(25));
+
+        let k_app = Term::Atom(atoms.intern(b"approved"));
+        map_put_sorted(heap, atoms, &mut pairs, k_app, Term::Small(27));
+
+        let k_kw = Term::Atom(atoms.intern(b"keywords"));
+        let mut kws = Vec::new();
+        kws.push(Term::Atom(atoms.intern(b"maybe")));
+        kws.push(Term::Atom(atoms.intern(b"else")));
+        let v_kw = heap.alloc_list_from_slice(kws.as_slice());
+        map_put_sorted(heap, atoms, &mut pairs, k_kw, v_kw);
+
+        let k_ty = Term::Atom(atoms.intern(b"type"));
+        let v_ty = Term::Atom(atoms.intern(b"extension"));
+        map_put_sorted(heap, atoms, &mut pairs, k_ty, v_ty);
+
+        return Some(heap.alloc_map(pairs));
+    }
+    if bytes_eq(name, b"compr_assign") {
+        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let k_short = Term::Atom(atoms.intern(b"short"));
+        let v_short = bytes_to_charlist(heap, b"Assignment in comprehensions (EEP77)");
+        map_put_sorted(heap, atoms, &mut pairs, k_short, v_short);
+
+        let k_desc = Term::Atom(atoms.intern(b"description"));
+        let v_desc = bytes_to_charlist(
+            heap,
+            b"Implementation of '=' assignments in comprehensions proposed in EEP77.",
+        );
+        map_put_sorted(heap, atoms, &mut pairs, k_desc, v_desc);
+
+        let k_st = Term::Atom(atoms.intern(b"status"));
+        let v_st = Term::Atom(atoms.intern(b"experimental"));
+        map_put_sorted(heap, atoms, &mut pairs, k_st, v_st);
+
+        let k_exp = Term::Atom(atoms.intern(b"experimental"));
+        map_put_sorted(heap, atoms, &mut pairs, k_exp, Term::Small(29));
+
+        let k_kw = Term::Atom(atoms.intern(b"keywords"));
+        map_put_sorted(heap, atoms, &mut pairs, k_kw, Term::Nil);
+
+        let k_ty = Term::Atom(atoms.intern(b"type"));
+        let v_ty = Term::Atom(atoms.intern(b"extension"));
+        map_put_sorted(heap, atoms, &mut pairs, k_ty, v_ty);
+
+        return Some(heap.alloc_map(pairs));
+    }
+    None
+}
+
+fn nqtex_wrap(desc: &[u8], out: &mut Vec<u8>) {
+    // Verbatim to erl_features:nqTeX/1 (split on ' ', wrap when col + len > 72)
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i: usize = 0;
+    while i < desc.len() {
+        while i < desc.len() && desc[i] == b' ' { i += 1; }
+        if i >= desc.len() { break; }
+        let start = i;
+        while i < desc.len() && desc[i] != b' ' { i += 1; }
+        words.push((start, i));
+    }
+    let mut col: usize = 0;
+    let mut wi: usize = 0;
+    while wi < words.len() {
+        let (s, e) = words[wi];
+        let wlen = e - s;
+        if col + wlen > 72 {
+            out.push(b'\n');
+            push_bytes(out, &desc[s..e]);
+            col = wlen + 1;
+        } else {
+            if col > 0 { out.push(b' '); }
+            push_bytes(out, &desc[s..e]);
+            col += wlen + 1;
+        }
+        wi += 1;
+    }
+}
+
+fn extract_meta_features_from_beam_bytes(heap: &mut Heap, atoms: &mut AtomTable, data: &[u8]) -> Term {
+    if data.len() < 12 || !bytes_eq(&data[0..4], b"FOR1") || !bytes_eq(&data[8..12], b"BEAM") {
+        return Term::Atom(atoms.intern(b"not_found"));
+    }
+    let mut off: usize = 12;
+    while off + 8 <= data.len() {
+        let tag = &data[off..off + 4];
+        let clen = ((data[off + 4] as usize) << 24)
+            | ((data[off + 5] as usize) << 16)
+            | ((data[off + 6] as usize) << 8)
+            | (data[off + 7] as usize);
+        let body_start = off + 8;
+        if body_start + clen > data.len() { break; }
+        if bytes_eq(tag, b"Meta") {
+            let chunk = &data[body_start..body_start + clen];
+            if let Some(meta_t) = decode_etf(chunk, heap, atoms) {
+                if let Some(items) = list_to_vec(heap, meta_t) {
+                    let ef_atom = atoms.intern(b"enabled_features");
+                    let mut i: usize = 0;
+                    while i < items.len() {
+                        if let Term::Boxed(idx) = items[i] {
+                            if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                                if es.len() == 2 {
+                                    if let Term::Atom(ka) = es[0] {
+                                        if ka == ef_atom {
+                                            return es[1];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            return Term::Nil;
+        }
+        let padded = (clen + 3) & !3usize;
+        off = body_start + padded;
+    }
+    Term::Nil
+}
+
+fn build_kw_wrapper_fun(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    is_add: bool,
+    words_list: Term,
+    inner_fun: Term,
+) -> Term {
+    let mod_a = atoms.intern(b"erl_features");
+    let fn_a = if is_add {
+        atoms.intern(b"__kw_add")
+    } else {
+        atoms.intern(b"__kw_rem")
+    };
+    let mut env = Vec::new();
+    env.push(words_list);
+    env.push(inner_fun);
+    heap.alloc_fun(FunObj {
+        is_export: false,
+        mod_atom: mod_a,
+        fun_atom: fn_a,
+        fun_idx: usize::MAX,
+        arity: 1,
+        uniq: 0,
+        env,
+    })
+}
+
+fn feature_words_term(heap: &mut Heap, atoms: &mut AtomTable, feat_atom: AtomId) -> Term {
+    let fbytes = copy_bytes(atoms.get_bytes(feat_atom));
+    let kws = feature_keywords_slice(fbytes.as_slice());
+    let mut ts = Vec::new();
+    let mut i: usize = 0;
+    while i < kws.len() {
+        ts.push(Term::Atom(atoms.intern(kws[i])));
+        i += 1;
+    }
+    heap.alloc_list_from_slice(ts.as_slice())
+}
+
+fn push_unique_atom(vs: &mut Vec<AtomId>, a: AtomId) {
+    let mut i: usize = 0;
+    while i < vs.len() {
+        if vs[i] == a { return; }
+        i += 1;
+    }
+    vs.push(a);
+}
+
+fn remove_atom_all(vs: &mut Vec<AtomId>, a: AtomId) {
+    let mut i: usize = 0;
+    while i < vs.len() {
+        if vs[i] == a {
+            let _ = vs.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+pub fn dispatch_erl_features_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.is_empty() {
+        if bytes_eq(f, b"all") || bytes_eq(f, b"configurable") {
+            let mut v = Vec::new();
+            v.push(Term::Atom(atoms.intern(b"compr_assign")));
+            v.push(Term::Atom(atoms.intern(b"maybe_expr")));
+            return BifResult::Ok(heap.alloc_list_from_slice(v.as_slice()));
+        }
+        if bytes_eq(f, b"enabled") {
+            let mut v = Vec::new();
+            v.push(Term::Atom(atoms.intern(b"maybe_expr")));
+            return BifResult::Ok(heap.alloc_list_from_slice(v.as_slice()));
+        }
+        if bytes_eq(f, b"keywords") {
+            let mut v = Vec::new();
+            v.push(Term::Atom(atoms.intern(b"maybe")));
+            v.push(Term::Atom(atoms.intern(b"else")));
+            return BifResult::Ok(heap.alloc_list_from_slice(v.as_slice()));
+        }
+        return BifResult::NotFound;
+    }
+
+    if args.len() == 1 {
+        if bytes_eq(f, b"info") {
+            let a = match args[0] { Term::Atom(v) => v, _ => return BifResult::Err(atoms.intern(b"invalid_feature")) };
+            let nm = copy_bytes(atoms.get_bytes(a));
+            match alloc_feature_info(heap, atoms, nm.as_slice()) {
+                Some(m) => return BifResult::Ok(m),
+                None => return BifResult::Err(atoms.intern(b"invalid_feature")),
+            }
+        }
+        if bytes_eq(f, b"keywords") {
+            let a = match args[0] { Term::Atom(v) => v, _ => return BifResult::Err(atoms.intern(b"invalid_feature")) };
+            let nm = copy_bytes(atoms.get_bytes(a));
+            if !is_valid_feature(nm.as_slice()) {
+                return BifResult::Err(atoms.intern(b"invalid_feature"));
+            }
+            return BifResult::Ok(feature_words_term(heap, atoms, a));
+        }
+        if bytes_eq(f, b"short") {
+            let a = match args[0] { Term::Atom(v) => v, _ => return BifResult::Err(atoms.intern(b"invalid_feature")) };
+            let nm = copy_bytes(atoms.get_bytes(a));
+            let (short_s, status_s, rel): (&[u8], &[u8], u64) = if bytes_eq(nm.as_slice(), b"maybe_expr") {
+                (b"Value based error handling (EEP49)", b"approved", 27)
+            } else if bytes_eq(nm.as_slice(), b"compr_assign") {
+                (b"Assignment in comprehensions (EEP77)", b"experimental", 29)
+            } else {
+                return BifResult::Err(atoms.intern(b"invalid_feature"));
+            };
+            let mut out = Vec::new();
+            push_bytes(&mut out, short_s);
+            if short_s.len() < 40 { push_spaces(&mut out, 40 - short_s.len()); }
+            out.push(b' ');
+            push_bytes(&mut out, status_s);
+            if status_s.len() < 12 { push_spaces(&mut out, 12 - status_s.len()); }
+            push_bytes(&mut out, b" (");
+            push_u64_dec(rel, &mut out);
+            out.push(b')');
+            return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+        }
+        if bytes_eq(f, b"long") {
+            let a = match args[0] { Term::Atom(v) => v, _ => return BifResult::Err(atoms.intern(b"invalid_feature")) };
+            let nm = copy_bytes(atoms.get_bytes(a));
+            let mut out = Vec::new();
+            if bytes_eq(nm.as_slice(), b"maybe_expr") {
+                push_bytes(&mut out, b"maybe_expr - Value based error handling (EEP49)\n");
+                push_bytes(&mut out, b"  Type       extension\n");
+                push_bytes(&mut out, b"  Status     approved     (27)\n");
+                push_bytes(&mut out, b"             experimental (25)\n");
+                push_bytes(&mut out, b"  Keywords   ['maybe','else']\n\n");
+                nqtex_wrap(
+                    b"Implementation of the maybe expression proposed in EEP49 -- Value based error handling.",
+                    &mut out,
+                );
+                out.push(b'\n');
+                return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+            }
+            if bytes_eq(nm.as_slice(), b"compr_assign") {
+                push_bytes(&mut out, b"compr_assign - Assignment in comprehensions (EEP77)\n");
+                push_bytes(&mut out, b"  Type       extension\n");
+                push_bytes(&mut out, b"  Status     experimental (29)\n\n");
+                nqtex_wrap(
+                    b"Implementation of '=' assignments in comprehensions proposed in EEP77.",
+                    &mut out,
+                );
+                out.push(b'\n');
+                return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+            }
+            return BifResult::Err(atoms.intern(b"invalid_feature"));
+        }
+        if bytes_eq(f, b"used") {
+            match args[0] {
+                Term::Atom(_) => {
+                    // Loaded-module lookup handled in vm.rt; pure fallback is not_found
+                    return BifResult::Ok(Term::Atom(atoms.intern(b"not_found")));
+                }
+                _ => {
+                    let mut p = Vec::new();
+                    if !collect_iolist(heap, args[0], &mut p) {
+                        return BifResult::Err(atoms.intern(b"function_clause"));
+                    }
+                    let path_s = match String::from_utf8(p) {
+                        Ok(s) => s,
+                        Err(_) => return BifResult::Ok(Term::Atom(atoms.intern(b"not_found"))),
+                    };
+                    match fs::read(path_s) {
+                        Ok(bs) => return BifResult::Ok(extract_meta_features_from_beam_bytes(heap, atoms, bs.as_slice())),
+                        Err(_) => return BifResult::Ok(Term::Atom(atoms.intern(b"not_found"))),
+                    }
+                }
+            }
+        }
+        if bytes_eq(f, b"format_error") {
+            let (err_atom, ftrs_t) = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                        Term::Atom(a) => (a, es[1]),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let ftrs = match list_to_vec(heap, ftrs_t) {
+                Some(v) if !v.is_empty() => v,
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut names_buf = Vec::new();
+            let n = ftrs.len();
+            let mut i: usize = 0;
+            while i < n {
+                if i > 0 {
+                    if i + 1 == n { push_bytes(&mut names_buf, b" and "); }
+                    else { push_bytes(&mut names_buf, b", "); }
+                }
+                names_buf.push(b'\'');
+                format_term(heap, atoms, ftrs[i], &mut names_buf);
+                names_buf.push(b'\'');
+                i += 1;
+            }
+            let eb = copy_bytes(atoms.get_bytes(err_atom));
+            let mut out = Vec::new();
+            if bytes_eq(eb.as_slice(), b"invalid_features") {
+                if n == 1 {
+                    push_bytes(&mut out, b"the feature ");
+                    push_bytes(&mut out, names_buf.as_slice());
+                    push_bytes(&mut out, b" does not exist.");
+                } else {
+                    push_bytes(&mut out, b"the features ");
+                    push_bytes(&mut out, names_buf.as_slice());
+                    push_bytes(&mut out, b" do not exist.");
+                }
+            } else if bytes_eq(eb.as_slice(), b"not_configurable") {
+                if n == 1 {
+                    push_bytes(&mut out, b"the feature ");
+                    push_bytes(&mut out, names_buf.as_slice());
+                    push_bytes(&mut out, b" is not configurable.");
+                } else {
+                    push_bytes(&mut out, b"the features ");
+                    push_bytes(&mut out, names_buf.as_slice());
+                    push_bytes(&mut out, b" are not configurable.");
+                }
+            } else if bytes_eq(eb.as_slice(), b"incorrect_features") {
+                push_bytes(&mut out, b"the features ");
+                push_bytes(&mut out, names_buf.as_slice());
+                push_bytes(&mut out, b" do not exist or are not configurable.");
+            } else {
+                return BifResult::Err(ATOM_BADARG);
+            }
+            return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+        }
+    }
+
+    if args.len() == 2 {
+        if bytes_eq(f, b"format_error") {
+            let reason = args[0];
+            let st_list = match list_to_vec(heap, args[1]) {
+                Some(v) if !v.is_empty() => v,
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let info_t = match st_list[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 4 => es[3],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut cause_pairs: Vec<(Term, Term)> = Vec::new();
+            let ei_atom = atoms.intern(b"error_info");
+            let cause_atom = atoms.intern(b"cause");
+            if let Some(info_items) = list_to_vec(heap, info_t) {
+                let mut i: usize = 0;
+                while i < info_items.len() {
+                    if let Term::Boxed(idx) = info_items[i] {
+                        if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                            if es.len() == 2 {
+                                if let Term::Atom(ka) = es[0] {
+                                    if ka == ei_atom {
+                                        if let Term::Boxed(mi) = es[1] {
+                                            if let Some(HeapObj::Map(mp)) = heap.get(mi) {
+                                                if let Some(cm) = map_find(heap, atoms, mp.as_slice(), Term::Atom(cause_atom)) {
+                                                    if let Term::Boxed(cmi) = cm {
+                                                        if let Some(HeapObj::Map(cp)) = heap.get(cmi) {
+                                                            let mut j: usize = 0;
+                                                            while j < cp.len() { cause_pairs.push(cp[j]); j += 1; }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            let mut rbuf = Vec::new();
+            push_bytes(&mut rbuf, b"erl_features: ");
+            format_term(heap, atoms, reason, &mut rbuf);
+            let r_val = bytes_to_charlist(heap, rbuf.as_slice());
+            let r_key = Term::Atom(atoms.intern(b"reason"));
+            map_put_sorted(heap, atoms, &mut cause_pairs, r_key, r_val);
+            return BifResult::Ok(heap.alloc_map(cause_pairs));
+        }
+
+        if bytes_eq(f, b"init_parse_state") || bytes_eq(f, b"keyword_fun") {
+            let opts = match list_to_vec(heap, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut kw_fun = args[1];
+            let a_feature = atoms.intern(b"feature");
+            let a_enable = atoms.intern(b"enable");
+            let a_disable = atoms.intern(b"disable");
+            let a_all = atoms.intern(b"all");
+            let a_maybe = atoms.intern(b"maybe_expr");
+            let a_compr = atoms.intern(b"compr_assign");
+
+            let mut add_f: Vec<AtomId> = Vec::new();
+            add_f.push(a_maybe); // approved() default
+            let mut del_f: Vec<AtomId> = Vec::new();
+            let mut raw_f: Vec<AtomId> = Vec::new();
+
+            let mut i: usize = 0;
+            while i < opts.len() {
+                if let Term::Boxed(idx) = opts[i] {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 3 {
+                            if let (Term::Atom(t0), Term::Atom(feat), Term::Atom(act)) = (es[0], es[1], es[2]) {
+                                if t0 == a_feature && (act == a_enable || act == a_disable) {
+                                    if feat == a_all {
+                                        if act == a_enable {
+                                            push_unique_atom(&mut add_f, a_compr);
+                                            push_unique_atom(&mut add_f, a_maybe);
+                                            del_f.clear();
+                                        } else {
+                                            add_f.clear();
+                                            remove_atom_all(&mut del_f, a_compr);
+                                            remove_atom_all(&mut del_f, a_maybe);
+                                        }
+                                    } else if act == a_enable {
+                                        push_unique_atom(&mut add_f, feat);
+                                        remove_atom_all(&mut del_f, feat);
+                                        raw_f.push(feat);
+                                    } else {
+                                        remove_atom_all(&mut add_f, feat);
+                                        push_unique_atom(&mut del_f, feat);
+                                        raw_f.push(feat);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            // Validate raw_f
+            let mut invalid: Vec<Term> = Vec::new();
+            let mut ri: usize = 0;
+            while ri < raw_f.len() {
+                let fb = copy_bytes(atoms.get_bytes(raw_f[ri]));
+                if !is_valid_feature(fb.as_slice()) {
+                    invalid.push(Term::Atom(raw_f[ri]));
+                }
+                ri += 1;
+            }
+            if !invalid.is_empty() {
+                let inv_l = heap.alloc_list_from_slice(invalid.as_slice());
+                let mut inner = Vec::new();
+                inner.push(Term::Atom(atoms.intern(b"invalid_features")));
+                inner.push(inv_l);
+                let inner_t = heap.alloc_tuple(inner);
+                let mut mid = Vec::new();
+                mid.push(Term::Atom(atoms.intern(b"erl_features")));
+                mid.push(inner_t);
+                let mid_t = heap.alloc_tuple(mid);
+                let mut err = Vec::new();
+                err.push(Term::Atom(ATOM_ERROR));
+                err.push(mid_t);
+                return BifResult::Ok(heap.alloc_tuple(err));
+            }
+
+            // Fold add_f then del_f into kw_fun closures
+            let mut ai: usize = 0;
+            while ai < add_f.len() {
+                let wt = feature_words_term(heap, atoms, add_f[ai]);
+                kw_fun = build_kw_wrapper_fun(heap, atoms, true, wt, kw_fun);
+                ai += 1;
+            }
+            let mut di: usize = 0;
+            while di < del_f.len() {
+                let wt = feature_words_term(heap, atoms, del_f[di]);
+                kw_fun = build_kw_wrapper_fun(heap, atoms, false, wt, kw_fun);
+                di += 1;
+            }
+
+            // Final features = add_f -- del_f
+            let mut final_f: Vec<Term> = Vec::new();
+            let mut fi: usize = 0;
+            while fi < add_f.len() {
+                let a = add_f[fi];
+                let mut deleted = false;
+                let mut k: usize = 0;
+                while k < del_f.len() { if del_f[k] == a { deleted = true; break; } k += 1; }
+                if !deleted { final_f.push(Term::Atom(a)); }
+                fi += 1;
+            }
+            let f_list = heap.alloc_list_from_slice(final_f.as_slice());
+            let mut pair = Vec::new();
+            pair.push(f_list);
+            pair.push(kw_fun);
+            let pair_t = heap.alloc_tuple(pair);
+            let mut ok = Vec::new();
+            ok.push(Term::Atom(ATOM_OK));
+            ok.push(pair_t);
+            return BifResult::Ok(heap.alloc_tuple(ok));
+        }
+    }
+
+    if args.len() == 4 && (bytes_eq(f, b"update_parse_state") || bytes_eq(f, b"keyword_fun")) {
+        let ind_a = match args[0] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let feat_a = match args[1] { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        let ftrs_vec = match list_to_vec(heap, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let kw_fun = args[3];
+
+        let fb = copy_bytes(atoms.get_bytes(feat_a));
+        if !is_valid_feature(fb.as_slice()) {
+            let mut fl = Vec::new(); fl.push(Term::Atom(feat_a));
+            let fl_t = heap.alloc_list_from_slice(fl.as_slice());
+            let mut inner = Vec::new();
+            inner.push(Term::Atom(atoms.intern(b"invalid_features")));
+            inner.push(fl_t);
+            let inner_t = heap.alloc_tuple(inner);
+            let mut mid = Vec::new();
+            mid.push(Term::Atom(atoms.intern(b"erl_features")));
+            mid.push(inner_t);
+            let mid_t = heap.alloc_tuple(mid);
+            let mut err = Vec::new();
+            err.push(Term::Atom(ATOM_ERROR));
+            err.push(mid_t);
+            return BifResult::Ok(heap.alloc_tuple(err));
+        }
+
+        let ind_b = copy_bytes(atoms.get_bytes(ind_a));
+        let wt = feature_words_term(heap, atoms, feat_a);
+        if bytes_eq(ind_b.as_slice(), b"enable") {
+            let mut has = false;
+            let mut i: usize = 0;
+            while i < ftrs_vec.len() {
+                if let Term::Atom(fa) = ftrs_vec[i] { if fa == feat_a { has = true; break; } }
+                i += 1;
+            }
+            let new_ftrs = if has {
+                args[2]
+            } else {
+                heap.alloc_cons(Term::Atom(feat_a), args[2])
+            };
+            let new_fun = build_kw_wrapper_fun(heap, atoms, true, wt, kw_fun);
+            let mut pair = Vec::new();
+            pair.push(new_ftrs); pair.push(new_fun);
+            let pair_t = heap.alloc_tuple(pair);
+            let mut ok = Vec::new();
+            ok.push(Term::Atom(ATOM_OK)); ok.push(pair_t);
+            return BifResult::Ok(heap.alloc_tuple(ok));
+        }
+        if bytes_eq(ind_b.as_slice(), b"disable") {
+            let mut new_vec = Vec::new();
+            let mut removed = false;
+            let mut i: usize = 0;
+            while i < ftrs_vec.len() {
+                if !removed {
+                    if let Term::Atom(fa) = ftrs_vec[i] {
+                        if fa == feat_a { removed = true; i += 1; continue; }
+                    }
+                }
+                new_vec.push(ftrs_vec[i]);
+                i += 1;
+            }
+            let new_ftrs = heap.alloc_list_from_slice(new_vec.as_slice());
+            let new_fun = build_kw_wrapper_fun(heap, atoms, false, wt, kw_fun);
+            let mut pair = Vec::new();
+            pair.push(new_ftrs); pair.push(new_fun);
+            let pair_t = heap.alloc_tuple(pair);
+            let mut ok = Vec::new();
+            ok.push(Term::Atom(ATOM_OK)); ok.push(pair_t);
+            return BifResult::Ok(heap.alloc_tuple(ok));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+
+    BifResult::NotFound
+}
+
+// ── 2. `otp_internal` (3 exports, verbatim OTP 29.2 tables) ──────────────────
+
+fn mk_tag_msg(heap: &mut Heap, atoms: &mut AtomTable, tag: &[u8], msg: &[u8]) -> BifResult {
+    let mut tup = Vec::new();
+    tup.push(Term::Atom(atoms.intern(tag)));
+    tup.push(bytes_to_charlist(heap, msg));
+    BifResult::Ok(heap.alloc_tuple(tup))
+}
+
+fn mk_tag_msg_rel(heap: &mut Heap, atoms: &mut AtomTable, tag: &[u8], msg: &[u8], rel: &[u8]) -> BifResult {
+    let mut tup = Vec::new();
+    tup.push(Term::Atom(atoms.intern(tag)));
+    tup.push(bytes_to_charlist(heap, msg));
+    tup.push(bytes_to_charlist(heap, rel));
+    BifResult::Ok(heap.alloc_tuple(tup))
+}
+
+fn mk_unsafe_atom(heap: &mut Heap, atoms: &mut AtomTable, kind: &[u8]) -> BifResult {
+    let mut tup = Vec::new();
+    tup.push(Term::Atom(atoms.intern(b"unsafe")));
+    tup.push(Term::Atom(atoms.intern(kind)));
+    BifResult::Ok(heap.alloc_tuple(tup))
+}
+
+pub fn dispatch_otp_internal(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 3 { return BifResult::NotFound; }
+
+    let m_opt = match args[0] { Term::Atom(a) => Some(copy_bytes(atoms.get_bytes(a))), _ => None };
+    let fn_opt = match args[1] { Term::Atom(a) => Some(copy_bytes(atoms.get_bytes(a))), _ => None };
+    let ar_opt = match args[2] { Term::Small(n) => Some(n), _ => None };
+
+    if bytes_eq(f, b"obsolete") {
+        let m = match &m_opt { Some(v) => v.as_slice(), None => return BifResult::Ok(Term::Atom(atoms.intern(b"no"))) };
+        if let (Some(fv), Some(a)) = (&fn_opt, ar_opt) {
+            let fv = fv.as_slice();
+            if bytes_eq(m, b"auth") {
+                if bytes_eq(fv, b"cookie") && a == 0 { return mk_tag_msg(heap, atoms, b"deprecated", b"use erlang:get_cookie/0 instead"); }
+                if bytes_eq(fv, b"cookie") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use erlang:set_cookie/2 instead"); }
+                if bytes_eq(fv, b"is_auth") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use net_adm:ping/1 instead"); }
+            }
+            if bytes_eq(m, b"calendar") && bytes_eq(fv, b"local_time_to_universal_time") && a == 1 {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"use calendar:local_time_to_universal_time_dst/1 instead");
+            }
+            if bytes_eq(m, b"code") {
+                if bytes_eq(fv, b"lib_dir") && a == 2 { return mk_tag_msg(heap, atoms, b"deprecated", b"this functionality will be removed in a future release"); }
+                if bytes_eq(fv, b"is_module_native") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"HiPE has been removed"); }
+                if bytes_eq(fv, b"rehash") && a == 0 { return mk_tag_msg(heap, atoms, b"removed", b"the code path cache feature has been removed"); }
+            }
+            if bytes_eq(m, b"crypto") {
+                if bytes_eq(fv, b"enable_fips_mode") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use config parameter fips_mode"); }
+                if bytes_eq(fv, b"rand_uniform") && a == 2 { return mk_tag_msg(heap, atoms, b"deprecated", b"use strong_rand_range/1 instead"); }
+                if bytes_eq(fv, b"start") && a == 0 { return mk_tag_msg(heap, atoms, b"deprecated", b"use application:start(crypto) instead"); }
+                if bytes_eq(fv, b"stop") && a == 0 { return mk_tag_msg(heap, atoms, b"deprecated", b"use application:stop(crypto) instead"); }
+                if (bytes_eq(fv, b"block_decrypt") || bytes_eq(fv, b"block_encrypt")) && a == 3 {
+                    return mk_tag_msg(heap, atoms, b"removed", b"use crypto:crypto_one_time/4 or crypto:crypto_init/3 + crypto:crypto_update/2 + crypto:crypto_final/1 instead");
+                }
+                if (bytes_eq(fv, b"block_decrypt") || bytes_eq(fv, b"block_encrypt")) && a == 4 {
+                    return mk_tag_msg(heap, atoms, b"removed", b"use crypto:crypto_one_time/5, crypto:crypto_one_time_aead/6,7 or crypto:crypto_init + crypto:crypto_update + crypto:crypto_final instead");
+                }
+                if (bytes_eq(fv, b"cmac") || bytes_eq(fv, b"hmac")) && a == 3 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:mac/4 instead"); }
+                if (bytes_eq(fv, b"cmac") || bytes_eq(fv, b"hmac")) && a == 4 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:macN/5 instead"); }
+                if bytes_eq(fv, b"crypto_dyn_iv_init") && a == 3 { return mk_tag_msg(heap, atoms, b"removed", b"not supported, use crypto:crypto_init/4"); }
+                if bytes_eq(fv, b"crypto_dyn_iv_update") && a == 3 { return mk_tag_msg(heap, atoms, b"removed", b"not supported, use crypto:crypto_update/2"); }
+                if bytes_eq(fv, b"hmac_final") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:mac_final/1 instead"); }
+                if bytes_eq(fv, b"hmac_final_n") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:mac_finalN/2 instead"); }
+                if bytes_eq(fv, b"hmac_init") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:mac_init/3 instead"); }
+                if bytes_eq(fv, b"hmac_update") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:mac_update/2 instead"); }
+                if bytes_eq(fv, b"poly1305") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:mac/3 instead"); }
+                if (bytes_eq(fv, b"stream_decrypt") || bytes_eq(fv, b"stream_encrypt")) && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:crypto_update/2 instead"); }
+                if (bytes_eq(fv, b"private_decrypt") || bytes_eq(fv, b"private_encrypt") || bytes_eq(fv, b"public_decrypt") || bytes_eq(fv, b"public_encrypt")) && a == 4 {
+                    return mk_unsafe_atom(heap, atoms, b"possibly");
+                }
+            }
+            if bytes_eq(m, b"dbg") && bytes_eq(fv, b"stop_clear") && a == 0 {
+                return mk_tag_msg_rel(heap, atoms, b"deprecated", b"use dbg:stop/0 instead", b"OTP 27");
+            }
+            if bytes_eq(m, b"disk_log") {
+                if bytes_eq(fv, b"inc_wrap_file") && a == 1 { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"use disk_log:next_file/1 instead", b"OTP 28"); }
+                if bytes_eq(fv, b"accessible_logs") && a == 0 { return mk_tag_msg(heap, atoms, b"removed", b"use disk_log:all/0 instead"); }
+                if bytes_eq(fv, b"lclose") && (a == 1 || a == 2) { return mk_tag_msg(heap, atoms, b"removed", b"use disk_log:close/1 instead"); }
+            }
+            if bytes_eq(m, b"erlang") {
+                if bytes_eq(fv, b"now") && a == 0 { return mk_tag_msg(heap, atoms, b"deprecated", b"see the \"Time and Time Correction in Erlang\" chapter of the ERTS User's Guide for more information"); }
+                if bytes_eq(fv, b"phash") && a == 2 { return mk_tag_msg(heap, atoms, b"deprecated", b"use erlang:phash2/2 instead"); }
+                if bytes_eq(fv, b"get_stacktrace") && a == 0 { return mk_tag_msg(heap, atoms, b"removed", b"use the new try/catch syntax for retrieving the stack backtrace"); }
+                if bytes_eq(fv, b"hash") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:phash2/2 instead"); }
+                if bytes_eq(fv, b"list_to_atom") && a == 1 { return mk_unsafe_atom(heap, atoms, b"possibly"); }
+            }
+            if bytes_eq(m, b"http_uri") {
+                if bytes_eq(fv, b"decode") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use uri_string:unquote function instead"); }
+                if bytes_eq(fv, b"encode") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use uri_string:quote function instead"); }
+                if bytes_eq(fv, b"parse") && (a == 1 || a == 2) { return mk_tag_msg(heap, atoms, b"removed", b"use uri_string functions instead"); }
+                if bytes_eq(fv, b"scheme_defaults") && a == 0 { return mk_tag_msg(heap, atoms, b"removed", b"use uri_string functions instead"); }
+            }
+            if bytes_eq(m, b"httpd") && bytes_eq(fv, b"parse_query") && a == 1 {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"use uri_string:dissect_query/1 instead");
+            }
+            if bytes_eq(m, b"lists") && bytes_eq(fv, b"zf") && a == 2 {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"use filtermap/2 instead");
+            }
+            if bytes_eq(m, b"net") {
+                if bytes_eq(fv, b"broadcast") && a == 3 { return mk_tag_msg(heap, atoms, b"deprecated", b"use rpc:eval_everywhere/3 instead"); }
+                if bytes_eq(fv, b"call") && a == 4 { return mk_tag_msg(heap, atoms, b"deprecated", b"use rpc:call/4 instead"); }
+                if bytes_eq(fv, b"cast") && a == 4 { return mk_tag_msg(heap, atoms, b"deprecated", b"use rpc:cast/4 instead"); }
+                if bytes_eq(fv, b"ping") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use net_adm:ping/1 instead"); }
+                if bytes_eq(fv, b"sleep") && a == 1 { return mk_tag_msg(heap, atoms, b"deprecated", b"use 'receive after T -> ok end' instead"); }
+                if bytes_eq(fv, b"relay") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use fun Relay(Pid) -> receive X -> Pid ! X end, Relay(Pid) instead"); }
+            }
+            if bytes_eq(m, b"queue") && bytes_eq(fv, b"lait") && a == 1 {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"use queue:liat/1 instead");
+            }
+            if bytes_eq(m, b"ssl") {
+                if bytes_eq(fv, b"prf") && a == 5 { return mk_tag_msg(heap, atoms, b"deprecated", b"Use export_key_materials/4 instead. Note that in OTP 28 the 'testing' way of calling this function will no longer be supported."); }
+                if bytes_eq(fv, b"cipher_suites") && (a == 0 || a == 1) { return mk_tag_msg(heap, atoms, b"removed", b"use ssl:cipher_suites/2,3 instead"); }
+                if bytes_eq(fv, b"connection_info") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use ssl:connection_information/1,2 instead"); }
+                if bytes_eq(fv, b"negotiated_next_protocol") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use ssl:negotiated_protocol/1 instead"); }
+            }
+            if bytes_eq(m, b"sys") && bytes_eq(fv, b"get_debug") && a == 3 {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"incorrectly documented and only for internal use. Can often be replaced with sys:get_log/1");
+            }
+            if bytes_eq(m, b"wxCalendarCtrl") && bytes_eq(fv, b"enableYearChange") && (a == 1 || a == 2) {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"not available in wxWidgets-2.9 and later");
+            }
+            if bytes_eq(m, b"core_lib") {
+                if bytes_eq(fv, b"get_anno") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use cerl:get_ann/1 instead"); }
+                if bytes_eq(fv, b"is_literal") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use cerl:is_literal/1 instead"); }
+                if bytes_eq(fv, b"is_literal_list") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use cerl:is_literal_list/1 instead"); }
+                if bytes_eq(fv, b"literal_value") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use cerl:concrete/1 instead"); }
+                if bytes_eq(fv, b"set_anno") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use cerl:set_ann/2 instead"); }
+            }
+            if bytes_eq(m, b"erl_lint") && bytes_eq(fv, b"modify_line") && a == 2 {
+                return mk_tag_msg(heap, atoms, b"removed", b"use erl_parse:map_anno/2 instead");
+            }
+            if bytes_eq(m, b"erl_parse") {
+                if bytes_eq(fv, b"get_attribute") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"erl_anno:{column,line,location,text}/1 instead"); }
+                if bytes_eq(fv, b"get_attributes") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"erl_anno:{column,line,location,text}/1 instead"); }
+                if bytes_eq(fv, b"set_line") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use erl_anno:set_line/2"); }
+            }
+            if bytes_eq(m, b"erl_scan") && bytes_eq(fv, b"set_attribute") && a == 3 {
+                return mk_tag_msg(heap, atoms, b"removed", b"use erl_anno:set_line/2 instead");
+            }
+            if bytes_eq(m, b"file") && bytes_eq(fv, b"pid2name") && a == 1 {
+                return mk_tag_msg(heap, atoms, b"removed", b"this functionality is no longer supported");
+            }
+            if bytes_eq(m, b"filename") && bytes_eq(fv, b"safe_relative_path") && a == 1 {
+                return mk_tag_msg(heap, atoms, b"removed", b"use filelib:safe_relative_path/2 instead");
+            }
+            if bytes_eq(m, b"ftp") {
+                if bytes_eq(fv, b"start_service") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use ftp:open/2 instead"); }
+                if bytes_eq(fv, b"stop_service") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use ftp:close/1 instead"); }
+            }
+            if bytes_eq(m, b"httpd_conf") {
+                if bytes_eq(fv, b"check_enum") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use lists:member/2 instead"); }
+                if bytes_eq(fv, b"clean") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use string:strip/1 instead or possibly the re module"); }
+                if bytes_eq(fv, b"custom_clean") && a == 3 { return mk_tag_msg(heap, atoms, b"removed", b"use string:strip/1 instead or possibly the re module"); }
+                if bytes_eq(fv, b"is_directory") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use filelib:is_dir/1 instead"); }
+                if bytes_eq(fv, b"is_file") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use filelib:is_file/1 instead"); }
+                if bytes_eq(fv, b"make_integer") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:list_to_integer/1 instead"); }
+            }
+            if bytes_eq(m, b"httpd_util") {
+                if bytes_eq(fv, b"decode_hex") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use uri_string:unquote function instead"); }
+                if bytes_eq(fv, b"encode_hex") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use uri_string:quote function instead"); }
+                if bytes_eq(fv, b"flatlength") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:iolist_size/1 instead"); }
+                if bytes_eq(fv, b"hexlist_to_integer") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:list_to_integer/2 with base 16 instead"); }
+                if bytes_eq(fv, b"integer_to_hexlist") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:integer_to_list/2 with base 16 instead"); }
+                if bytes_eq(fv, b"strip") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use string:trim/1 instead"); }
+                if bytes_eq(fv, b"suffix") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use filename:extension/1 and string:trim/2 instead"); }
+            }
+            if bytes_eq(m, b"public_key") {
+                if bytes_eq(fv, b"ssh_decode") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use ssh_file:decode/2 instead"); }
+                if bytes_eq(fv, b"ssh_encode") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use ssh_file:encode/2 instead"); }
+                if bytes_eq(fv, b"ssh_hostkey_fingerprint") && (a == 1 || a == 2) { return mk_tag_msg(heap, atoms, b"removed", b"use ssh:hostkey_fingerprint/1 instead"); }
+                if (bytes_eq(fv, b"decrypt_private") || bytes_eq(fv, b"decrypt_public") || bytes_eq(fv, b"encrypt_private") || bytes_eq(fv, b"encrypt_public")) && a == 2 {
+                    return mk_unsafe_atom(heap, atoms, b"undefined");
+                }
+                if (bytes_eq(fv, b"decrypt_private") || bytes_eq(fv, b"decrypt_public") || bytes_eq(fv, b"encrypt_private") || bytes_eq(fv, b"encrypt_public")) && a == 3 {
+                    return mk_unsafe_atom(heap, atoms, b"possibly");
+                }
+            }
+            if bytes_eq(m, b"rpc") && bytes_eq(fv, b"safe_multi_server_call") && (a == 2 || a == 3) {
+                return mk_tag_msg(heap, atoms, b"removed", b"use rpc:multi_server_call/2 instead");
+            }
+            if bytes_eq(m, b"zlib") {
+                if bytes_eq(fv, b"adler32") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:adler32/1 instead"); }
+                if bytes_eq(fv, b"adler32") && a == 3 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:adler32/2 instead"); }
+                if bytes_eq(fv, b"adler32_combine") && a == 4 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:adler_combine/3 instead"); }
+                if bytes_eq(fv, b"crc32") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:crc32/1 on the uncompressed data instead"); }
+                if bytes_eq(fv, b"crc32") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:crc32/1 instead"); }
+                if bytes_eq(fv, b"crc32") && a == 3 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:crc32/2 instead"); }
+                if bytes_eq(fv, b"crc32_combine") && a == 4 { return mk_tag_msg(heap, atoms, b"removed", b"use erlang:crc32_combine/3 instead"); }
+                if bytes_eq(fv, b"getBufSize") && a == 1 { return mk_tag_msg(heap, atoms, b"removed", b"this function has been removed"); }
+                if bytes_eq(fv, b"inflateChunk") && (a == 1 || a == 2) { return mk_tag_msg(heap, atoms, b"removed", b"use zlib:safeInflate/2 instead"); }
+                if bytes_eq(fv, b"setBufSize") && a == 2 { return mk_tag_msg(heap, atoms, b"removed", b"this function has been removed"); }
+            }
+            if bytes_eq(m, b"xmerl_sax_parser") && (bytes_eq(fv, b"file") || bytes_eq(fv, b"stream")) && a == 2 {
+                return mk_unsafe_atom(heap, atoms, b"possibly");
+            }
+        }
+        // Wildcard arity clauses
+        if let Some(fv) = &fn_opt {
+            let fv = fv.as_slice();
+            if bytes_eq(m, b"auth") && bytes_eq(fv, b"node_cookie") { return mk_tag_msg(heap, atoms, b"deprecated", b"use erlang:set_cookie/2 and net_adm:ping/1 instead"); }
+            if bytes_eq(m, b"asn1ct") && bytes_eq(fv, b"decode") { return mk_tag_msg(heap, atoms, b"removed", b"use Mod:decode/2 instead"); }
+            if bytes_eq(m, b"asn1ct") && bytes_eq(fv, b"encode") { return mk_tag_msg(heap, atoms, b"removed", b"use Mod:encode/2 instead"); }
+            if bytes_eq(m, b"crypto") && bytes_eq(fv, b"next_iv") { return mk_tag_msg(heap, atoms, b"removed", b"see the 'New and Old API' chapter of the CRYPTO User's guide"); }
+            if bytes_eq(m, b"crypto") && bytes_eq(fv, b"stream_init") { return mk_tag_msg(heap, atoms, b"removed", b"use crypto:crypto_init/3 + crypto:crypto_update/2 + crypto:crypto_final/1 or crypto:crypto_one_time/4 instead"); }
+            if bytes_eq(m, b"erl_scan") && bytes_eq(fv, b"attributes_info") { return mk_tag_msg(heap, atoms, b"removed", b"use erl_anno:{column,line,location,text}/1 instead"); }
+            if bytes_eq(m, b"erl_scan") && bytes_eq(fv, b"token_info") { return mk_tag_msg(heap, atoms, b"removed", b"use erl_scan:{category,column,line,location,symbol,text}/1 instead"); }
+            if bytes_eq(m, b"filename") && bytes_eq(fv, b"find_src") { return mk_tag_msg(heap, atoms, b"removed", b"use filelib:find_source/1,3 instead"); }
+            if bytes_eq(m, b"mnesia_registry") && bytes_eq(fv, b"create_table") { return mk_tag_msg(heap, atoms, b"removed", b"use mnesia:create_table/2 instead"); }
+            if bytes_eq(m, b"ssl") && bytes_eq(fv, b"ssl_accept") { return mk_tag_msg(heap, atoms, b"removed", b"use ssl:handshake/1,2,3 instead"); }
+            if bytes_eq(m, b"erlang") && (bytes_eq(fv, b"binary_to_atom") || bytes_eq(fv, b"binary_to_term")) { return mk_unsafe_atom(heap, atoms, b"possibly"); }
+            if bytes_eq(m, b"file") && (bytes_eq(fv, b"consult") || bytes_eq(fv, b"path_consult")) { return mk_unsafe_atom(heap, atoms, b"possibly"); }
+            if bytes_eq(m, b"os") && bytes_eq(fv, b"cmd") { return mk_unsafe_atom(heap, atoms, b"possibly"); }
+            if bytes_eq(m, b"socket") && bytes_eq(fv, b"open") { return mk_unsafe_atom(heap, atoms, b"possibly"); }
+        }
+        // Whole-module wildcard clauses
+        if bytes_eq(m, b"ct_ftp") { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"Legacy protocol support will be dropped in OTP-30", b"OTP 30"); }
+        if bytes_eq(m, b"ct_slave") { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"use ?CT_PEER(), or the 'peer' module instead", b"OTP 31"); }
+        if bytes_eq(m, b"ftp") { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"Legacy protocol support will be dropped in OTP-30, use more modern approach for file transfer as for instance SFTP (SSH File Transfer Protocol).", b"OTP 30"); }
+        if bytes_eq(m, b"gen_fsm") { return mk_tag_msg(heap, atoms, b"deprecated", b"use the 'gen_statem' module instead"); }
+        if bytes_eq(m, b"mod_actions") || bytes_eq(m, b"mod_cgi") { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"use 'mod_esi' for dynamic page generation", b"OTP 30"); }
+        if bytes_eq(m, b"odbc") { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"Legacy protocol support will be dropped in OTP-30, does not really provide backend transparency and known usage is low.", b"OTP 30"); }
+        if bytes_eq(m, b"random") { return mk_tag_msg(heap, atoms, b"deprecated", b"use the 'rand' module instead"); }
+        if bytes_eq(m, b"slave") { return mk_tag_msg_rel(heap, atoms, b"deprecated", b"use the 'peer' module instead", b"OTP 31"); }
+        if bytes_eq(m, b"erts_alloc_config") { return mk_tag_msg(heap, atoms, b"removed", b"this module has as of OTP 26.0 been removed"); }
+        if bytes_eq(m, b"os_mon_mib") { return mk_tag_msg(heap, atoms, b"removed", b"this module was removed in OTP 22.0"); }
+        if bytes_eq(m, b"pg2") { return mk_tag_msg(heap, atoms, b"removed", b"this module was removed in OTP 24. Use 'pg' instead"); }
+        if bytes_eq(m, b"http_uri") { return mk_tag_msg(heap, atoms, b"unsafe", b"use uri_string instead"); }
+        if bytes_eq(m, b"xmerl_scan") { return mk_unsafe_atom(heap, atoms, b"possibly"); }
+        return BifResult::Ok(Term::Atom(atoms.intern(b"no")));
+    }
+
+    if bytes_eq(f, b"obsolete_type") {
+        if let (Some(mv), Some(fv), Some(0)) = (&m_opt, &fn_opt, ar_opt) {
+            let m = mv.as_slice();
+            let fv = fv.as_slice();
+            if bytes_eq(m, b"ssl") && bytes_eq(fv, b"prf_random") {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"Only used in deprecated function prf/5 and will no longer be needed.");
+            }
+            if bytes_eq(m, b"crypto") {
+                if bytes_eq(fv, b"hmac_state") || bytes_eq(fv, b"stream_state") {
+                    return mk_tag_msg(heap, atoms, b"removed", b"see the 'New and Old API' chapter of the CRYPTO User's guide");
+                }
+                if bytes_eq(fv, b"retired_cbc_cipher_aliases") { return mk_tag_msg(heap, atoms, b"removed", b"Use aes_*_cbc or des_ede3_cbc"); }
+                if bytes_eq(fv, b"retired_cfb_cipher_aliases") { return mk_tag_msg(heap, atoms, b"removed", b"Use aes_*_cfb8, aes_*_cfb128 or des_ede3_cfb"); }
+                if bytes_eq(fv, b"retired_ctr_cipher_aliases") { return mk_tag_msg(heap, atoms, b"removed", b"Use aes_*_ctr"); }
+                if bytes_eq(fv, b"retired_ecb_cipher_aliases") { return mk_tag_msg(heap, atoms, b"removed", b"Use aes_*_ecb"); }
+            }
+            if bytes_eq(m, b"erl_scan") {
+                if bytes_eq(fv, b"column") { return mk_tag_msg(heap, atoms, b"removed", b"use erl_anno:column() instead"); }
+                if bytes_eq(fv, b"line") { return mk_tag_msg(heap, atoms, b"removed", b"use erl_anno:line() instead"); }
+                if bytes_eq(fv, b"location") { return mk_tag_msg(heap, atoms, b"removed", b"use erl_anno:location() instead"); }
+            }
+            if bytes_eq(m, b"http_uri")
+                && (bytes_eq(fv, b"default_scheme_port_number")
+                    || bytes_eq(fv, b"fragment")
+                    || bytes_eq(fv, b"host")
+                    || bytes_eq(fv, b"path")
+                    || bytes_eq(fv, b"query")
+                    || bytes_eq(fv, b"scheme")
+                    || bytes_eq(fv, b"uri")
+                    || bytes_eq(fv, b"user_info"))
+            {
+                return mk_tag_msg(heap, atoms, b"removed", b"use uri_string instead");
+            }
+        }
+        return BifResult::Ok(Term::Atom(atoms.intern(b"no")));
+    }
+
+    if bytes_eq(f, b"obsolete_callback") {
+        if let Some(mv) = &m_opt {
+            let m = mv.as_slice();
+            if bytes_eq(m, b"gen_fsm") {
+                return mk_tag_msg(heap, atoms, b"deprecated", b"use the 'gen_statem' module instead");
+            }
+            if let (Some(fv), Some(2)) = (&fn_opt, ar_opt) {
+                if bytes_eq(fv.as_slice(), b"format_status")
+                    && (bytes_eq(m, b"gen_event") || bytes_eq(m, b"gen_server") || bytes_eq(m, b"gen_statem"))
+                {
+                    return mk_tag_msg(heap, atoms, b"deprecated", b"use format_status/1 instead");
+                }
+            }
+        }
+        return BifResult::Ok(Term::Atom(atoms.intern(b"no")));
+    }
+
+    BifResult::NotFound
+}
+
+// ── 3. `logger_filters` (4 kernel exports) ───────────────────────────────────
+
+fn logger_level_rank(name: &[u8]) -> Option<i32> {
+    // Higher severity = lower number in OTP logger: none=-1, emergency=0 .. debug=7, all=8
+    if bytes_eq(name, b"none") { return Some(-1); }
+    if bytes_eq(name, b"emergency") { return Some(0); }
+    if bytes_eq(name, b"alert") { return Some(1); }
+    if bytes_eq(name, b"critical") { return Some(2); }
+    if bytes_eq(name, b"error") { return Some(3); }
+    if bytes_eq(name, b"warning") { return Some(4); }
+    if bytes_eq(name, b"notice") { return Some(5); }
+    if bytes_eq(name, b"info") { return Some(6); }
+    if bytes_eq(name, b"debug") { return Some(7); }
+    if bytes_eq(name, b"all") { return Some(8); }
+    None
+}
+
+fn is_valid_log_level(name: &[u8]) -> bool {
+    match logger_level_rank(name) {
+        Some(r) => r >= 0 && r <= 7,
+        None => false,
+    }
+}
+
+fn list_is_prefix(heap: &Heap, atoms: &AtomTable, pfx: &[Term], full: &[Term]) -> bool {
+    if pfx.len() > full.len() { return false; }
+    let mut i: usize = 0;
+    while i < pfx.len() {
+        if !term_eq_exact(heap, atoms, pfx[i], full[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn dispatch_logger_filters(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    local_node: AtomId,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 2 { return BifResult::NotFound; }
+    let log_event = args[0];
+    let extra = args[1];
+
+    let a_log = atoms.intern(b"log");
+    let a_stop = atoms.intern(b"stop");
+    let a_ignore = atoms.intern(b"ignore");
+
+    if bytes_eq(f, b"domain") {
+        let meta_t = match log_event {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(mp)) => {
+                    let mk = Term::Atom(atoms.intern(b"meta"));
+                    match map_find(heap, atoms, mp.as_slice(), mk) {
+                        Some(v) => v,
+                        None => return BifResult::Err(ATOM_BADARG),
+                    }
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let (action_a, cmp_a, match_dom_t) = match extra {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => match (es[0], es[1]) {
+                    (Term::Atom(aa), Term::Atom(ca)) => (aa, ca, es[2]),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if action_a != a_log && action_a != a_stop { return BifResult::Err(ATOM_BADARG); }
+        let cmp_b = copy_bytes(atoms.get_bytes(cmp_a));
+        let cmp_kind: u8 = if bytes_eq(cmp_b.as_slice(), b"super") { 0 }
+            else if bytes_eq(cmp_b.as_slice(), b"sub") { 1 }
+            else if bytes_eq(cmp_b.as_slice(), b"equal") { 2 }
+            else if bytes_eq(cmp_b.as_slice(), b"not_equal") { 3 }
+            else if bytes_eq(cmp_b.as_slice(), b"undefined") { 4 }
+            else { return BifResult::Err(ATOM_BADARG); };
+        let match_dom = match list_to_vec(heap, match_dom_t) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let on_match = if action_a == a_log { log_event } else { Term::Atom(a_stop) };
+        let dom_opt = match meta_t {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(mp)) => {
+                    let dk = Term::Atom(atoms.intern(b"domain"));
+                    map_find(heap, atoms, mp.as_slice(), dk)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match dom_opt {
+            None => {
+                if cmp_kind == 4 || cmp_kind == 3 {
+                    return BifResult::Ok(on_match);
+                }
+                return BifResult::Ok(Term::Atom(a_ignore));
+            }
+            Some(dom_t) => {
+                if cmp_kind == 4 {
+                    return BifResult::Ok(Term::Atom(a_ignore));
+                }
+                if cmp_kind == 2 {
+                    if term_eq_exact(heap, atoms, dom_t, match_dom_t) {
+                        return BifResult::Ok(on_match);
+                    }
+                    return BifResult::Ok(Term::Atom(a_ignore));
+                }
+                if cmp_kind == 3 {
+                    if !term_eq_exact(heap, atoms, dom_t, match_dom_t) {
+                        return BifResult::Ok(on_match);
+                    }
+                    return BifResult::Ok(Term::Atom(a_ignore));
+                }
+                let dom_vec = match list_to_vec(heap, dom_t) {
+                    Some(v) => v,
+                    None => return BifResult::Ok(Term::Atom(a_ignore)),
+                };
+                let ok = if cmp_kind == 0 {
+                    list_is_prefix(heap, atoms, dom_vec.as_slice(), match_dom.as_slice())
+                } else {
+                    list_is_prefix(heap, atoms, match_dom.as_slice(), dom_vec.as_slice())
+                };
+                return BifResult::Ok(if ok { on_match } else { Term::Atom(a_ignore) });
+            }
+        }
+    }
+
+    if bytes_eq(f, b"level") {
+        let l1_a = match log_event {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(mp)) => {
+                    let lk = Term::Atom(atoms.intern(b"level"));
+                    match map_find(heap, atoms, mp.as_slice(), lk) {
+                        Some(Term::Atom(a)) => a,
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    }
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let (action_a, op_a, l2_a) = match extra {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => match (es[0], es[1], es[2]) {
+                    (Term::Atom(aa), Term::Atom(oa), Term::Atom(la)) => (aa, oa, la),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if action_a != a_log && action_a != a_stop { return BifResult::Err(ATOM_BADARG); }
+        let l2_b = copy_bytes(atoms.get_bytes(l2_a));
+        if !is_valid_log_level(l2_b.as_slice()) { return BifResult::Err(ATOM_BADARG); }
+        let op_b = copy_bytes(atoms.get_bytes(op_a));
+        let op_kind: u8 = if bytes_eq(op_b.as_slice(), b"eq") { 0 }
+            else if bytes_eq(op_b.as_slice(), b"neq") { 1 }
+            else if bytes_eq(op_b.as_slice(), b"lt") { 2 }
+            else if bytes_eq(op_b.as_slice(), b"gt") { 3 }
+            else if bytes_eq(op_b.as_slice(), b"lteq") { 4 }
+            else if bytes_eq(op_b.as_slice(), b"gteq") { 5 }
+            else { return BifResult::Err(ATOM_BADARG); };
+        let l1_b = copy_bytes(atoms.get_bytes(l1_a));
+        let r1 = match logger_level_rank(l1_b.as_slice()) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let r2 = match logger_level_rank(l2_b.as_slice()) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        // In OTP logger:compare_levels(L1, L2): emergency > alert > ... > debug
+        // Since emergency=0 and debug=7, L1 > L2 in severity iff r1 < r2!
+        let matched = match op_kind {
+            0 => r1 == r2,
+            1 => r1 != r2,
+            2 => r1 > r2,  // lt: L1 is less severe than L2
+            3 => r1 < r2,  // gt: L1 is more severe than L2
+            4 => r1 >= r2, // lteq
+            _ => r1 <= r2, // gteq
+        };
+        let on_match = if action_a == a_log { log_event } else { Term::Atom(a_stop) };
+        return BifResult::Ok(if matched { on_match } else { Term::Atom(a_ignore) });
+    }
+
+    if bytes_eq(f, b"progress") {
+        let action_a = match extra { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        if action_a != a_log && action_a != a_stop { return BifResult::Err(ATOM_BADARG); }
+        let on_match = if action_a == a_log { log_event } else { Term::Atom(a_stop) };
+        let a_msg = atoms.intern(b"msg");
+        let a_report = atoms.intern(b"report");
+        let a_label = atoms.intern(b"label");
+        let a_progress = atoms.intern(b"progress");
+        let mut is_prog = false;
+        if let Term::Boxed(idx) = log_event {
+            if let Some(HeapObj::Map(mp)) = heap.get(idx) {
+                if let Some(Term::Boxed(midx)) = map_find(heap, atoms, mp.as_slice(), Term::Atom(a_msg)) {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(midx) {
+                        if es.len() == 2 {
+                            if let (Term::Atom(r), Term::Boxed(ridx)) = (es[0], es[1]) {
+                                if r == a_report {
+                                    if let Some(HeapObj::Map(rmp)) = heap.get(ridx) {
+                                        if let Some(Term::Boxed(lidx)) = map_find(heap, atoms, rmp.as_slice(), Term::Atom(a_label)) {
+                                            if let Some(HeapObj::Tuple(les)) = heap.get(lidx) {
+                                                if les.len() == 2 {
+                                                    if let Term::Atom(pa) = les[1] {
+                                                        if pa == a_progress { is_prog = true; }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return BifResult::Ok(if is_prog { on_match } else { Term::Atom(a_ignore) });
+    }
+
+    if bytes_eq(f, b"remote_gl") {
+        let action_a = match extra { Term::Atom(a) => a, _ => return BifResult::Err(ATOM_BADARG) };
+        if action_a != a_log && action_a != a_stop { return BifResult::Err(ATOM_BADARG); }
+        let on_match = if action_a == a_log { log_event } else { Term::Atom(a_stop) };
+        let a_meta = atoms.intern(b"meta");
+        let a_gl = atoms.intern(b"gl");
+        let mut is_remote = false;
+        if let Term::Boxed(idx) = log_event {
+            if let Some(HeapObj::Map(mp)) = heap.get(idx) {
+                if let Some(Term::Boxed(midx)) = map_find(heap, atoms, mp.as_slice(), Term::Atom(a_meta)) {
+                    if let Some(HeapObj::Map(mmp)) = heap.get(midx) {
+                        if let Some(Term::Pid(gl_pid)) = map_find(heap, atoms, mmp.as_slice(), Term::Atom(a_gl)) {
+                            let hi = ((gl_pid >> 32) & 0xFFFF_FFFF) as u32;
+                            let gl_node = if hi != 0 { hi } else { local_node };
+                            if gl_node != local_node { is_remote = true; }
+                        }
+                    }
+                }
+            }
+        }
+        return BifResult::Ok(if is_remote { on_match } else { Term::Atom(a_ignore) });
+    }
+
+    BifResult::NotFound
+}
