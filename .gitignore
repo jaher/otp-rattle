@@ -1,5 +1,7 @@
 # Upstream Rattle checkout (cloned shallowly from github.com/anthropics/rattle)
 rattle/
+# Upstream WhatsApp/waraft checkout (cloned unmodified for Phase I verification)
+waraft/
 
 # Build and cache directories
 .cache/

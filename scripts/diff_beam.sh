@@ -8,6 +8,7 @@ set -euo pipefail
 # Optional environment overrides:
 #   BEAM_VM_BIN      - path to compiled beam_vm binary (default: <repo>/build/beam_vm.x86_64)
 #   TEST_EBIN        - path to test .beam directory (default: <repo>/beam_tests/ebin)
+#   EXTRA_PA         - optional extra .beam directory (e.g. <repo>/waraft/ebin)
 #   OTP_STDLIB_EBIN  - path to OTP stdlib ebin (default: queried from erl)
 #   OTP_KERNEL_EBIN  - path to OTP kernel ebin (default: queried from erl)
 #   ERL              - path to erl executable (default: erl in PATH)
@@ -53,13 +54,18 @@ shift
 PASS=0
 FAIL=0
 
+EXTRA_PA_ARGS=()
+if [[ -n "${EXTRA_PA:-}" ]]; then
+    EXTRA_PA_ARGS=(-pa "$EXTRA_PA")
+fi
+
 for FUN in "$@"; do
     if [[ -n "${QEMU:-}" ]]; then
-        RATTLE_OUT=$("$QEMU" "$BEAM_BIN" -pa "$TEST_EBIN" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
+        RATTLE_OUT=$("$QEMU" "$BEAM_BIN" -pa "$TEST_EBIN" "${EXTRA_PA_ARGS[@]}" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
     else
-        RATTLE_OUT=$("$BEAM_BIN" -pa "$TEST_EBIN" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
+        RATTLE_OUT=$("$BEAM_BIN" -pa "$TEST_EBIN" "${EXTRA_PA_ARGS[@]}" -pa "$STDLIB_EBIN" -pa "$KERNEL_EBIN" -eval "$MOD" "$FUN" 2>&1) || true
     fi
-    CMP=$(RATTLE_TERM="$RATTLE_OUT" "$ERL" -noshell -pa "$TEST_EBIN" -eval "
+    CMP=$(RATTLE_TERM="$RATTLE_OUT" "$ERL" -noshell -pa "$TEST_EBIN" "${EXTRA_PA_ARGS[@]}" -eval "
         Expected = '${MOD}':'${FUN}'(),
         Raw = os:getenv(\"RATTLE_TERM\"),
         Clean = string:trim(Raw),
