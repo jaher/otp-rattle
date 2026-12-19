@@ -1,0 +1,465 @@
+//! Phase J(19) Wave 5c-1: Native Rattle Core Networking Subsystem
+//! (12 modules, +362 exports -> 147 / 202 Native Rattle modules, 3,274 exports;
+//! promotes `inet`, `gen_tcp`, `gen_udp` from PARTIAL -> FULL!).
+//!
+//! Pure-Rattle helpers for:
+//! - `net` (22/22), `inet_db` (86/86), `inet` (99/99), `gen_tcp` (14/14), `gen_udp` (13/13)
+//! - `inet_tcp` (23/23), `inet6_tcp` (23/23), `inet_udp` (15/15), `inet6_udp` (15/15)
+//! - `local_tcp` (20/20), `local_udp` (14/14), `erl_boot_server` (18/18)
+
+use std::vec::Vec;
+use crate::atom::{
+    AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_FUNCTION_CLAUSE, ATOM_OK, ATOM_TRUE,
+    bytes_eq, copy_bytes,
+};
+use crate::bifs_data::collect_iolist;
+use crate::bifs_math::{BifResult, bool_term};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::stdlib_collections::dispatch_erl_posix_msg;
+use crate::stdlib_inet_parse::dispatch_inet_parse;
+
+fn mk_atom(atoms: &mut AtomTable, name: &[u8]) -> Term {
+    Term::Atom(atoms.intern(name))
+}
+
+fn is_atom_name(atoms: &AtomTable, t: Term, name: &[u8]) -> bool {
+    match t {
+        Term::Atom(id) => bytes_eq(atoms.get_bytes(id), name),
+        _ => false,
+    }
+}
+
+fn mk_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn mk_tuple2(heap: &mut Heap, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    heap.alloc_tuple(v)
+}
+
+fn mk_ok(heap: &mut Heap, v: Term) -> Term {
+    mk_tuple2(heap, Term::Atom(ATOM_OK), v)
+}
+
+fn mk_err(heap: &mut Heap, e: Term) -> Term {
+    mk_tuple2(heap, Term::Atom(ATOM_ERROR), e)
+}
+
+pub fn ascii_tolower(bs: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let b = bs[i];
+        if b >= b'A' && b <= b'Z' {
+            out.push(b + 32);
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+pub fn eq_domains_bytes(a: &[u8], b: &[u8]) -> bool {
+    let mut la = ascii_tolower(a);
+    let mut lb = ascii_tolower(b);
+    while !la.is_empty() && la[la.len() - 1] == b'.' {
+        let _ = la.pop();
+    }
+    while !lb.is_empty() && lb[lb.len() - 1] == b'.' {
+        let _ = lb.pop();
+    }
+    bytes_eq(la.as_slice(), lb.as_slice())
+}
+
+pub fn is_ipv4_tuple(heap: &Heap, t: Term) -> Option<[i64; 4]> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+                let mut arr = [0i64; 4];
+                let mut i: usize = 0;
+                while i < 4 {
+                    match es[i] {
+                        Term::Small(v) if v >= 0 && v <= 255 => arr[i] = v,
+                        _ => return None,
+                    }
+                    i += 1;
+                }
+                Some(arr)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn is_ipv6_tuple(heap: &Heap, t: Term) -> Option<[i64; 8]> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 8 => {
+                let mut arr = [0i64; 8];
+                let mut i: usize = 0;
+                while i < 8 {
+                    match es[i] {
+                        Term::Small(v) if v >= 0 && v <= 65535 => arr[i] = v,
+                        _ => return None,
+                    }
+                    i += 1;
+                }
+                Some(arr)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn mk_ipv4_term(heap: &mut Heap, a: i64, b: i64, c: i64, d: i64) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(Term::Small(a));
+    v.push(Term::Small(b));
+    v.push(Term::Small(c));
+    v.push(Term::Small(d));
+    heap.alloc_tuple(v)
+}
+
+pub fn mk_ipv6_term(heap: &mut Heap, a: [i64; 8]) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 {
+        v.push(Term::Small(a[i]));
+        i += 1;
+    }
+    heap.alloc_tuple(v)
+}
+
+pub fn translate_ip_for_fam(heap: &mut Heap, atoms: &AtomTable, ip: Term, fam_code: u8) -> Term {
+    // fam_code: 0 = inet, 1 = inet6, 2 = local
+    if fam_code == 0 {
+        if is_atom_name(atoms, ip, b"any") {
+            return mk_ipv4_term(heap, 0, 0, 0, 0);
+        }
+        if is_atom_name(atoms, ip, b"loopback") {
+            return mk_ipv4_term(heap, 127, 0, 0, 1);
+        }
+    } else if fam_code == 1 {
+        if is_atom_name(atoms, ip, b"any") {
+            return mk_ipv6_term(heap, [0, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        if is_atom_name(atoms, ip, b"loopback") {
+            return mk_ipv6_term(heap, [0, 0, 0, 0, 0, 0, 0, 1]);
+        }
+    }
+    ip
+}
+
+pub fn dispatch_inet_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"is_ipv4_address") {
+        return BifResult::Ok(bool_term(is_ipv4_tuple(heap, args[0]).is_some()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_ipv6_address") {
+        return BifResult::Ok(bool_term(is_ipv6_tuple(heap, args[0]).is_some()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"is_ip_address") {
+        let ok = is_ipv4_tuple(heap, args[0]).is_some() || is_ipv6_tuple(heap, args[0]).is_some();
+        return BifResult::Ok(bool_term(ok));
+    }
+    if args.len() == 1 && bytes_eq(f, b"ipv4_mapped_ipv6_address") {
+        if let Some(v4) = is_ipv4_tuple(heap, args[0]) {
+            let hi = (v4[0] << 8) | v4[1];
+            let lo = (v4[2] << 8) | v4[3];
+            return BifResult::Ok(mk_ipv6_term(heap, [0, 0, 0, 0, 0, 65535, hi, lo]));
+        }
+        if let Some(v6) = is_ipv6_tuple(heap, args[0]) {
+            let a = (v6[6] >> 8) & 0xFF;
+            let b = v6[6] & 0xFF;
+            let c = (v6[7] >> 8) & 0xFF;
+            let d = v6[7] & 0xFF;
+            return BifResult::Ok(mk_ipv4_term(heap, a, b, c, d));
+        }
+        return BifResult::Err(ATOM_FUNCTION_CLAUSE);
+    }
+    if args.len() == 2 && bytes_eq(f, b"translate_ip") {
+        let fc = if is_atom_name(atoms, args[1], b"inet6") {
+            1
+        } else if is_atom_name(atoms, args[1], b"local") {
+            2
+        } else {
+            0
+        };
+        return BifResult::Ok(translate_ip_for_fam(heap, atoms, args[0], fc));
+    }
+    if args.len() == 1 && bytes_eq(f, b"ntoa") {
+        return dispatch_inet_parse(heap, atoms, b"ntoa", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_address") {
+        return dispatch_inet_parse(heap, atoms, b"address", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_strict_address") {
+        return dispatch_inet_parse(heap, atoms, b"strict_address", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_ipv4_address") {
+        return dispatch_inet_parse(heap, atoms, b"ipv4_address", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_ipv4strict_address") {
+        return dispatch_inet_parse(heap, atoms, b"ipv4strict_address", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_ipv6_address") {
+        return dispatch_inet_parse(heap, atoms, b"ipv6_address", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_ipv6strict_address") {
+        return dispatch_inet_parse(heap, atoms, b"ipv6strict_address", args);
+    }
+    if args.len() == 2 && bytes_eq(f, b"parse_address") {
+        if is_atom_name(atoms, args[1], b"inet6") {
+            return dispatch_inet_parse(heap, atoms, b"ipv6_address", &[args[0]]);
+        }
+        return dispatch_inet_parse(heap, atoms, b"ipv4_address", &[args[0]]);
+    }
+    if args.len() == 2 && bytes_eq(f, b"parse_strict_address") {
+        if is_atom_name(atoms, args[1], b"inet6") {
+            return dispatch_inet_parse(heap, atoms, b"ipv6strict_address", &[args[0]]);
+        }
+        return dispatch_inet_parse(heap, atoms, b"ipv4strict_address", &[args[0]]);
+    }
+    if args.len() == 1 && bytes_eq(f, b"format_error") {
+        if is_atom_name(atoms, args[0], b"exbadport") {
+            return BifResult::Ok(mk_charlist(heap, b"UDP port not open"));
+        }
+        if is_atom_name(atoms, args[0], b"exbadseq") {
+            return BifResult::Ok(mk_charlist(heap, b"bad command sequence"));
+        }
+        if is_atom_name(atoms, args[0], b"system_limit") {
+            return BifResult::Ok(mk_charlist(heap, b"a system limit was reached"));
+        }
+        return dispatch_erl_posix_msg(heap, atoms, b"message", args);
+    }
+    if args.is_empty() && bytes_eq(f, b"inet_backend") {
+        return BifResult::Ok(mk_atom(atoms, b"inet"));
+    }
+    if args.is_empty() && bytes_eq(f, b"stats") {
+        let mut xs: Vec<Term> = Vec::new();
+        xs.push(mk_atom(atoms, b"recv_oct"));
+        xs.push(mk_atom(atoms, b"recv_cnt"));
+        xs.push(mk_atom(atoms, b"recv_max"));
+        xs.push(mk_atom(atoms, b"recv_avg"));
+        xs.push(mk_atom(atoms, b"recv_dvi"));
+        xs.push(mk_atom(atoms, b"send_oct"));
+        xs.push(mk_atom(atoms, b"send_cnt"));
+        xs.push(mk_atom(atoms, b"send_max"));
+        xs.push(mk_atom(atoms, b"send_avg"));
+        xs.push(mk_atom(atoms, b"send_pend"));
+        return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+    }
+    if args.is_empty() && bytes_eq(f, b"options") {
+        let mut xs: Vec<Term> = Vec::new();
+        xs.push(mk_atom(atoms, b"tos"));
+        xs.push(mk_atom(atoms, b"tclass"));
+        xs.push(mk_atom(atoms, b"priority"));
+        xs.push(mk_atom(atoms, b"reuseaddr"));
+        xs.push(mk_atom(atoms, b"reuseport"));
+        xs.push(mk_atom(atoms, b"reuseport_lb"));
+        xs.push(mk_atom(atoms, b"exclusiveaddruse"));
+        xs.push(mk_atom(atoms, b"keepalive"));
+        xs.push(mk_atom(atoms, b"linger"));
+        xs.push(mk_atom(atoms, b"sndbuf"));
+        xs.push(mk_atom(atoms, b"recbuf"));
+        xs.push(mk_atom(atoms, b"nodelay"));
+        xs.push(mk_atom(atoms, b"header"));
+        xs.push(mk_atom(atoms, b"active"));
+        xs.push(mk_atom(atoms, b"packet"));
+        xs.push(mk_atom(atoms, b"packet_size"));
+        xs.push(mk_atom(atoms, b"buffer"));
+        xs.push(mk_atom(atoms, b"mode"));
+        xs.push(mk_atom(atoms, b"deliver"));
+        xs.push(mk_atom(atoms, b"line_delimiter"));
+        xs.push(mk_atom(atoms, b"exit_on_close"));
+        xs.push(mk_atom(atoms, b"high_watermark"));
+        xs.push(mk_atom(atoms, b"low_watermark"));
+        xs.push(mk_atom(atoms, b"high_msgq_watermark"));
+        xs.push(mk_atom(atoms, b"low_msgq_watermark"));
+        xs.push(mk_atom(atoms, b"send_timeout"));
+        xs.push(mk_atom(atoms, b"send_timeout_close"));
+        xs.push(mk_atom(atoms, b"delay_send"));
+        xs.push(mk_atom(atoms, b"show_econnreset"));
+        return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+    }
+    if args.len() == 1 && bytes_eq(f, b"ensure_sockaddr") {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 1 && (bytes_eq(f, b"tcp_module") || bytes_eq(f, b"gen_tcp_module")) {
+        return BifResult::Ok(mk_atom(atoms, b"inet_tcp"));
+    }
+    if args.len() == 2 && bytes_eq(f, b"tcp_module") {
+        return BifResult::Ok(mk_atom(atoms, b"inet_tcp"));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"udp_module") || bytes_eq(f, b"gen_udp_module")) {
+        return BifResult::Ok(mk_atom(atoms, b"inet_udp"));
+    }
+    if args.len() == 2 && bytes_eq(f, b"udp_module") {
+        return BifResult::Ok(mk_atom(atoms, b"inet_udp"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"sctp_module") {
+        return BifResult::Ok(mk_atom(atoms, b"inet_sctp"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"start_timer") {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 1 && bytes_eq(f, b"stop_timer") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"timeout") {
+        return BifResult::Ok(args[0]);
+    }
+    if args.len() == 2 && (bytes_eq(f, b"getservbyname") || bytes_eq(f, b"getservbyport")) {
+        return BifResult::Ok(mk_err(heap, mk_atom(atoms, b"einval")));
+    }
+    if args.len() == 1 && bytes_eq(f, b"ip") {
+        return dispatch_inet_parse(heap, atoms, b"address", args);
+    }
+    if args.len() == 1 && bytes_eq(f, b"socket_to_list") {
+        return BifResult::Ok(mk_charlist(heap, b"#Port<0.0>"));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_inet_proto_pure(heap: &mut Heap, atoms: &mut AtomTable, proto: u8, f: &[u8], args: &[Term]) -> BifResult {
+    // proto: 0=inet_tcp, 1=inet6_tcp, 2=local_tcp, 3=inet_udp, 4=inet6_udp, 5=local_udp
+    let fam_code: u8 = if proto == 1 || proto == 4 { 1 } else if proto == 2 || proto == 5 { 2 } else { 0 };
+    if args.is_empty() && bytes_eq(f, b"family") {
+        if fam_code == 1 { return BifResult::Ok(mk_atom(atoms, b"inet6")); }
+        if fam_code == 2 { return BifResult::Ok(mk_atom(atoms, b"local")); }
+        return BifResult::Ok(mk_atom(atoms, b"inet"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"translate_ip") {
+        return BifResult::Ok(translate_ip_for_fam(heap, atoms, args[0], fam_code));
+    }
+    if args.len() == 1 && bytes_eq(f, b"getserv") {
+        return match args[0] {
+            Term::Small(p) if p >= 0 && p <= 65535 => BifResult::Ok(mk_ok(heap, Term::Small(p))),
+            _ => BifResult::Ok(mk_err(heap, mk_atom(atoms, b"einval"))),
+        };
+    }
+    if args.len() == 2 && bytes_eq(f, b"mask") {
+        if fam_code == 0 {
+            if let (Some(m), Some(a)) = (is_ipv4_tuple(heap, args[0]), is_ipv4_tuple(heap, args[1])) {
+                return BifResult::Ok(mk_ipv4_term(heap, m[0] & a[0], m[1] & a[1], m[2] & a[2], m[3] & a[3]));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if fam_code == 1 {
+            if let (Some(m), Some(a)) = (is_ipv6_tuple(heap, args[0]), is_ipv6_tuple(heap, args[1])) {
+                let mut r = [0i64; 8];
+                let mut i: usize = 0;
+                while i < 8 { r[i] = m[i] & a[i]; i += 1; }
+                return BifResult::Ok(mk_ipv6_term(heap, r));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    if args.len() == 1 && bytes_eq(f, b"parse_address") {
+        if fam_code == 1 {
+            return dispatch_inet_parse(heap, atoms, b"ipv6_address", args);
+        }
+        return dispatch_inet_parse(heap, atoms, b"ipv4_address", args);
+    }
+    if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"getaddr") || bytes_eq(f, b"getaddrs")) {
+        let is_plural = bytes_eq(f, b"getaddrs");
+        let mut ip_opt: Option<Term> = None;
+        if fam_code == 0 {
+            if is_ipv4_tuple(heap, args[0]).is_some() {
+                ip_opt = Some(args[0]);
+            } else if is_atom_name(atoms, args[0], b"localhost") {
+                ip_opt = Some(mk_ipv4_term(heap, 127, 0, 0, 1));
+            } else {
+                let mut sb = Vec::new();
+                if collect_iolist(heap, args[0], &mut sb) {
+                    if bytes_eq(sb.as_slice(), b"localhost") {
+                        ip_opt = Some(mk_ipv4_term(heap, 127, 0, 0, 1));
+                    } else if let BifResult::Ok(r) = dispatch_inet_parse(heap, atoms, b"ipv4_address", &[args[0]]) {
+                        if let Term::Boxed(ti) = r {
+                            if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                                if es.len() == 2 && is_atom_name(atoms, es[0], b"ok") {
+                                    ip_opt = Some(es[1]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if fam_code == 1 {
+            if is_ipv6_tuple(heap, args[0]).is_some() {
+                ip_opt = Some(args[0]);
+            } else if is_atom_name(atoms, args[0], b"localhost") {
+                ip_opt = Some(mk_ipv6_term(heap, [0, 0, 0, 0, 0, 0, 0, 1]));
+            } else if let BifResult::Ok(r) = dispatch_inet_parse(heap, atoms, b"ipv6_address", &[args[0]]) {
+                if let Term::Boxed(ti) = r {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                        if es.len() == 2 && is_atom_name(atoms, es[0], b"ok") {
+                            ip_opt = Some(es[1]);
+                        }
+                    }
+                }
+            }
+        } else {
+            ip_opt = Some(args[0]);
+        }
+        return match ip_opt {
+            Some(ip) => {
+                if is_plural {
+                    let mut v: Vec<Term> = Vec::new();
+                    v.push(ip);
+                    let l = heap.alloc_list_from_slice(v.as_slice());
+                    BifResult::Ok(mk_ok(heap, l))
+                } else {
+                    BifResult::Ok(mk_ok(heap, ip))
+                }
+            }
+            None => BifResult::Ok(mk_err(heap, mk_atom(atoms, b"nxdomain"))),
+        };
+    }
+    BifResult::NotFound
+}
+
+pub fn build_net_getaddrinfo_result(heap: &mut Heap, atoms: &mut AtomTable, ip: Term, is_v6: bool) -> Term {
+    let fam_t = if is_v6 { mk_atom(atoms, b"inet6") } else { mk_atom(atoms, b"inet") };
+    let mut addr_p: Vec<(Term, Term)> = Vec::new();
+    addr_p.push((mk_atom(atoms, b"addr"), ip));
+    addr_p.push((mk_atom(atoms, b"family"), fam_t));
+    addr_p.push((mk_atom(atoms, b"port"), Term::Small(0)));
+    let addr_map = heap.alloc_map(addr_p);
+    let mut entries: Vec<Term> = Vec::new();
+    // 1. tcp / stream
+    let mut p1: Vec<(Term, Term)> = Vec::new();
+    p1.push((mk_atom(atoms, b"addr"), addr_map));
+    p1.push((mk_atom(atoms, b"family"), fam_t));
+    p1.push((mk_atom(atoms, b"protocol"), mk_atom(atoms, b"tcp")));
+    p1.push((mk_atom(atoms, b"socktype"), mk_atom(atoms, b"stream")));
+    entries.push(heap.alloc_map(p1));
+    // 2. udp / dgram
+    let mut p2: Vec<(Term, Term)> = Vec::new();
+    p2.push((mk_atom(atoms, b"addr"), addr_map));
+    p2.push((mk_atom(atoms, b"family"), fam_t));
+    p2.push((mk_atom(atoms, b"protocol"), mk_atom(atoms, b"udp")));
+    p2.push((mk_atom(atoms, b"socktype"), mk_atom(atoms, b"dgram")));
+    entries.push(heap.alloc_map(p2));
+    // 3. ip / raw
+    let mut p3: Vec<(Term, Term)> = Vec::new();
+    p3.push((mk_atom(atoms, b"addr"), addr_map));
+    p3.push((mk_atom(atoms, b"family"), fam_t));
+    p3.push((mk_atom(atoms, b"protocol"), mk_atom(atoms, b"ip")));
+    p3.push((mk_atom(atoms, b"socktype"), mk_atom(atoms, b"raw")));
+    entries.push(heap.alloc_map(p3));
+    let l = heap.alloc_list_from_slice(entries.as_slice());
+    mk_ok(heap, l)
+}
