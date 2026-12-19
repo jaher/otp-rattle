@@ -13,9 +13,9 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 - **14 / 16** complete in pure Rattle `.rt` (above the verified `std::os::linux` host syscall boundary enabled via `patches/rattle-stage0-syscalls.patch`); **2 / 16** partial in Rattle `.rt` (exact remaining gaps itemized below: `crypto` asymmetric RSA/ECDSA/Ed25519/ChaCha20-Poly1305 [symmetric AES ECB/CBC/CTR/GCM, SHA-1/224/256/384/512, MD5, HMAC, PBKDF2 complete in `.rt`], and `prim_socket`/`prim_net` IPv6/active-mode/SCTP).
 
 ### C. OTP 29.2 `stdlib-8.1.3` (98) & `kernel-11.0.5` (104) Modules (202 Total)
-- **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **118 / 202**
+- **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **125 / 202**
 - **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **7 / 202**
-- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **63 / 202**
+- **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **56 / 202**
 - **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **14 / 202**
 
 ### D. Compiler (Explicitly Deferred by User Order)
@@ -195,17 +195,17 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 
 | Module | Exports | Rewrite Status | Rattle Source / Rewrite Wave / Blocker |
 |---|---:|---|---|
-| `application` | 39 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `application.beam` on Rattle VM |
-| `application_controller` | 46 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `application_controller.beam` on Rattle VM |
-| `application_master` | 6 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `application_master.beam` on Rattle VM |
+| `application` | 39 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_application_lifecycle/0` (all 39/39 OTP 29.2 kernel application exports (full OTP application lifecycle: load/unload/start/ensure_started/ensure_all_started/stop/which_applications/loaded_applications/get_env/set_env/unset_env/get_key/get_application/get_supervisor/behaviour_info — verified running unmodified 3-VM WhatsApp/waraft)) |
+| `application_controller` | 46 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_application_controller_and_master/0` (all 46/46 OTP 29.2 kernel application_controller exports (resident application_controller, .app file loading via consult_bytes, dependency-checked start/stop, start_phases, env/key store, do_config_diff)) |
+| `application_master` | 6 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_application_controller_and_master/0` (all 6/6 OTP 29.2 kernel application_master exports (start_link/2, init/3, start_it/4, get_child/1, start_type/0, stop/1 with master-child link topology)) |
 | `application_starter` | 1 | **REWRITTEN IN RATTLE (.rt)** | `vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4b_native:test_sups_and_kernel/0` (all 1/1 OTP 29.2 kernel application_starter exports (start/3 invoking Mod:start_phase/3 via eval_fun_sync)) |
 | `auth` | 18 | **REWRITTEN IN RATTLE (.rt)** | `vm.rt` — verified NO-OTP-BEAM via `phase_j_wave3d_native:test_auth/0` (all 18/18 OTP 29.2 kernel auth exports (cookie/get_cookie/set_cookie/node_cookie/is_auth/sync_cookie/print/start_link + all gen_server callbacks)) |
 | `code` | 69 | **REWRITTEN IN RATTLE (.rt)** | `code_server.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4a_native:test_code/0` (all 69/69 OTP 29.2 kernel code exports (path management, load_binary/load_abs/load_file/prepare_loading/finish_loading/atomic_load, which/is_loaded/all_loaded/all_available, get_object_code/get_chunk/module_md5, sticky, coverage, purge/soft_purge — promoted from PARTIAL)) |
 | `code_server` | 9 | **REWRITTEN IN RATTLE (.rt)** | `code_server.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4a_native:test_code_server/0` (all 9/9 OTP 29.2 kernel code_server exports (absname/call/error_msg/get_mode/info_msg/is_loaded/is_sticky/start_link/system_code_change)) |
-| `data_publisher` | 13 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `data_publisher.beam` on Rattle VM |
-| `disk_log` | 48 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `disk_log.beam` on Rattle VM |
-| `disk_log_1` | 44 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `disk_log_1.beam` on Rattle VM |
-| `disk_log_server` | 12 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 4** — currently executes OTP 29.2 `disk_log_server.beam` on Rattle VM |
+| `data_publisher` | 13 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_data_publisher/0` (all 13/13 OTP 29.2 kernel data_publisher exports (exact behaviour_info/1 callbacks & optional_callbacks + resident server lifecycle)) |
+| `disk_log` | 48 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_disk_log_halt_and_external/0` (all 48/48 OTP 29.2 kernel disk_log exports (real host halt & wrap, internal & external disk logs writing exact OTP 29.2 wire format LOGMAGIC/MAGICINT/.idx v2/.siz cross-verified with wrap_log_reader)) |
+| `disk_log_1` | 44 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_disk_log_wrap_and_disk_log_1/0` (all 44/44 OTP 29.2 kernel disk_log_1 exports (is_head/1, read_size_file/1, read_size_file_version/1, read_index_file/1, is_quiet/set_quiet, wrap file helpers)) |
+| `disk_log_server` | 12 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w5a.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave5a_native:test_disk_log_halt_and_external/0` (all 12/12 OTP 29.2 kernel disk_log_server exports (resident disk_log_server + disk_log_names ETS registry + open/close/get_log_pid/all)) |
 | `disk_log_sup` | 2 | **REWRITTEN IN RATTLE (.rt)** | `stdlib_w4b.rt, vm.rt` — verified NO-OTP-BEAM via `phase_j_wave4b_native:test_sups_and_kernel/0` (all 2/2 OTP 29.2 kernel disk_log_sup exports (exact simple_one_for_one supervisor child spec)) |
 | `dist_ac` | 14 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `dist_ac.beam` on Rattle VM |
 | `dist_util` | 14 | **NOT YET REWRITTEN (RUNS OTP .beam)** | Planned: **Wave 5** — currently executes OTP 29.2 `dist_util.beam` on Rattle VM |

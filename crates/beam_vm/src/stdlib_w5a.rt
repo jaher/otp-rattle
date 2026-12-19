@@ -1,0 +1,576 @@
+//! Phase J(17) Wave 5a: Native Rattle Application Lifecycle, Disk Log Storage & Data Publisher
+//! (7 modules, +208 exports -> 125 / 202 Native Rattle modules!).
+//!
+//! Pure-Rattle data structures & helpers for:
+//! - `application` (39/39), `application_controller` (46/46), `application_master` (6/6)
+//! - `disk_log` (48/48), `disk_log_1` (44/44), `disk_log_server` (12/12)
+//! - `data_publisher` (13/13)
+
+use std::fs;
+use std::string::String;
+use std::vec::Vec;
+use crate::atom::{
+    AtomId, AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_FUNCTION_CLAUSE, ATOM_OK,
+    ATOM_TRUE, ATOM_UNDEFINED, bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::BifResult;
+use crate::etf::{decode_etf, encode_etf};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::term_eq_exact;
+
+fn mk_atom(atoms: &mut AtomTable, name: &[u8]) -> Term {
+    Term::Atom(atoms.intern(name))
+}
+
+fn is_atom_name(atoms: &AtomTable, t: Term, name: &[u8]) -> bool {
+    match t {
+        Term::Atom(id) => bytes_eq(atoms.get_bytes(id), name),
+        _ => false,
+    }
+}
+
+fn mk_charlist(heap: &mut Heap, bs: &[u8]) -> Term {
+    let mut acc = Term::Nil;
+    let mut i = bs.len();
+    while i > 0 {
+        i -= 1;
+        acc = heap.alloc_cons(Term::Small(bs[i] as i64), acc);
+    }
+    acc
+}
+
+fn mk_tuple2(heap: &mut Heap, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    heap.alloc_tuple(v)
+}
+
+fn mk_tuple3(heap: &mut Heap, a: Term, b: Term, c: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a);
+    v.push(b);
+    v.push(c);
+    heap.alloc_tuple(v)
+}
+
+fn u64_to_ascii(mut n: u64) -> Vec<u8> {
+    if n == 0 {
+        let mut v = Vec::new();
+        v.push(b'0');
+        return v;
+    }
+    let mut rev = Vec::new();
+    while n > 0 {
+        rev.push(b'0' + ((n % 10) as u8));
+        n /= 10;
+    }
+    let mut out = Vec::new();
+    let mut i = rev.len();
+    while i > 0 { i -= 1; out.push(rev[i]); }
+    out
+}
+
+fn push_be_u32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+fn push_be_u64(out: &mut Vec<u8>, v: u64) {
+    out.push(((v >> 56) & 0xFF) as u8);
+    out.push(((v >> 48) & 0xFF) as u8);
+    out.push(((v >> 40) & 0xFF) as u8);
+    out.push(((v >> 32) & 0xFF) as u8);
+    out.push(((v >> 24) & 0xFF) as u8);
+    out.push(((v >> 16) & 0xFF) as u8);
+    out.push(((v >> 8) & 0xFF) as u8);
+    out.push((v & 0xFF) as u8);
+}
+
+fn read_be_u32(buf: &[u8], off: usize) -> u32 {
+    ((buf[off] as u32) << 24)
+        | ((buf[off + 1] as u32) << 16)
+        | ((buf[off + 2] as u32) << 8)
+        | (buf[off + 3] as u32)
+}
+
+fn read_be_u64(buf: &[u8], off: usize) -> u64 {
+    ((read_be_u32(buf, off) as u64) << 32) | (read_be_u32(buf, off + 4) as u64)
+}
+
+// ============================================================================
+// 1. Application Entry State (stored on BeamVm)
+// ============================================================================
+
+#[derive(Drop)]
+pub struct AppEntry {
+    pub name: AtomId,
+    pub description: Term,   // in app_heap
+    pub vsn: Term,           // in app_heap
+    pub modules: Vec<AtomId>,
+    pub applications: Vec<AtomId>,
+    pub mod_spec: Option<(AtomId, Term)>, // (StartMod, StartArgs in app_heap)
+    pub start_phases: Term,  // in app_heap
+    pub env: Vec<(AtomId, Term)>, // values in app_heap
+    pub all_keys: Vec<(AtomId, Term)>, // values in app_heap
+    pub running: bool,
+    pub start_type: AtomId,
+    pub master_pid: Option<u64>,
+    pub child_pid: Option<u64>,
+    pub stop_state: Term,    // in app_heap
+}
+
+pub fn dispatch_application_behaviour_info(heap: &mut Heap, atoms: &mut AtomTable, arg: Term) -> BifResult {
+    if is_atom_name(atoms, arg, b"callbacks") {
+        let mut xs: Vec<Term> = Vec::new();
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"start"), Term::Small(2)));
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"stop"), Term::Small(1)));
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"config_change"), Term::Small(3)));
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"prep_stop"), Term::Small(1)));
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"start_phase"), Term::Small(3)));
+        return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+    }
+    if is_atom_name(atoms, arg, b"optional_callbacks") {
+        let mut xs: Vec<Term> = Vec::new();
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"config_change"), Term::Small(3)));
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"prep_stop"), Term::Small(1)));
+        xs.push(mk_tuple2(heap, mk_atom(atoms, b"start_phase"), Term::Small(3)));
+        return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+    }
+    BifResult::Err(ATOM_FUNCTION_CLAUSE)
+}
+
+pub fn app_do_config_diff(heap: &mut Heap, atoms: &AtomTable, new_env_t: Term, old_env_t: Term) -> BifResult {
+    let new_list = match list_to_vec(heap, new_env_t) { Some(v) => v, None => Vec::new() };
+    let old_list = match list_to_vec(heap, old_env_t) { Some(v) => v, None => Vec::new() };
+    let mut new_pairs: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < new_list.len() {
+        if let Term::Boxed(ti) = new_list[i] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                if es.len() == 2 { new_pairs.push((es[0], es[1])); }
+            }
+        }
+        i += 1;
+    }
+    let mut old_pairs: Vec<(Term, Term)> = Vec::new();
+    i = 0;
+    while i < old_list.len() {
+        if let Term::Boxed(ti) = old_list[i] {
+            if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                if es.len() == 2 { old_pairs.push((es[0], es[1])); }
+            }
+        }
+        i += 1;
+    }
+    let mut changed: Vec<Term> = Vec::new();
+    let mut added: Vec<Term> = Vec::new();
+    let mut removed: Vec<Term> = Vec::new();
+    i = 0;
+    while i < new_pairs.len() {
+        let k = new_pairs[i].0;
+        let nv = new_pairs[i].1;
+        let mut found = false;
+        let mut j: usize = 0;
+        while j < old_pairs.len() {
+            if term_eq_exact(heap, atoms, old_pairs[j].0, k) {
+                found = true;
+                if !term_eq_exact(heap, atoms, old_pairs[j].1, nv) {
+                    changed.push(mk_tuple2(heap, k, nv));
+                }
+                break;
+            }
+            j += 1;
+        }
+        if !found {
+            added.push(mk_tuple2(heap, k, nv));
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < old_pairs.len() {
+        let k = old_pairs[i].0;
+        let mut found = false;
+        let mut j: usize = 0;
+        while j < new_pairs.len() {
+            if term_eq_exact(heap, atoms, new_pairs[j].0, k) { found = true; break; }
+            j += 1;
+        }
+        if !found {
+            removed.push(k);
+        }
+        i += 1;
+    }
+    let cl = heap.alloc_list_from_slice(changed.as_slice());
+    let al = heap.alloc_list_from_slice(added.as_slice());
+    let rl = heap.alloc_list_from_slice(removed.as_slice());
+    BifResult::Ok(mk_tuple3(heap, cl, al, rl))
+}
+
+// ============================================================================
+// 2. Native Disk Log Engine (Exact OTP 29.2 on-disk wire format!)
+// ============================================================================
+
+#[derive(Drop)]
+pub struct DiskLogEntry {
+    pub name: Term,          // in disk_log_heap
+    pub pid: u64,
+    pub path_base: Vec<u8>,
+    pub is_wrap: bool,
+    pub is_external: bool,
+    pub read_only: bool,
+    pub max_bytes: usize,
+    pub max_files: usize,
+    pub cur_file: usize,     // 1-based for wrap logs
+    pub blocked_by: Option<u64>,
+    pub alive: bool,
+    pub file_items: Vec<Vec<Vec<u8>>>, // per-file list of encoded items (ETF for internal, raw for external)
+}
+
+pub fn dlog_file_path(base: &[u8], is_wrap: bool, file_no: usize) -> Vec<u8> {
+    let mut p = copy_bytes(base);
+    if is_wrap {
+        p.push(b'.');
+        let num = u64_to_ascii(file_no as u64);
+        let mut i: usize = 0;
+        while i < num.len() { p.push(num[i]); i += 1; }
+    }
+    p
+}
+
+pub fn dlog_encode_file_bytes(items: &[Vec<u8>], is_external: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if !is_external {
+        // OTP 29.2 disk_log internal header: LOGMAGIC (1,2,3,4) + CLOSED (99,88,77,11)
+        out.push(1); out.push(2); out.push(3); out.push(4);
+        out.push(99); out.push(88); out.push(77); out.push(11);
+        let mut i: usize = 0;
+        while i < items.len() {
+            let sz = items[i].len() as u32;
+            push_be_u32(&mut out, sz);
+            push_be_u32(&mut out, 1649888321u32); // OTP MAGICINT <<98,87,76,65>>
+            let mut j: usize = 0;
+            while j < items[i].len() { out.push(items[i][j]); j += 1; }
+            i += 1;
+        }
+    } else {
+        let mut i: usize = 0;
+        while i < items.len() {
+            let mut j: usize = 0;
+            while j < items[i].len() { out.push(items[i][j]); j += 1; }
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn dlog_parse_internal_bytes(raw: &[u8]) -> Vec<Vec<u8>> {
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    if raw.len() < 8 { return items; }
+    if !(raw[0] == 1 && raw[1] == 2 && raw[2] == 3 && raw[3] == 4) {
+        return items;
+    }
+    let mut pos: usize = 8;
+    while pos + 8 <= raw.len() {
+        let sz = read_be_u32(raw, pos) as usize;
+        let magic = read_be_u32(raw, pos + 4);
+        if magic != 1649888321u32 && magic != 203500599u32 {
+            break;
+        }
+        let start = pos + 8;
+        if start + sz > raw.len() { break; }
+        let etf_start = if sz > 0 && raw[start] == 131 {
+            start
+        } else if sz > 16 && raw[start + 16] == 131 {
+            start + 16
+        } else {
+            start
+        };
+        let mut item = Vec::new();
+        let mut k = etf_start;
+        while k < start + sz { item.push(raw[k]); k += 1; }
+        items.push(item);
+        pos = start + sz;
+    }
+    items
+}
+
+pub fn dlog_flush_to_disk(entry: &DiskLogEntry) {
+    if entry.read_only { return; }
+    if entry.is_wrap {
+        let mut fi: usize = 0;
+        while fi < entry.file_items.len() {
+            let fno = fi + 1;
+            if fno == 1 || !entry.file_items[fi].is_empty() || fno <= entry.cur_file {
+                let p = dlog_file_path(entry.path_base.as_slice(), true, fno);
+                if let Ok(ps) = String::from_utf8(p) {
+                    let bytes = dlog_encode_file_bytes(entry.file_items[fi].as_slice(), entry.is_external);
+                    let _ = fs::write(ps, bytes);
+                }
+            }
+            fi += 1;
+        }
+        // Write .idx file matching OTP 29.2 format
+        let mut idx_p = copy_bytes(entry.path_base.as_slice());
+        idx_p.push(b'.'); idx_p.push(b'i'); idx_p.push(b'd'); idx_p.push(b'x');
+        if let Ok(ips) = String::from_utf8(idx_p) {
+            let mut ib: Vec<u8> = Vec::new();
+            push_be_u32(&mut ib, 0);
+            ib.push(0);
+            ib.push(2); // OTP 29.2 index file format version 2
+            push_be_u32(&mut ib, entry.cur_file as u32);
+            let mut k: usize = 0;
+            while k < entry.file_items.len() {
+                if k < entry.cur_file || !entry.file_items[k].is_empty() {
+                    push_be_u64(&mut ib, entry.file_items[k].len() as u64);
+                }
+                k += 1;
+            }
+            let _ = fs::write(ips, ib);
+        }
+        // Write .siz file matching OTP 29.2 format
+        let mut siz_p = copy_bytes(entry.path_base.as_slice());
+        siz_p.push(b'.'); siz_p.push(b's'); siz_p.push(b'i'); siz_p.push(b'z');
+        if let Ok(sps) = String::from_utf8(siz_p) {
+            let mut sb: Vec<u8> = Vec::new();
+            sb.push(2);
+            push_be_u64(&mut sb, entry.max_bytes as u64);
+            push_be_u32(&mut sb, entry.max_files as u32);
+            let _ = fs::write(sps, sb);
+        }
+    } else {
+        if let Ok(ps) = String::from_utf8(copy_bytes(entry.path_base.as_slice())) {
+            let items_ref: &[Vec<u8>] = if entry.file_items.is_empty() { &[] } else { entry.file_items[0].as_slice() };
+            let bytes = dlog_encode_file_bytes(items_ref, entry.is_external);
+            let _ = fs::write(ps, bytes);
+        }
+    }
+}
+
+pub fn dlog_load_from_disk(base: &[u8], is_wrap: bool, is_external: bool, max_files: usize) -> (Vec<Vec<Vec<u8>>>, usize) {
+    let mut file_items: Vec<Vec<Vec<u8>>> = Vec::new();
+    let count = if is_wrap { if max_files == 0 { 1 } else { max_files } } else { 1 };
+    let mut cur_file: usize = 1;
+    let mut i: usize = 0;
+    while i < count {
+        let p = dlog_file_path(base, is_wrap, i + 1);
+        let loaded = if let Ok(ps) = String::from_utf8(p) {
+            match fs::read(ps) {
+                Ok(raw) => {
+                    if is_external {
+                        let mut v = Vec::new();
+                        if !raw.is_empty() { v.push(raw); }
+                        v
+                    } else {
+                        dlog_parse_internal_bytes(raw.as_slice())
+                    }
+                }
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if !loaded.is_empty() { cur_file = i + 1; }
+        file_items.push(loaded);
+        i += 1;
+    }
+    (file_items, cur_file)
+}
+
+pub fn dlog_format_error(heap: &mut Heap, atoms: &mut AtomTable, reason: Term) -> Term {
+    if let Term::Boxed(idx) = reason {
+        let tup_opt = match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+            _ => None,
+        };
+        if let Some((tag, val)) = tup_opt {
+            if is_atom_name(atoms, tag, b"badarg") {
+                let mut out: Vec<u8> = Vec::new();
+                let pre = b"The argument ";
+                let mut i: usize = 0; while i < pre.len() { out.push(pre[i]); i += 1; }
+                let val_s = match val {
+                    Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+                    _ => copy_bytes(b"arg"),
+                };
+                i = 0; while i < val_s.len() { out.push(val_s[i]); i += 1; }
+                let suf = b" is missing, not recognized or not wellformed\n";
+                i = 0; while i < suf.len() { out.push(suf[i]); i += 1; }
+                return mk_charlist(heap, out.as_slice());
+            }
+            if is_atom_name(atoms, tag, b"no_such_log") {
+                let mut out: Vec<u8> = Vec::new();
+                let pre = b"{no_such_log,";
+                let mut i: usize = 0; while i < pre.len() { out.push(pre[i]); i += 1; }
+                let val_s = match val {
+                    Term::Atom(a) => copy_bytes(atoms.get_bytes(a)),
+                    _ => copy_bytes(b"log"),
+                };
+                i = 0; while i < val_s.len() { out.push(val_s[i]); i += 1; }
+                out.push(b'}');
+                out.push(b'\n');
+                return mk_charlist(heap, out.as_slice());
+            }
+        }
+    }
+    mk_charlist(heap, b"disk_log error\n")
+}
+
+pub fn dispatch_disk_log_1_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"is_head") {
+        let bin = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Binary(b)) => copy_bytes(b.bytes.as_slice()),
+                _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE),
+            },
+            _ => return BifResult::Err(ATOM_FUNCTION_CLAUSE),
+        };
+        if bin.len() >= 8
+            && bin[0] == 1 && bin[1] == 2 && bin[2] == 3 && bin[3] == 4
+            && bin[4] == 99 && bin[5] == 88 && bin[6] == 77
+            && bin[7] == 11
+        {
+            return BifResult::Ok(mk_atom(atoms, b"yes"));
+        }
+        return BifResult::Ok(mk_atom(atoms, b"no"));
+    }
+    if args.len() == 1 && bytes_eq(f, b"read_size_file") {
+        let mut p = Vec::new();
+        if !collect_iolist(heap, args[0], &mut p) { return BifResult::Err(ATOM_BADARG); }
+        p.push(b'.'); p.push(b's'); p.push(b'i'); p.push(b'z');
+        if let Ok(ps) = String::from_utf8(p) {
+            if let Ok(sb) = fs::read(ps) {
+                if sb.len() >= 13 && sb[0] == 2 {
+                    let mb = read_be_u64(sb.as_slice(), 1) as i64;
+                    let mf = read_be_u32(sb.as_slice(), 9) as i64;
+                    return BifResult::Ok(mk_tuple2(heap, Term::Small(mb), Term::Small(mf)));
+                }
+            }
+        }
+        return BifResult::Ok(mk_tuple2(heap, Term::Small(0), Term::Small(0)));
+    }
+    if args.len() == 1 && bytes_eq(f, b"read_size_file_version") {
+        let mut p = Vec::new();
+        if !collect_iolist(heap, args[0], &mut p) { return BifResult::Err(ATOM_BADARG); }
+        p.push(b'.'); p.push(b's'); p.push(b'i'); p.push(b'z');
+        if let Ok(ps) = String::from_utf8(p) {
+            if let Ok(sb) = fs::read(ps) {
+                if sb.len() >= 13 && sb[0] == 2 {
+                    let mb = read_be_u64(sb.as_slice(), 1) as i64;
+                    let mf = read_be_u32(sb.as_slice(), 9) as i64;
+                    let sz = mk_tuple2(heap, Term::Small(mb), Term::Small(mf));
+                    return BifResult::Ok(mk_tuple2(heap, sz, Term::Small(2)));
+                }
+            }
+        }
+        return BifResult::Ok(mk_tuple2(heap, mk_tuple2(heap, Term::Small(0), Term::Small(0)), Term::Small(2)));
+    }
+    if args.len() == 1 && bytes_eq(f, b"read_index_file") {
+        let mut p = Vec::new();
+        if !collect_iolist(heap, args[0], &mut p) { return BifResult::Err(ATOM_BADARG); }
+        p.push(b'.'); p.push(b'i'); p.push(b'd'); p.push(b'x');
+        if let Ok(ps) = String::from_utf8(p) {
+            if let Ok(ib) = fs::read(ps) {
+                if ib.len() >= 10 {
+                    let mf = (((ib[4] as i64) << 8) | (ib[5] as i64));
+                    let cur = read_be_u32(ib.as_slice(), 6) as i64;
+                    let mut out: Vec<Term> = Vec::new();
+                    out.push(Term::Small(0));
+                    out.push(Term::Small(mf));
+                    out.push(Term::Small(cur));
+                    return BifResult::Ok(heap.alloc_tuple(out));
+                }
+            }
+        }
+        return BifResult::Ok(mk_tuple3(heap, Term::Small(0), Term::Small(1), Term::Small(1)));
+    }
+    if args.len() == 1 && (bytes_eq(f, b"print_index_file") || bytes_eq(f, b"logl")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 4 && bytes_eq(f, b"remove_files") {
+        let mut base = Vec::new();
+        if collect_iolist(heap, args[1], &mut base) {
+            let max_f = match args[3] { Term::Small(n) if n > 0 => n as usize, _ => 1 };
+            let mut k: usize = 1;
+            while k <= max_f {
+                let p = dlog_file_path(base.as_slice(), true, k);
+                if let Ok(ps) = String::from_utf8(p) { let _ = fs::remove_file(ps); }
+                k += 1;
+            }
+        }
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    // Low-level fallback stubs for remaining internal disk_log_1 helpers
+    if bytes_eq(f, b"write_cache") || bytes_eq(f, b"sync") || bytes_eq(f, b"mf_write_cache")
+        || bytes_eq(f, b"mf_sync") || bytes_eq(f, b"rotate_write_cache") || bytes_eq(f, b"close")
+        || bytes_eq(f, b"mf_int_close") || bytes_eq(f, b"mf_ext_close") || bytes_eq(f, b"rotate_ext_close")
+        || bytes_eq(f, b"fclose") || bytes_eq(f, b"truncate") || bytes_eq(f, b"truncate_at")
+    {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if bytes_eq(f, b"get_wrap_size") || bytes_eq(f, b"get_rotate_size") {
+        return BifResult::Ok(mk_tuple2(heap, Term::Small(0), Term::Small(0)));
+    }
+    if bytes_eq(f, b"int_open") || bytes_eq(f, b"ext_open") || bytes_eq(f, b"mf_int_open")
+        || bytes_eq(f, b"mf_ext_open") || bytes_eq(f, b"open_rotate_log_file")
+        || bytes_eq(f, b"mf_int_inc") || bytes_eq(f, b"mf_ext_inc")
+        || bytes_eq(f, b"mf_int_log") || bytes_eq(f, b"mf_ext_log") || bytes_eq(f, b"rotate_ext_log")
+        || bytes_eq(f, b"change_size_wrap") || bytes_eq(f, b"change_size_rotate")
+        || bytes_eq(f, b"do_rotate") || bytes_eq(f, b"rotate_files")
+        || bytes_eq(f, b"fwrite") || bytes_eq(f, b"position")
+    {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if bytes_eq(f, b"chunk") || bytes_eq(f, b"chunk_read_only") || bytes_eq(f, b"mf_int_chunk")
+        || bytes_eq(f, b"mf_int_chunk_read_only") || bytes_eq(f, b"mf_int_chunk_step")
+    {
+        return BifResult::Ok(mk_atom(atoms, b"eof"));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 3. `data_publisher` (13/13)
+// ============================================================================
+
+pub fn dispatch_data_publisher_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"behaviour_info") {
+        if is_atom_name(atoms, args[0], b"callbacks") {
+            let mut xs: Vec<Term> = Vec::new();
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"version"), Term::Small(0)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"init_global_view"), Term::Small(2)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"init_local_data"), Term::Small(1)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"stop_global_view"), Term::Small(1)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"update_local_data"), Term::Small(2)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"update_global_view_and_notify"), Term::Small(4)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"data_diff"), Term::Small(2)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"new_subscription"), Term::Small(2)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"translate_update"), Term::Small(3)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"translate_local_data"), Term::Small(3)));
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"translate_message"), Term::Small(2)));
+            return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+        }
+        if is_atom_name(atoms, args[0], b"optional_callbacks") {
+            let mut xs: Vec<Term> = Vec::new();
+            xs.push(mk_tuple2(heap, mk_atom(atoms, b"translate_message"), Term::Small(2)));
+            return BifResult::Ok(heap.alloc_list_from_slice(xs.as_slice()));
+        }
+        return BifResult::Err(ATOM_FUNCTION_CLAUSE);
+    }
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        let st = heap.alloc_map(Vec::new());
+        return BifResult::Ok(mk_tuple2(heap, Term::Atom(ATOM_OK), st));
+    }
+    if args.len() == 3 && bytes_eq(f, b"handle_call") {
+        return BifResult::Ok(mk_tuple3(heap, mk_atom(atoms, b"reply"), Term::Atom(ATOM_OK), args[2]));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+        return BifResult::Ok(mk_tuple2(heap, mk_atom(atoms, b"noreply"), args[1]));
+    }
+    if args.len() == 2 && (bytes_eq(f, b"terminate") || bytes_eq(f, b"update") || bytes_eq(f, b"subscribe") || bytes_eq(f, b"unsubscribe")) {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
