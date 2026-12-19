@@ -33,6 +33,24 @@ rm -rf "$WORK_DIR"
 if [ -d "$WORK_BASE" ]; then
   echo "=== Reusing cached stage0 std-base ($WORK_BASE) ==="
   cp -al "$WORK_BASE" "$WORK_DIR"
+  # Break hard links on any mutable per-build files so concurrent builds sharing std-base never collide.
+  rm -rf "$WORK_DIR/pieces"
+  rm -f "$WORK_DIR"/{Layout,Statics,Whole,BuiltIn,Definers,Ends,Count,items,seen,new,stubs,skipped,uncompiled,target.log,proof.log,antt-project.json} \
+        "$WORK_DIR"/*.log "$WORK_DIR"/Entries* "$WORK_DIR"/Piece* "$WORK_DIR"/Survey* \
+        "$WORK_DIR"/src/{Layout,Statics,Whole,Target,Compiled,BuiltIn,Definers,Ends}.antt \
+        "$WORK_DIR"/src/{Entries,StepSurvey,StepPiece,StepBuiltIn,StepDefiners,StepEnds,StepWhole,StepCount}*.antt
+  if [ -f "$WORK_BASE/src/Lib.antt" ]; then
+    cp --remove-destination "$WORK_BASE/src/Lib.antt" "$WORK_DIR/src/Lib.antt"
+    sed -Ei '/^pub mod (Layout|Statics|Whole|Target|Compiled|BuiltIn|Definers|Ends|Entries|StepSurvey|StepPiece|StepBuiltIn|StepDefiners|StepEnds|StepWhole|StepCount)/d' "$WORK_DIR/src/Lib.antt"
+  fi
+  # Filter out any Lib.antt entries whose .antt file doesn't exist in WORK_DIR/src
+  if [ -f "$WORK_DIR/src/Lib.antt" ]; then
+    awk -v dir="$WORK_DIR/src" '
+      /^pub mod / { f = dir "/" $3 ".antt"; if (system("test -f \"" f "\"") == 0) print; next }
+      { print }
+    ' "$WORK_DIR/src/Lib.antt" > "$WORK_DIR/src/Lib.antt.tmp"
+    mv "$WORK_DIR/src/Lib.antt.tmp" "$WORK_DIR/src/Lib.antt"
+  fi
 else
   echo "=== Cold stage0 build with full std (first run takes ~6-10 min) ==="
   mkdir -p "$WORK_DIR"

@@ -46,7 +46,7 @@ Target: **a BEAM Virtual Machine written in [Rattle](https://github.com/anthropi
     - **VM Core Corners**: **16 / 16** native Rattle (`.rt`) + formal AnTT proofs (`312 / 312` decls, `6,346` slow-kernel items).
     - **BIF Families, Drivers/Ports, & NIF-Equivalents**: **10 / 16** complete in Rattle `.rt`; **6 / 16** partial in Rattle `.rt` (exact remaining gaps itemized).
     - **OTP 29.2 `stdlib-8.1.3` (98) + `kernel-11.0.5` (104) Modules (202 Total)**:
-      - **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **10 / 202** (**230 exported stdlib/kernel functions**) — verified via `scripts/diff_rattle_native.sh` with **NO `stdlib/ebin` and NO `kernel/ebin` on the code path** (`phase_j_wave1_native`: **10 / 10 PASS** `=:=` vs OTP 29.2):
+      - **REWRITTEN IN RATTLE (`.rt`) [NO-OTP-BEAM DIFF-CHECKED]**: **20 / 202** (**502 exported stdlib/kernel functions**) — verified via `scripts/diff_rattle_native.sh` with **NO `stdlib/ebin` and NO `kernel/ebin` on the code path** (`phase_j_wave1_native` **10 / 10 PASS** + `phase_j_wave2_native` **11 / 11 PASS** = **21 / 21 PASS** `=:=` vs OTP 29.2):
         1. `math` (**26 / 26** exports in `bifs_math.rt`, pure-integer IEEE-754 softfloat)
         2. `base64` (**13 / 13** exports in `stdlib_pure.rt`: `standard`/`urlsafe`, `padding => true|false`, `mime_decode*`, `format_error/2`)
         3. `proplists` (**22 / 22** exports in `stdlib_pure.rt`: full property list manipulation, `expand/2`, `normalize/2`, `split/2`, `from_map/1`, `to_map/1,2`)
@@ -57,8 +57,18 @@ Target: **a BEAM Virtual Machine written in [Rattle](https://github.com/anthropi
         8. `maps` (**34 / 34** exports in `bifs_data.rt` + `bifs_extra.rt` + `vm.rt`: incl. `iterator/1,2` ordered/reversed/custom-comparator, `next/1`, `is_iterator_valid/1`, `with/2`, `without/2`, `intersect/2`, `intersect_with/3`, `merge_with/3`, `filter/2`, `filtermap/2`, `fold/3`, `foreach/2`, `map/2`, `update_with/3,4`, `groups_from_list/2,3`)
         9. `binary` (**31 / 31** exports in `bifs_data.rt` + `bifs_extra.rt` + `vm.rt`: incl. `encode_hex/1,2`, `decode_hex/1`, `join/2`, `referenced_byte_size/1`, negative-length `part/2,3` & `bin_to_list/2,3`, `scope`/`insert_replaced`/fun `replace/3,4`)
         10. `erl_posix_msg` (**1 / 1** `kernel` export in `stdlib_collections.rt`: exact 143-entry OTP 29.2 POSIX message table + unknown fallback)
-      - **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **22 / 202**
-      - **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **153 / 202** (each assigned to dependency-ordered Wave 1..6)
+        11. `lists` (**91 / 91** exports in `bifs_data.rt` + `stdlib_lists.rt` + `vm.rt`: all 65 pure + all 26 HOF exports incl. `zip/3`, `zip3/4`, `uniq/2`, `search/2`, `merge3`/`rmerge3`/`umerge3`/`rumerge3`, `keymerge`/`rkeymerge`/`ukeymerge`/`rukeymerge`)
+        12. `dict` (**21 / 21** exports in `stdlib_trees.rt` + `vm.rt`: exact OTP `{dict, ...}` 9-tuple + HOFs `update/3,4`, `fold/3`, `map/2`, `filter/2`, `merge/3`)
+        13. `gb_sets` (**42 / 42** exports in `stdlib_trees.rt` + `vm.rt`: exact `{Size, Tree}` + ordered/reversed iterators + `iterator_from` + HOFs)
+        14. `gb_trees` (**31 / 31** exports in `stdlib_trees.rt` + `vm.rt`: exact `{Size, Tree}` + ordered/reversed iterators + `iterator_from` + `map/2`)
+        15. `random` (**8 / 8** exports in `stdlib_trees.rt` + `vm.rt`: exact Wichmann-Hill PRNG + `random_seed` process dict state)
+        16. `calendar` (**36 / 36** exports in `stdlib_sys.rt`: Gregorian math, ISO week, RFC 3339 format/parse, system/universal/local time)
+        17. `filename` (**19 / 19** exports in `stdlib_sys.rt`: POSIX path ops in list & binary dual mode, XDG `basedir/2,3`)
+        18. `erl_anno` (**19 / 19** exports in `stdlib_sys.rt`: AST annotations, getters/setters, `from_term`/`to_term`)
+        19. `erl_bits` (**4 / 4** exports in `stdlib_sys.rt`: bit-syntax type resolution & `as_list/1`)
+        20. `erl_abstract_code` (**1 / 1** export in `stdlib_sys.rt`: `debug_info/4`)
+      - **PARTIALLY REWRITTEN IN RATTLE (`.rt`)**: **21 / 202**
+      - **NOT YET REWRITTEN (RUNS OTP `.beam`)**: **144 / 202** (each assigned to dependency-ordered Wave 2..6)
       - **BLOCKED (stage0 syscalls / deferred compiler / Windows / dynamic `.so` / 0 exports)**: **17 / 202**
   - **Strict Honesty Rule**: Executing OTP's compiled `.beam` stdlib/kernel on our VM does **NOT** count as rewritten in Rattle; a module only advances to `REWRITTEN IN RATTLE (.rt)` after its full public API runs natively in `crates/beam_vm/src/*.rt` and passes `scripts/diff_rattle_native.sh` with zero OTP `.beam` directories on the code path.
 - **Final Phase (Explicitly Deferred by User Order) — Erlang Compiler**: Explicitly out of scope until the full BEAM VM is complete (loads precompiled `.beam` files produced by real `erlc`; **not** counted as a current gap).

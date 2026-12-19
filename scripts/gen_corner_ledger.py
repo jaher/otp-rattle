@@ -54,11 +54,20 @@ FULL_RATTLE_MODULES = {
     "maps": ("bifs_data.rt, bifs_extra.rt, vm.rt", "phase_j_wave1_native:native_maps_all34/0", "all 34/34 OTP 29.2 maps exports (incl. iterators ordered/reversed/custom-cmp, HOFs, groups_from_list)"),
     "binary": ("bifs_data.rt, bifs_extra.rt, vm.rt", "phase_j_wave1_native:native_binary_all31/0", "all 31/31 OTP 29.2 binary exports (incl. encode/decode_hex, join, negative part/bin_to_list, scope/insert_replaced/fun replace)"),
     "erl_posix_msg": ("stdlib_collections.rt, vm.rt", "phase_j_wave1_native:native_erl_posix_msg_all1/0", "all 1/1 OTP 29.2 kernel erl_posix_msg exports (exact 143-entry POSIX message table + unknown fallback)"),
+    "lists": ("bifs_data.rt, stdlib_lists.rt, vm.rt", "phase_j_wave2_native:native_lists_{pure_all65,hof_all26}/0", "all 91/91 OTP 29.2 lists exports (65 pure + 26 HOFs incl. zip/3, zip3/4, uniq/2, search/2, merge3, rkeymerge)"),
+    "dict": ("stdlib_trees.rt, vm.rt", "phase_j_wave2_native:native_dict_all21/0", "all 21/21 OTP 29.2 dict exports (exact {dict,...} 9-tuple + HOFs update/fold/map/filter/merge)"),
+    "gb_sets": ("stdlib_trees.rt, vm.rt", "phase_j_wave2_native:native_gb_sets_all42/0", "all 42/42 OTP 29.2 gb_sets exports (exact {Size,Tree} + ordered/reversed iterators + HOFs)"),
+    "gb_trees": ("stdlib_trees.rt, vm.rt", "phase_j_wave2_native:native_gb_trees_all31/0", "all 31/31 OTP 29.2 gb_trees exports (exact {Size,Tree} + ordered/reversed iterators + map/2)"),
+    "random": ("stdlib_trees.rt, vm.rt", "phase_j_wave2_native:native_random_all8/0", "all 8/8 OTP 29.2 random exports (exact Wichmann-Hill PRNG + process dict state)"),
+    "calendar": ("stdlib_sys.rt, vm.rt", "phase_j_wave2_native:native_calendar_all36/0", "all 36/36 OTP 29.2 calendar exports (Gregorian math, ISO week, RFC 3339, system/universal/local time)"),
+    "filename": ("stdlib_sys.rt, vm.rt", "phase_j_wave2_native:native_filename_all19/0", "all 19/19 OTP 29.2 filename exports (POSIX list & binary dual mode, XDG basedir)"),
+    "erl_anno": ("stdlib_sys.rt, vm.rt", "phase_j_wave2_native:native_erl_anno_all19/0", "all 19/19 OTP 29.2 erl_anno exports (AST annotation getters/setters/serialization)"),
+    "erl_bits": ("stdlib_sys.rt, vm.rt", "phase_j_wave2_native:native_erl_bits_all4/0", "all 4/4 OTP 29.2 erl_bits exports (bit-syntax type resolution & as_list)"),
+    "erl_abstract_code": ("stdlib_sys.rt, vm.rt", "phase_j_wave2_native:native_erl_abstract_code_all1/0", "all 1/1 OTP 29.2 erl_abstract_code exports (debug_info/4)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
 PARTIAL_RATTLE_MODULES = {
-    "lists": ("bifs_data.rt", "Wave 2", "reverse/member/keyfind/keymember/keysearch/keyreplace/keydelete/keystore/sort/usort in .rt; HOFs & remaining ~50 fns still run OTP lists.beam"),
     "unicode": ("bifs_extra.rt", "Wave 2", "characters_to_binary/1..3, characters_to_list/1,2, bin_is_7bit/1 in .rt; NFC/NFD/NFKC/NFKD normalization runs OTP unicode.beam"),
     "ets": ("ets.rt, vm.rt", "Wave 3", "new/insert/insert_new/lookup/lookup_element/member/delete/delete_object/delete_all_objects/tab2list/first/last/next/prev/*_lookup/info/1,2/update_element/3,4/update_counter/3,4/select/1,2,3/select_reverse/1,2,3/select_delete/select_count/match/match_object/match_delete/match_spec_compile/is_compiled_ms/match_spec_run/match_spec_run_r/safe_fixtable/take/all/whereis in .rt; tab2file/file2tab/foldl/foldr/fun2ms run OTP ets.beam"),
     "re": ("re_engine.rt, vm.rt", "Wave 3", "Pure-Rattle backtracking regex engine (compile/run/replace/split/version); PCRE2 advanced features (lookbehind/atomic groups) not yet implemented"),

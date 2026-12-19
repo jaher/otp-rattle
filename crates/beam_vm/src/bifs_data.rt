@@ -158,7 +158,7 @@ pub fn dispatch_lists_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args:
             }
         }
     }
-    if args.len() == 3 && (bytes_eq(name, b"keyfind") || bytes_eq(name, b"keymember") || bytes_eq(name, b"keysearch")) {
+    if args.len() == 3 && (bytes_eq(name, b"keyfind") || bytes_eq(name, b"keymember")) {
         let key = args[0];
         let pos = match args[1] {
             Term::Small(n) if n >= 1 => n as usize,
@@ -188,12 +188,6 @@ pub fn dispatch_lists_bif(heap: &mut Heap, atoms: &AtomTable, name: &[u8], args:
                         if matched {
                             if bytes_eq(name, b"keymember") {
                                 return BifResult::Ok(bool_term(true));
-                            }
-                            if bytes_eq(name, b"keysearch") {
-                                let mut tup = Vec::new();
-                                tup.push(Term::Atom(atoms.lookup(b"value").unwrap_or(ATOM_OK)));
-                                tup.push(elem_term);
-                                return BifResult::Ok(heap.alloc_tuple(tup));
                             }
                             return BifResult::Ok(elem_term);
                         }

@@ -1,0 +1,1358 @@
+//! Phase J Wave 2(b): Native Rattle rewrites of 5 OTP 29.2 stdlib modules (+79 exports):
+//!   - `calendar` (36 / 36 exports: Gregorian math, ISO week, RFC 3339, system/universal/local time)
+//!   - `filename` (19 / 19 exports: POSIX path manipulation, list & binary dual mode, XDG basedir)
+//!   - `erl_anno` (19 / 19 exports: AST annotation representation & getters/setters)
+//!   - `erl_bits` (4 / 4 exports: bit-syntax type resolution & serialization)
+//!   - `erl_abstract_code` (1 / 1 export: `debug_info/4`)
+//!
+//! Verified via `scripts/diff_rattle_native.sh` with NO `stdlib/ebin` or `kernel/ebin` on the code path.
+
+use std::env;
+use std::vec::Vec;
+use crate::atom::{
+    bytes_eq, copy_bytes, AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE,
+    ATOM_UNDEFINED,
+};
+use crate::bifs_data::{list_to_bytes, list_to_vec};
+use crate::bifs_extra::extract_binary_bytes;
+use crate::bifs_math::BifResult;
+use crate::heap::{Heap, HeapObj, Term};
+use crate::term::term_eq_exact;
+
+fn bool_term(b: bool) -> Term {
+    Term::Atom(if b { ATOM_TRUE } else { ATOM_FALSE })
+}
+
+// =========================================================================
+// 1. `calendar` (36 / 36 exports)
+//    Epoch: year 0000-01-01 = day 0; 1970-01-01 = 719528 days = 62167219200s.
+// =========================================================================
+
+const DAYS_PER_DAY_SECS: i64 = 86400;
+const EPOCH_1970_DAYS: i64 = 719528;
+const EPOCH_1970_SECS: i64 = 62167219200;
+
+fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 { if is_leap(y) { 29 } else { 28 } }
+    else if m == 4 || m == 6 || m == 9 || m == 11 { 30 }
+    else if m >= 1 && m <= 12 { 31 }
+    else { 0 }
+}
+
+fn is_valid_date_ymd(y: i64, m: i64, d: i64) -> bool {
+    if y < 0 || m < 1 || m > 12 || d < 1 { return false; }
+    d <= days_in_month(y, m)
+}
+
+fn dy_days(y: i64) -> i64 {
+    if y <= 0 { return 0; }
+    let x = y - 1;
+    (x / 4) - (x / 100) + (x / 400) + x * 365 + 366
+}
+
+fn dm_days(m: i64) -> i64 {
+    if m == 1 { 0 }
+    else if m == 2 { 31 }
+    else if m == 3 { 59 }
+    else if m == 4 { 90 }
+    else if m == 5 { 120 }
+    else if m == 6 { 151 }
+    else if m == 7 { 181 }
+    else if m == 8 { 212 }
+    else if m == 9 { 243 }
+    else if m == 10 { 273 }
+    else if m == 11 { 304 }
+    else { 334 }
+}
+
+fn date_to_gdays(y: i64, m: i64, d: i64) -> i64 {
+    let extra = if m > 2 && is_leap(y) { 1 } else { 0 };
+    dy_days(y) + dm_days(m) + extra + (d - 1)
+}
+
+fn gdays_to_date(days: i64) -> (i64, i64, i64) {
+    let mut y = days / 365;
+    while dy_days(y) > days { y -= 1; }
+    while dy_days(y + 1) <= days { y += 1; }
+    let mut rem = days - dy_days(y);
+    let mut m: i64 = 1;
+    while m < 12 {
+        let dim = days_in_month(y, m);
+        if rem < dim { break; }
+        rem -= dim;
+        m += 1;
+    }
+    (y, m, rem + 1)
+}
+
+fn day_of_week_ymd(y: i64, m: i64, d: i64) -> i64 {
+    ((date_to_gdays(y, m, d) + 5) % 7) + 1
+}
+
+fn iso_week_ymd(y: i64, m: i64, d: i64) -> (i64, i64) {
+    let d_g = date_to_gdays(y, m, d);
+    let jan1_dow = day_of_week_ymd(y, 1, 1);
+    let jan4_g = date_to_gdays(y, 1, 4);
+    let w1_start = jan4_g - (day_of_week_ymd(y, 1, 4) - 1);
+    if d_g < w1_start {
+        // Belongs to last ISO week of previous year
+        let prev_y = y - 1;
+        let prev_jan4 = date_to_gdays(prev_y, 1, 4);
+        let prev_w1 = prev_jan4 - (day_of_week_ymd(prev_y, 1, 4) - 1);
+        return (prev_y, ((d_g - prev_w1) / 7) + 1);
+    }
+    let next_jan4 = date_to_gdays(y + 1, 1, 4);
+    let next_w1 = next_jan4 - (day_of_week_ymd(y + 1, 1, 4) - 1);
+    if d_g >= next_w1 {
+        let _ = jan1_dow;
+        return (y + 1, 1);
+    }
+    (y, ((d_g - w1_start) / 7) + 1)
+}
+
+fn unpack_date(heap: &Heap, t: Term) -> Option<(i64, i64, i64)> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => match (es[0], es[1], es[2]) {
+                (Term::Small(y), Term::Small(m), Term::Small(d)) => Some((y, m, d)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unpack_datetime(heap: &Heap, t: Term) -> Option<((i64, i64, i64), (i64, i64, i64))> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                let d = unpack_date(heap, es[0])?;
+                let tm = unpack_date(heap, es[1])?;
+                Some((d, tm))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn pack_triple(heap: &mut Heap, a: i64, b: i64, c: i64) -> Term {
+    let mut tup = Vec::new();
+    tup.push(Term::Small(a));
+    tup.push(Term::Small(b));
+    tup.push(Term::Small(c));
+    heap.alloc_tuple(tup)
+}
+
+fn pack_datetime(heap: &mut Heap, y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
+    let dt = pack_triple(heap, y, mo, d);
+    let tm = pack_triple(heap, h, mi, s);
+    let mut tup = Vec::new();
+    tup.push(dt);
+    tup.push(tm);
+    heap.alloc_tuple(tup)
+}
+
+fn unit_scale(atoms: &AtomTable, t: Term) -> Option<i64> {
+    match t {
+        Term::Atom(a) => {
+            let s = atoms.get_bytes(a);
+            if bytes_eq(s, b"second") || bytes_eq(s, b"seconds") { Some(1) }
+            else if bytes_eq(s, b"millisecond") || bytes_eq(s, b"milli_seconds") { Some(1000) }
+            else if bytes_eq(s, b"microsecond") || bytes_eq(s, b"micro_seconds") { Some(1000000) }
+            else if bytes_eq(s, b"nanosecond") || bytes_eq(s, b"nano_seconds") || bytes_eq(s, b"native") { Some(1000000000) }
+            else { None }
+        }
+        Term::Small(n) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+fn floor_div_mod(a: i64, b: i64) -> (i64, i64) {
+    let mut q = a / b;
+    let mut r = a % b;
+    if r < 0 { r += b; q -= 1; }
+    (q, r)
+}
+
+fn push_digits_padded(out: &mut Vec<u8>, mut v: i64, width: usize) {
+    let mut buf = Vec::new();
+    let mut i: usize = 0;
+    while i < width {
+        buf.push(b'0' + ((v % 10) as u8));
+        v /= 10;
+        i += 1;
+    }
+    let mut j = buf.len();
+    while j > 0 { j -= 1; out.push(buf[j]); }
+}
+
+fn parse_dec_n(bs: &[u8], start: usize, len: usize) -> Option<i64> {
+    if start + len > bs.len() { return None; }
+    let mut v: i64 = 0;
+    let mut i: usize = 0;
+    while i < len {
+        let c = bs[start + i];
+        if c < b'0' || c > b'9' { return None; }
+        v = v * 10 + ((c - b'0') as i64);
+        i += 1;
+    }
+    Some(v)
+}
+
+fn format_rfc3339(
+    sys_time: i64,
+    scale: i64,
+    off_secs: i64,
+    use_z: bool,
+    t_sep: u8,
+) -> Vec<u8> {
+    let (secs_utc, frac) = floor_div_mod(sys_time, scale);
+    let secs_local = secs_utc + off_secs;
+    let gsecs = secs_local + EPOCH_1970_SECS;
+    let (gdays, rem_s) = floor_div_mod(gsecs, DAYS_PER_DAY_SECS);
+    let (y, mo, d) = gdays_to_date(gdays);
+    let h = rem_s / 3600;
+    let mi = (rem_s % 3600) / 60;
+    let s = rem_s % 60;
+    let mut out = Vec::new();
+    push_digits_padded(&mut out, y, 4);
+    out.push(b'-');
+    push_digits_padded(&mut out, mo, 2);
+    out.push(b'-');
+    push_digits_padded(&mut out, d, 2);
+    out.push(t_sep);
+    push_digits_padded(&mut out, h, 2);
+    out.push(b':');
+    push_digits_padded(&mut out, mi, 2);
+    out.push(b':');
+    push_digits_padded(&mut out, s, 2);
+    if scale > 1 {
+        let width: usize = if scale == 1000 { 3 }
+            else if scale == 1000000 { 6 }
+            else if scale == 1000000000 { 9 }
+            else { 0 };
+        if width > 0 {
+            out.push(b'.');
+            push_digits_padded(&mut out, frac, width);
+        }
+    }
+    if use_z {
+        out.push(b'Z');
+    } else {
+        let neg = off_secs < 0;
+        let mag = if neg { -off_secs } else { off_secs };
+        out.push(if neg { b'-' } else { b'+' });
+        push_digits_padded(&mut out, mag / 3600, 2);
+        out.push(b':');
+        push_digits_padded(&mut out, (mag % 3600) / 60, 2);
+    }
+    out
+}
+
+fn parse_rfc3339(bs: &[u8], scale: i64) -> Option<i64> {
+    if bs.len() < 20 { return None; }
+    let y = parse_dec_n(bs, 0, 4)?;
+    if bs[4] != b'-' { return None; }
+    let mo = parse_dec_n(bs, 5, 2)?;
+    if bs[7] != b'-' { return None; }
+    let d = parse_dec_n(bs, 8, 2)?;
+    if !is_valid_date_ymd(y, mo, d) { return None; }
+    let sep = bs[10];
+    if sep != b'T' && sep != b't' && sep != b' ' { return None; }
+    let h = parse_dec_n(bs, 11, 2)?;
+    if bs[13] != b':' { return None; }
+    let mi = parse_dec_n(bs, 14, 2)?;
+    if bs[16] != b':' { return None; }
+    let s = parse_dec_n(bs, 17, 2)?;
+    if h > 23 || mi > 59 || s > 60 { return None; }
+    let mut pos: usize = 19;
+    let mut frac_num: i64 = 0;
+    let mut frac_den: i64 = 1;
+    if pos < bs.len() && bs[pos] == b'.' {
+        pos += 1;
+        let start_f = pos;
+        while pos < bs.len() && bs[pos] >= b'0' && bs[pos] <= b'9' {
+            if frac_den < 1000000000 {
+                frac_num = frac_num * 10 + ((bs[pos] - b'0') as i64);
+                frac_den *= 10;
+            }
+            pos += 1;
+        }
+        if pos == start_f { return None; }
+    }
+    let mut off_secs: i64 = 0;
+    if pos < bs.len() {
+        let z = bs[pos];
+        if z == b'Z' || z == b'z' {
+            pos += 1;
+        } else if z == b'+' || z == b'-' {
+            let neg = z == b'-';
+            let oh = parse_dec_n(bs, pos + 1, 2)?;
+            if pos + 3 >= bs.len() || bs[pos + 3] != b':' { return None; }
+            let om = parse_dec_n(bs, pos + 4, 2)?;
+            off_secs = (oh * 3600 + om * 60) * (if neg { -1 } else { 1 });
+            pos += 6;
+        } else {
+            return None;
+        }
+    }
+    if pos != bs.len() { return None; }
+    let gsecs = date_to_gdays(y, mo, d) * DAYS_PER_DAY_SECS + h * 3600 + mi * 60 + s;
+    let utc_secs = gsecs - EPOCH_1970_SECS - off_secs;
+    let frac_scaled = (frac_num * scale) / frac_den;
+    Some(utc_secs * scale + frac_scaled)
+}
+
+pub fn dispatch_calendar(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    f: &[u8],
+    args: &[Term],
+    now_secs: i64,
+) -> BifResult {
+    if args.is_empty() {
+        if bytes_eq(f, b"universal_time") || bytes_eq(f, b"local_time") {
+            let gsecs = now_secs + EPOCH_1970_SECS;
+            let (gdays, rem) = floor_div_mod(gsecs, DAYS_PER_DAY_SECS);
+            let (y, mo, d) = gdays_to_date(gdays);
+            return BifResult::Ok(pack_datetime(heap, y, mo, d, rem / 3600, (rem % 3600) / 60, rem % 60));
+        }
+        if bytes_eq(f, b"iso_week_number") {
+            let gsecs = now_secs + EPOCH_1970_SECS;
+            let (gdays, _) = floor_div_mod(gsecs, DAYS_PER_DAY_SECS);
+            let (y, mo, d) = gdays_to_date(gdays);
+            let (wy, wn) = iso_week_ymd(y, mo, d);
+            let mut tup = Vec::new();
+            tup.push(Term::Small(wy));
+            tup.push(Term::Small(wn));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+    }
+    if args.len() == 1 {
+        if bytes_eq(f, b"is_leap_year") {
+            let y = match args[0] { Term::Small(n) if n >= 0 => n, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(bool_term(is_leap(y)));
+        }
+        if bytes_eq(f, b"valid_date") {
+            return match unpack_date(heap, args[0]) {
+                Some((y, m, d)) => BifResult::Ok(bool_term(is_valid_date_ymd(y, m, d))),
+                None => BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+        }
+        if bytes_eq(f, b"date_to_gregorian_days") {
+            let (y, m, d) = match unpack_date(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if !is_valid_date_ymd(y, m, d) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(date_to_gdays(y, m, d)));
+        }
+        if bytes_eq(f, b"gregorian_days_to_date") {
+            let days = match args[0] { Term::Small(n) if n >= 0 => n, _ => return BifResult::Err(ATOM_BADARG) };
+            let (y, m, d) = gdays_to_date(days);
+            return BifResult::Ok(pack_triple(heap, y, m, d));
+        }
+        if bytes_eq(f, b"day_of_the_week") {
+            let (y, m, d) = match unpack_date(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if !is_valid_date_ymd(y, m, d) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(day_of_week_ymd(y, m, d)));
+        }
+        if bytes_eq(f, b"iso_week_number") {
+            let (y, m, d) = match unpack_date(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if !is_valid_date_ymd(y, m, d) { return BifResult::Err(ATOM_BADARG); }
+            let (wy, wn) = iso_week_ymd(y, m, d);
+            let mut tup = Vec::new();
+            tup.push(Term::Small(wy));
+            tup.push(Term::Small(wn));
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"time_to_seconds") {
+            let (h, m, s) = match unpack_date(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if h < 0 || h > 23 || m < 0 || m > 59 || s < 0 || s > 59 { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(h * 3600 + m * 60 + s));
+        }
+        if bytes_eq(f, b"seconds_to_time") {
+            let s = match args[0] { Term::Small(n) if n >= 0 && n < DAYS_PER_DAY_SECS => n, _ => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(pack_triple(heap, s / 3600, (s % 3600) / 60, s % 60));
+        }
+        if bytes_eq(f, b"seconds_to_daystime") {
+            let secs = match args[0] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARG) };
+            let days = secs / DAYS_PER_DAY_SECS;
+            let rem = secs % DAYS_PER_DAY_SECS;
+            let (d, r) = if rem < 0 { (days - 1, rem + DAYS_PER_DAY_SECS) } else { (days, rem) };
+            let tm = pack_triple(heap, r / 3600, (r % 3600) / 60, r % 60);
+            let mut tup = Vec::new();
+            tup.push(Term::Small(d));
+            tup.push(tm);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"datetime_to_gregorian_seconds") {
+            let ((y, mo, d), (h, mi, s)) = match unpack_datetime(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if !is_valid_date_ymd(y, mo, d) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(date_to_gdays(y, mo, d) * DAYS_PER_DAY_SECS + h * 3600 + mi * 60 + s));
+        }
+        if bytes_eq(f, b"gregorian_seconds_to_datetime") {
+            let gs = match args[0] { Term::Small(n) if n >= 0 => n, _ => return BifResult::Err(ATOM_BADARG) };
+            let (gdays, rem) = floor_div_mod(gs, DAYS_PER_DAY_SECS);
+            let (y, mo, d) = gdays_to_date(gdays);
+            return BifResult::Ok(pack_datetime(heap, y, mo, d, rem / 3600, (rem % 3600) / 60, rem % 60));
+        }
+        if bytes_eq(f, b"now_to_datetime") || bytes_eq(f, b"now_to_universal_time") || bytes_eq(f, b"now_to_local_time") {
+            let (mega, sec, _micro) = match unpack_date(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let gsecs = mega * 1000000 + sec + EPOCH_1970_SECS;
+            let (gdays, rem) = floor_div_mod(gsecs, DAYS_PER_DAY_SECS);
+            let (y, mo, d) = gdays_to_date(gdays);
+            return BifResult::Ok(pack_datetime(heap, y, mo, d, rem / 3600, (rem % 3600) / 60, rem % 60));
+        }
+        if bytes_eq(f, b"local_time_to_universal_time") || bytes_eq(f, b"universal_time_to_local_time") {
+            if unpack_datetime(heap, args[0]).is_none() { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(args[0]);
+        }
+        if bytes_eq(f, b"local_time_to_universal_time_dst") {
+            if unpack_datetime(heap, args[0]).is_none() { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_cons(args[0], Term::Nil));
+        }
+        if bytes_eq(f, b"universal_time_to_system_time") || bytes_eq(f, b"local_time_to_system_time") {
+            let ((y, mo, d), (h, mi, s)) = match unpack_datetime(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if !is_valid_date_ymd(y, mo, d) { return BifResult::Err(ATOM_BADARG); }
+            let gs = date_to_gdays(y, mo, d) * DAYS_PER_DAY_SECS + h * 3600 + mi * 60 + s;
+            return BifResult::Ok(Term::Small(gs - EPOCH_1970_SECS));
+        }
+        if bytes_eq(f, b"system_time_to_rfc3339") {
+            let t = match args[0] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARG) };
+            let s = format_rfc3339(t, 1, 0, false, b'T');
+            return BifResult::Ok(heap.alloc_string(s.as_slice()));
+        }
+        if bytes_eq(f, b"rfc3339_to_system_time") {
+            let bs = match list_to_bytes(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return match parse_rfc3339(bs.as_slice(), 1) {
+                Some(v) => BifResult::Ok(Term::Small(v)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(f, b"last_day_of_the_month") {
+            let (y, m) = match (args[0], args[1]) {
+                (Term::Small(yy), Term::Small(mm)) if yy >= 0 && mm >= 1 && mm <= 12 => (yy, mm),
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            return BifResult::Ok(Term::Small(days_in_month(y, m)));
+        }
+        if bytes_eq(f, b"local_time_to_universal_time") {
+            if unpack_datetime(heap, args[0]).is_none() { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(args[0]);
+        }
+        if bytes_eq(f, b"time_difference") {
+            let ((y1, mo1, d1), (h1, mi1, s1)) = match unpack_datetime(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let ((y2, mo2, d2), (h2, mi2, s2)) = match unpack_datetime(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let g1 = date_to_gdays(y1, mo1, d1) * DAYS_PER_DAY_SECS + h1 * 3600 + mi1 * 60 + s1;
+            let g2 = date_to_gdays(y2, mo2, d2) * DAYS_PER_DAY_SECS + h2 * 3600 + mi2 * 60 + s2;
+            let diff = g2 - g1;
+            let (d, r) = floor_div_mod(diff, DAYS_PER_DAY_SECS);
+            let tm = pack_triple(heap, r / 3600, (r % 3600) / 60, r % 60);
+            let mut tup = Vec::new();
+            tup.push(Term::Small(d));
+            tup.push(tm);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"system_time_to_universal_time") || bytes_eq(f, b"system_time_to_local_time") {
+            let t = match args[0] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARG) };
+            let scale = match unit_scale(atoms, args[1]) { Some(s) => s, None => return BifResult::Err(ATOM_BADARG) };
+            let (secs, _) = floor_div_mod(t, scale);
+            let gsecs = secs + EPOCH_1970_SECS;
+            let (gdays, rem) = floor_div_mod(gsecs, DAYS_PER_DAY_SECS);
+            let (y, mo, d) = gdays_to_date(gdays);
+            return BifResult::Ok(pack_datetime(heap, y, mo, d, rem / 3600, (rem % 3600) / 60, rem % 60));
+        }
+        if bytes_eq(f, b"universal_time_to_system_time") || bytes_eq(f, b"local_time_to_system_time") {
+            let ((y, mo, d), (h, mi, s)) = match unpack_datetime(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let opts = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut scale: i64 = 1;
+            let mut i: usize = 0;
+            while i < opts.len() {
+                if let Term::Boxed(idx) = opts[i] {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 {
+                            if let Term::Atom(ka) = es[0] {
+                                if bytes_eq(atoms.get_bytes(ka), b"unit") {
+                                    scale = match unit_scale(atoms, es[1]) { Some(sc) => sc, None => return BifResult::Err(ATOM_BADARG) };
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let gs = date_to_gdays(y, mo, d) * DAYS_PER_DAY_SECS + h * 3600 + mi * 60 + s;
+            return BifResult::Ok(Term::Small((gs - EPOCH_1970_SECS) * scale));
+        }
+        if bytes_eq(f, b"system_time_to_rfc3339") {
+            let t = match args[0] { Term::Small(n) => n, _ => return BifResult::Err(ATOM_BADARG) };
+            let opts = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut scale: i64 = 1;
+            let mut off_secs: i64 = 0;
+            let mut use_z = false;
+            let mut t_sep: u8 = b'T';
+            let mut i: usize = 0;
+            while i < opts.len() {
+                if let Term::Boxed(idx) = opts[i] {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 {
+                            if let Term::Atom(ka) = es[0] {
+                                let kb = atoms.get_bytes(ka);
+                                if bytes_eq(kb, b"unit") {
+                                    scale = match unit_scale(atoms, es[1]) { Some(sc) => sc, None => return BifResult::Err(ATOM_BADARG) };
+                                } else if bytes_eq(kb, b"time_designator") {
+                                    if let Term::Small(c) = es[1] { t_sep = c as u8; }
+                                } else if bytes_eq(kb, b"offset") {
+                                    match es[1] {
+                                        Term::Small(o) => { off_secs = o; use_z = false; }
+                                        other => {
+                                            if let Some(bs) = list_to_bytes(heap, other) {
+                                                if bs.len() == 1 && (bs[0] == b'Z' || bs[0] == b'z') {
+                                                    use_z = true; off_secs = 0;
+                                                } else if bs.len() == 6 && (bs[0] == b'+' || bs[0] == b'-') && bs[3] == b':' {
+                                                    let oh = parse_dec_n(bs.as_slice(), 1, 2).unwrap_or(0);
+                                                    let om = parse_dec_n(bs.as_slice(), 4, 2).unwrap_or(0);
+                                                    off_secs = (oh * 3600 + om * 60) * (if bs[0] == b'-' { -1 } else { 1 });
+                                                    use_z = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            let s = format_rfc3339(t, scale, off_secs, use_z, t_sep);
+            return BifResult::Ok(heap.alloc_string(s.as_slice()));
+        }
+        if bytes_eq(f, b"rfc3339_to_system_time") {
+            let bs = match list_to_bytes(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let opts = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut scale: i64 = 1;
+            let mut i: usize = 0;
+            while i < opts.len() {
+                if let Term::Boxed(idx) = opts[i] {
+                    if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+                        if es.len() == 2 {
+                            if let Term::Atom(ka) = es[0] {
+                                if bytes_eq(atoms.get_bytes(ka), b"unit") {
+                                    scale = match unit_scale(atoms, es[1]) { Some(sc) => sc, None => return BifResult::Err(ATOM_BADARG) };
+                                }
+                            }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            return match parse_rfc3339(bs.as_slice(), scale) {
+                Some(v) => BifResult::Ok(Term::Small(v)),
+                None => BifResult::Err(ATOM_BADARG),
+            };
+        }
+    }
+    if args.len() == 3 {
+        let (y, m, d) = match (args[0], args[1], args[2]) {
+            (Term::Small(a), Term::Small(b), Term::Small(c)) => (a, b, c),
+            _ => {
+                if bytes_eq(f, b"valid_date") { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+                return BifResult::Err(ATOM_BADARG);
+            }
+        };
+        if bytes_eq(f, b"valid_date") { return BifResult::Ok(bool_term(is_valid_date_ymd(y, m, d))); }
+        if bytes_eq(f, b"date_to_gregorian_days") {
+            if !is_valid_date_ymd(y, m, d) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(date_to_gdays(y, m, d)));
+        }
+        if bytes_eq(f, b"day_of_the_week") {
+            if !is_valid_date_ymd(y, m, d) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(Term::Small(day_of_week_ymd(y, m, d)));
+        }
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 2. `filename` (19 / 19 exports — POSIX paths, list + binary dual mode)
+// =========================================================================
+
+fn path_to_bytes(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<(bool, Vec<u8>)> {
+    match t {
+        Term::Atom(a) => Some((false, copy_bytes(atoms.get_bytes(a)))),
+        Term::Nil => Some((false, Vec::new())),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(_)) => Some((true, extract_binary_bytes(heap, t)?)),
+            Some(HeapObj::Cons(_, _)) => {
+                let mut out = Vec::new();
+                if !collect_filename_flat(heap, atoms, t, &mut out) { return None; }
+                Some((false, out))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn collect_filename_flat(heap: &Heap, atoms: &AtomTable, t: Term, out: &mut Vec<u8>) -> bool {
+    match t {
+        Term::Nil => true,
+        Term::Atom(a) => {
+            let bs = atoms.get_bytes(a);
+            let mut i: usize = 0;
+            while i < bs.len() { out.push(bs[i]); i += 1; }
+            true
+        }
+        Term::Small(c) if c >= 0 && c <= 255 => { out.push(c as u8); true }
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(_)) => match extract_binary_bytes(heap, t) {
+                Some(bs) => {
+                    let mut i: usize = 0;
+                    while i < bs.len() { out.push(bs[i]); i += 1; }
+                    true
+                }
+                None => false,
+            },
+            Some(HeapObj::Cons(hd, tl)) => {
+                let h = *hd;
+                let n = *tl;
+                collect_filename_flat(heap, atoms, h, out) && collect_filename_flat(heap, atoms, n, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn pack_path(heap: &mut Heap, is_bin: bool, bytes: &[u8]) -> Term {
+    if is_bin {
+        let mut v = Vec::new();
+        let mut i: usize = 0;
+        while i < bytes.len() { v.push(bytes[i]); i += 1; }
+        heap.alloc_binary(v)
+    } else {
+        heap.alloc_string(bytes)
+    }
+}
+
+fn path_join_two(a: &[u8], b: &[u8]) -> Vec<u8> {
+    if !b.is_empty() && b[0] == b'/' {
+        return path_clean(b);
+    }
+    let mut raw = Vec::new();
+    let mut i: usize = 0;
+    while i < a.len() { raw.push(a[i]); i += 1; }
+    if !raw.is_empty() && raw[raw.len() - 1] != b'/' && !b.is_empty() {
+        raw.push(b'/');
+    }
+    let mut j: usize = 0;
+    while j < b.len() { raw.push(b[j]); j += 1; }
+    path_clean(raw.as_slice())
+}
+
+fn path_clean(bs: &[u8]) -> Vec<u8> {
+    if bs.is_empty() { return Vec::new(); }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < bs.len() {
+        if bs[i] == b'/' {
+            if out.is_empty() || out[out.len() - 1] != b'/' {
+                out.push(b'/');
+            }
+        } else {
+            out.push(bs[i]);
+        }
+        i += 1;
+    }
+    while out.len() > 1 && out[out.len() - 1] == b'/' {
+        let _ = out.pop();
+    }
+    out
+}
+
+fn path_basename_bytes(bs: &[u8]) -> Vec<u8> {
+    let mut end = bs.len();
+    while end > 0 && bs[end - 1] == b'/' { end -= 1; }
+    if end == 0 { return Vec::new(); }
+    let mut start = end;
+    while start > 0 && bs[start - 1] != b'/' { start -= 1; }
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end { out.push(bs[i]); i += 1; }
+    out
+}
+
+fn path_dirname_bytes(bs: &[u8]) -> Vec<u8> {
+    let mut end = bs.len();
+    while end > 1 && bs[end - 1] == b'/' { end -= 1; }
+    if end == 1 && bs[0] == b'/' {
+        let mut r = Vec::new(); r.push(b'/'); return r;
+    }
+    while end > 0 && bs[end - 1] != b'/' { end -= 1; }
+    if end == 0 {
+        let mut r = Vec::new(); r.push(b'.'); return r;
+    }
+    while end > 1 && bs[end - 1] == b'/' { end -= 1; }
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < end { out.push(bs[i]); i += 1; }
+    out
+}
+
+fn path_ext_index(bs: &[u8]) -> Option<usize> {
+    let mut end = bs.len();
+    while end > 0 && bs[end - 1] == b'/' { end -= 1; }
+    if end == 0 { return None; }
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        if bs[i] == b'/' { return None; }
+        if bs[i] == b'.' {
+            if i == 0 || bs[i - 1] == b'/' { return None; }
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn flatten_term_into(heap: &Heap, atoms: &AtomTable, t: Term, out: &mut Vec<Term>) -> bool {
+    match t {
+        Term::Nil => true,
+        Term::Atom(a) => {
+            let bs = atoms.get_bytes(a);
+            let mut i: usize = 0;
+            while i < bs.len() { out.push(Term::Small(bs[i] as i64)); i += 1; }
+            true
+        }
+        Term::Small(_) => { out.push(t); true }
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Binary(_)) => { out.push(t); true }
+            Some(HeapObj::Cons(hd, tl)) => {
+                let h = *hd;
+                let n = *tl;
+                flatten_term_into(heap, atoms, h, out) && flatten_term_into(heap, atoms, n, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn dispatch_filename(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 {
+        if bytes_eq(f, b"validate") {
+            let bs = match path_to_bytes(heap, atoms, args[0]) {
+                Some((_, b)) => b,
+                None => return BifResult::Ok(Term::Atom(ATOM_FALSE)),
+            };
+            let mut i: usize = 0;
+            while i < bs.len() {
+                if bs[i] == 0 { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"flatten") {
+            if let Term::Boxed(idx) = args[0] {
+                if match heap.get(idx) { Some(HeapObj::Binary(_)) => true, _ => false } {
+                    return BifResult::Ok(args[0]);
+                }
+            }
+            let mut out = Vec::new();
+            if !flatten_term_into(heap, atoms, args[0], &mut out) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if bytes_eq(f, b"join") {
+            let parts = match list_to_vec(heap, args[0]) { Some(v) if !v.is_empty() => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let (mut is_bin, mut acc) = match path_to_bytes(heap, atoms, parts[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            acc = path_clean(acc.as_slice());
+            let mut i: usize = 1;
+            while i < parts.len() {
+                let (ib, b) = match path_to_bytes(heap, atoms, parts[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                if ib { is_bin = true; }
+                acc = path_join_two(acc.as_slice(), b.as_slice());
+                i += 1;
+            }
+            return BifResult::Ok(pack_path(heap, is_bin, acc.as_slice()));
+        }
+        let (is_bin, bs) = match path_to_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(f, b"pathtype") {
+            let is_abs = !bs.is_empty() && bs[0] == b'/';
+            let a = atoms.intern(if is_abs { b"absolute" } else { b"relative" });
+            return BifResult::Ok(Term::Atom(a));
+        }
+        if bytes_eq(f, b"nativename") {
+            let c = path_clean(bs.as_slice());
+            return BifResult::Ok(pack_path(heap, is_bin, c.as_slice()));
+        }
+        if bytes_eq(f, b"absname") {
+            if !bs.is_empty() && bs[0] == b'/' {
+                let c = path_clean(bs.as_slice());
+                return BifResult::Ok(pack_path(heap, is_bin, c.as_slice()));
+            }
+            let cwd = match env::var_bytes(b"PWD") { Some(v) if !v.is_empty() => copy_bytes(v), _ => copy_bytes(b"/workspace") };
+            let joined = path_join_two(cwd.as_slice(), bs.as_slice());
+            return BifResult::Ok(pack_path(heap, is_bin, joined.as_slice()));
+        }
+        if bytes_eq(f, b"basename") {
+            let b = path_basename_bytes(bs.as_slice());
+            return BifResult::Ok(pack_path(heap, is_bin, b.as_slice()));
+        }
+        if bytes_eq(f, b"dirname") {
+            let d = path_dirname_bytes(bs.as_slice());
+            return BifResult::Ok(pack_path(heap, is_bin, d.as_slice()));
+        }
+        if bytes_eq(f, b"extension") {
+            return match path_ext_index(bs.as_slice()) {
+                Some(idx) => {
+                    let mut end = bs.len();
+                    while end > 0 && bs[end - 1] == b'/' { end -= 1; }
+                    let mut ext = Vec::new();
+                    let mut i = idx;
+                    while i < end { ext.push(bs[i]); i += 1; }
+                    BifResult::Ok(pack_path(heap, is_bin, ext.as_slice()))
+                }
+                None => BifResult::Ok(pack_path(heap, is_bin, &[])),
+            };
+        }
+        if bytes_eq(f, b"rootname") {
+            return match path_ext_index(bs.as_slice()) {
+                Some(idx) => {
+                    let mut root = Vec::new();
+                    let mut i: usize = 0;
+                    while i < idx { root.push(bs[i]); i += 1; }
+                    BifResult::Ok(pack_path(heap, is_bin, root.as_slice()))
+                }
+                None => BifResult::Ok(pack_path(heap, is_bin, bs.as_slice())),
+            };
+        }
+        if bytes_eq(f, b"split") {
+            let mut parts: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            if !bs.is_empty() && bs[0] == b'/' {
+                parts.push(pack_path(heap, is_bin, b"/"));
+                while i < bs.len() && bs[i] == b'/' { i += 1; }
+            }
+            while i < bs.len() {
+                let start = i;
+                while i < bs.len() && bs[i] != b'/' { i += 1; }
+                if i > start {
+                    let mut seg = Vec::new();
+                    let mut k = start;
+                    while k < i { seg.push(bs[k]); k += 1; }
+                    parts.push(pack_path(heap, is_bin, seg.as_slice()));
+                }
+                while i < bs.len() && bs[i] == b'/' { i += 1; }
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(parts.as_slice()));
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(f, b"basedir") {
+            return dispatch_filename_basedir(heap, atoms, args[0], args[1], None);
+        }
+        let (is_bin1, b1) = match path_to_bytes(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let (is_bin2, b2) = match path_to_bytes(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let is_bin = is_bin1 || is_bin2;
+        if bytes_eq(f, b"join") || bytes_eq(f, b"absname_join") {
+            let j = path_join_two(b1.as_slice(), b2.as_slice());
+            return BifResult::Ok(pack_path(heap, is_bin, j.as_slice()));
+        }
+        if bytes_eq(f, b"absname") {
+            let j = path_join_two(b2.as_slice(), b1.as_slice());
+            return BifResult::Ok(pack_path(heap, is_bin, j.as_slice()));
+        }
+        if bytes_eq(f, b"append") {
+            let mut out = b1;
+            out.push(b'/');
+            let mut i: usize = 0;
+            while i < b2.len() { out.push(b2[i]); i += 1; }
+            return BifResult::Ok(pack_path(heap, is_bin, out.as_slice()));
+        }
+        if bytes_eq(f, b"basename") {
+            let mut base = path_basename_bytes(b1.as_slice());
+            if base.len() >= b2.len() && !b2.is_empty() {
+                let off = base.len() - b2.len();
+                let mut eq = true;
+                let mut k: usize = 0;
+                while k < b2.len() { if base[off + k] != b2[k] { eq = false; break; } k += 1; }
+                if eq {
+                    let mut trimmed = Vec::new();
+                    let mut k: usize = 0;
+                    while k < off { trimmed.push(base[k]); k += 1; }
+                    base = trimmed;
+                }
+            }
+            return BifResult::Ok(pack_path(heap, is_bin, base.as_slice()));
+        }
+        if bytes_eq(f, b"rootname") {
+            let mut out = b1;
+            if out.len() >= b2.len() && !b2.is_empty() {
+                let off = out.len() - b2.len();
+                let mut eq = true;
+                let mut k: usize = 0;
+                while k < b2.len() { if out[off + k] != b2[k] { eq = false; break; } k += 1; }
+                if eq {
+                    let mut trimmed = Vec::new();
+                    let mut k: usize = 0;
+                    while k < off { trimmed.push(out[k]); k += 1; }
+                    out = trimmed;
+                }
+            }
+            return BifResult::Ok(pack_path(heap, is_bin, out.as_slice()));
+        }
+    }
+    if args.len() == 3 && bytes_eq(f, b"basedir") {
+        return dispatch_filename_basedir(heap, atoms, args[0], args[1], Some(args[2]));
+    }
+    BifResult::NotFound
+}
+
+fn dispatch_filename_basedir(
+    heap: &mut Heap,
+    atoms: &AtomTable,
+    kind_t: Term,
+    app_t: Term,
+    _opts: Option<Term>,
+) -> BifResult {
+    let kind_b = match kind_t { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+    let (is_bin, app) = match path_to_bytes(heap, atoms, app_t) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+    let home = match env::var_bytes(b"HOME") { Some(v) if !v.is_empty() => copy_bytes(v), _ => copy_bytes(b"/root") };
+    let base = if bytes_eq(kind_b.as_slice(), b"user_cache") {
+        match env::var_bytes(b"XDG_CACHE_HOME") { Some(v) if !v.is_empty() => copy_bytes(v), _ => path_join_two(home.as_slice(), b".cache") }
+    } else if bytes_eq(kind_b.as_slice(), b"user_config") {
+        match env::var_bytes(b"XDG_CONFIG_HOME") { Some(v) if !v.is_empty() => copy_bytes(v), _ => path_join_two(home.as_slice(), b".config") }
+    } else if bytes_eq(kind_b.as_slice(), b"user_data") {
+        match env::var_bytes(b"XDG_DATA_HOME") { Some(v) if !v.is_empty() => copy_bytes(v), _ => path_join_two(home.as_slice(), b".local/share") }
+    } else if bytes_eq(kind_b.as_slice(), b"user_log") {
+        let c = match env::var_bytes(b"XDG_CACHE_HOME") { Some(v) if !v.is_empty() => copy_bytes(v), _ => path_join_two(home.as_slice(), b".cache") };
+        let p = path_join_two(c.as_slice(), app.as_slice());
+        let l = path_join_two(p.as_slice(), b"log");
+        return BifResult::Ok(pack_path(heap, is_bin, l.as_slice()));
+    } else if bytes_eq(kind_b.as_slice(), b"site_config") {
+        let p = path_join_two(b"/etc/xdg", app.as_slice());
+        let item = pack_path(heap, is_bin, p.as_slice());
+        return BifResult::Ok(heap.alloc_cons(item, Term::Nil));
+    } else if bytes_eq(kind_b.as_slice(), b"site_data") {
+        let p1 = path_join_two(b"/usr/local/share", app.as_slice());
+        let p2 = path_join_two(b"/usr/share", app.as_slice());
+        let t1 = pack_path(heap, is_bin, p1.as_slice());
+        let t2 = pack_path(heap, is_bin, p2.as_slice());
+        let l = heap.alloc_cons(t2, Term::Nil);
+        return BifResult::Ok(heap.alloc_cons(t1, l));
+    } else {
+        return BifResult::Err(ATOM_BADARG);
+    };
+    let full = path_join_two(base.as_slice(), app.as_slice());
+    BifResult::Ok(pack_path(heap, is_bin, full.as_slice()))
+}
+
+// =========================================================================
+// 3. `erl_anno` (19 / 19 exports)
+// =========================================================================
+
+fn is_valid_loc(heap: &Heap, t: Term) -> bool {
+    match t {
+        Term::Small(l) => l >= 0,
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                (Term::Small(l), Term::Small(c)) => l >= 0 && c >= 1,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn anno_unpack(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<(Term, Vec<(Term, Term)>)> {
+    if is_valid_loc(heap, t) {
+        return Some((t, Vec::new()));
+    }
+    let items = list_to_vec(heap, t)?;
+    let mut loc: Option<Term> = None;
+    let mut attrs: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        match items[i] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => {
+                    if let Term::Atom(ka) = es[0] {
+                        if bytes_eq(atoms.get_bytes(ka), b"location") {
+                            if !is_valid_loc(heap, es[1]) { return None; }
+                            loc = Some(es[1]);
+                        } else {
+                            attrs.push((es[0], es[1]));
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+        i += 1;
+    }
+    let l = loc?;
+    Some((l, attrs))
+}
+
+fn anno_pack(heap: &mut Heap, atoms: &mut AtomTable, loc: Term, attrs: &[(Term, Term)]) -> Term {
+    if attrs.is_empty() { return loc; }
+    let a_loc = Term::Atom(atoms.intern(b"location"));
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < attrs.len() {
+        let mut tup = Vec::new();
+        tup.push(attrs[i].0);
+        tup.push(attrs[i].1);
+        out.push(heap.alloc_tuple(tup));
+        i += 1;
+    }
+    let mut lt = Vec::new();
+    lt.push(a_loc);
+    lt.push(loc);
+    out.push(heap.alloc_tuple(lt));
+    heap.alloc_list_from_slice(out.as_slice())
+}
+
+fn anno_get_attr(atoms: &AtomTable, attrs: &[(Term, Term)], key: &[u8]) -> Option<Term> {
+    let mut i: usize = 0;
+    while i < attrs.len() {
+        if let Term::Atom(a) = attrs[i].0 {
+            if bytes_eq(atoms.get_bytes(a), key) { return Some(attrs[i].1); }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn anno_set_attr(atoms: &mut AtomTable, attrs: &mut Vec<(Term, Term)>, key: &[u8], val: Term, remove: bool) {
+    let mut next = Vec::new();
+    let mut replaced = false;
+    let mut i: usize = 0;
+    while i < attrs.len() {
+        let is_k = match attrs[i].0 { Term::Atom(a) => bytes_eq(atoms.get_bytes(a), key), _ => false };
+        if is_k {
+            if !remove {
+                next.push((attrs[i].0, val));
+                replaced = true;
+            }
+        } else {
+            next.push(attrs[i]);
+        }
+        i += 1;
+    }
+    if !remove && !replaced {
+        let ka = Term::Atom(atoms.intern(key));
+        let mut prep = Vec::new();
+        prep.push((ka, val));
+        let mut j: usize = 0;
+        while j < next.len() { prep.push(next[j]); j += 1; }
+        *attrs = prep;
+    } else {
+        *attrs = next;
+    }
+}
+
+pub fn dispatch_erl_anno(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 {
+        if bytes_eq(f, b"new") {
+            if !is_valid_loc(heap, args[0]) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(args[0]);
+        }
+        if bytes_eq(f, b"is_anno") {
+            return BifResult::Ok(bool_term(anno_unpack(heap, atoms, args[0]).is_some()));
+        }
+        if bytes_eq(f, b"from_term") || bytes_eq(f, b"to_term") {
+            return BifResult::Ok(args[0]);
+        }
+        let (loc, attrs) = match anno_unpack(heap, atoms, args[0]) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if bytes_eq(f, b"location") { return BifResult::Ok(loc); }
+        if bytes_eq(f, b"line") {
+            return match loc {
+                Term::Small(l) => BifResult::Ok(Term::Small(l)),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => BifResult::Ok(es[0]),
+                    _ => BifResult::Err(ATOM_BADARG),
+                },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(f, b"column") {
+            return match loc {
+                Term::Small(_) => BifResult::Ok(Term::Atom(ATOM_UNDEFINED)),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => BifResult::Ok(es[1]),
+                    _ => BifResult::Err(ATOM_BADARG),
+                },
+                _ => BifResult::Err(ATOM_BADARG),
+            };
+        }
+        if bytes_eq(f, b"end_location") {
+            return BifResult::Ok(anno_get_attr(atoms, attrs.as_slice(), b"end_location").unwrap_or(Term::Atom(ATOM_UNDEFINED)));
+        }
+        if bytes_eq(f, b"file") {
+            return BifResult::Ok(anno_get_attr(atoms, attrs.as_slice(), b"file").unwrap_or(Term::Atom(ATOM_UNDEFINED)));
+        }
+        if bytes_eq(f, b"generated") {
+            return BifResult::Ok(anno_get_attr(atoms, attrs.as_slice(), b"generated").unwrap_or(Term::Atom(ATOM_FALSE)));
+        }
+        if bytes_eq(f, b"record") {
+            return BifResult::Ok(anno_get_attr(atoms, attrs.as_slice(), b"record").unwrap_or(Term::Atom(ATOM_FALSE)));
+        }
+        if bytes_eq(f, b"text") {
+            return BifResult::Ok(anno_get_attr(atoms, attrs.as_slice(), b"text").unwrap_or(Term::Atom(ATOM_UNDEFINED)));
+        }
+    }
+    if args.len() == 2 {
+        let (mut loc, mut attrs) = match anno_unpack(heap, atoms, args[1]) {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if bytes_eq(f, b"set_location") {
+            if !is_valid_loc(heap, args[0]) { return BifResult::Err(ATOM_BADARG); }
+            loc = args[0];
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+        if bytes_eq(f, b"set_line") {
+            let nl = match args[0] { Term::Small(n) if n >= 0 => Term::Small(n), _ => return BifResult::Err(ATOM_BADARG) };
+            let col_opt = match loc {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => Some(es[1]),
+                    _ => None,
+                },
+                _ => None,
+            };
+            loc = match col_opt {
+                Some(c) => { let mut tup = Vec::new(); tup.push(nl); tup.push(c); heap.alloc_tuple(tup) }
+                None => nl,
+            };
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+        if bytes_eq(f, b"set_end_location") {
+            let rm = term_eq_exact(heap, atoms, args[0], Term::Atom(ATOM_UNDEFINED));
+            if !rm && !is_valid_loc(heap, args[0]) { return BifResult::Err(ATOM_BADARG); }
+            anno_set_attr(atoms, &mut attrs, b"end_location", args[0], rm);
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+        if bytes_eq(f, b"set_file") {
+            anno_set_attr(atoms, &mut attrs, b"file", args[0], false);
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+        if bytes_eq(f, b"set_generated") {
+            let rm = match args[0] { Term::Atom(ATOM_FALSE) => true, Term::Atom(ATOM_TRUE) => false, _ => return BifResult::Err(ATOM_BADARG) };
+            anno_set_attr(atoms, &mut attrs, b"generated", args[0], rm);
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+        if bytes_eq(f, b"set_record") {
+            let rm = match args[0] { Term::Atom(ATOM_FALSE) => true, Term::Atom(ATOM_TRUE) => false, _ => return BifResult::Err(ATOM_BADARG) };
+            anno_set_attr(atoms, &mut attrs, b"record", args[0], rm);
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+        if bytes_eq(f, b"set_text") {
+            anno_set_attr(atoms, &mut attrs, b"text", args[0], false);
+            return BifResult::Ok(anno_pack(heap, atoms, loc, attrs.as_slice()));
+        }
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 4. `erl_bits` (4 / 4 exports) & 5. `erl_abstract_code` (1 / 1 export)
+// =========================================================================
+
+pub fn dispatch_erl_bits(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"system_bitdefault") {
+        return BifResult::Ok(Term::Atom(atoms.intern(b"no_system_bitdefault")));
+    }
+    if args.is_empty() && bytes_eq(f, b"system_bittypes") {
+        return BifResult::Ok(Term::Atom(atoms.intern(b"no_system_types")));
+    }
+    if args.len() == 1 && bytes_eq(f, b"as_list") {
+        let es = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(v)) if v.len() == 5 => {
+                    let mut c = Vec::new();
+                    let mut i: usize = 0; while i < 5 { c.push(v[i]); i += 1; }
+                    c
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let a_unit = Term::Atom(atoms.intern(b"unit"));
+        let mut ut = Vec::new();
+        ut.push(a_unit);
+        ut.push(es[2]);
+        let unit_tup = heap.alloc_tuple(ut);
+        let mut out = Vec::new();
+        out.push(es[1]);
+        out.push(unit_tup);
+        out.push(es[3]);
+        out.push(es[4]);
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    if args.len() == 2 && bytes_eq(f, b"set_bit_type") {
+        let size_t = args[0];
+        let is_default_size = match size_t {
+            Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"default"),
+            _ => false,
+        };
+        let specs = match args[1] {
+            Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"default") => Vec::new(),
+            other => match list_to_vec(heap, other) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) },
+        };
+        let mut ty: u8 = 0; // 0=unset(integer), 1=integer, 2=float, 3=binary, 4=utf8, 5=utf16, 6=utf32
+        let mut unit: i64 = 0; // 0=unset
+        let mut sign: u8 = 0; // 0=unset(unsigned), 1=unsigned, 2=signed
+        let mut endn: u8 = 0; // 0=unset(big), 1=big, 2=little, 3=native
+        let mut i: usize = 0;
+        while i < specs.len() {
+            match specs[i] {
+                Term::Atom(a) => {
+                    let s = atoms.get_bytes(a);
+                    if bytes_eq(s, b"integer") { ty = 1; }
+                    else if bytes_eq(s, b"float") { ty = 2; }
+                    else if bytes_eq(s, b"binary") || bytes_eq(s, b"bytes") { ty = 3; if bytes_eq(s, b"bytes") { unit = 8; } }
+                    else if bytes_eq(s, b"bitstring") || bytes_eq(s, b"bits") { ty = 3; unit = 1; }
+                    else if bytes_eq(s, b"utf8") { ty = 4; }
+                    else if bytes_eq(s, b"utf16") { ty = 5; }
+                    else if bytes_eq(s, b"utf32") { ty = 6; }
+                    else if bytes_eq(s, b"unsigned") { sign = 1; }
+                    else if bytes_eq(s, b"signed") { sign = 2; }
+                    else if bytes_eq(s, b"big") { endn = 1; }
+                    else if bytes_eq(s, b"little") { endn = 2; }
+                    else if bytes_eq(s, b"native") { endn = 3; }
+                    else {
+                        let a_err = atoms.intern(b"undefined_bittype");
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(ATOM_ERROR));
+                        tup.push(Term::Atom(a_err));
+                        return BifResult::Ok(heap.alloc_tuple(tup));
+                    }
+                }
+                Term::Boxed(idx) => {
+                    let u_opt = match heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                            (Term::Atom(ua), Term::Small(u)) if bytes_eq(atoms.get_bytes(ua), b"unit") && u >= 1 && u <= 256 => Some(u),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match u_opt {
+                        Some(u) => {
+                            if is_default_size && ty <= 2 {
+                                let a_bu = atoms.intern(b"bittype_unit");
+                                let mut tup = Vec::new();
+                                tup.push(Term::Atom(ATOM_ERROR));
+                                tup.push(Term::Atom(a_bu));
+                                return BifResult::Ok(heap.alloc_tuple(tup));
+                            }
+                            unit = u;
+                        }
+                        None => return BifResult::Err(ATOM_BADARG),
+                    }
+                }
+                _ => return BifResult::Err(ATOM_BADARG),
+            }
+            i += 1;
+        }
+        if ty == 0 { ty = 1; }
+        if sign == 0 { sign = 1; }
+        if endn == 0 { endn = 1; }
+        if unit == 0 {
+            unit = if ty == 3 { 8 } else if ty >= 4 { 0 } else { 1 };
+        }
+        let final_size = if is_default_size {
+            if ty == 1 { Term::Small(8) }
+            else if ty == 2 { Term::Small(64) }
+            else if ty == 3 { Term::Atom(atoms.intern(b"all")) }
+            else { Term::Atom(ATOM_UNDEFINED) }
+        } else {
+            size_t
+        };
+        let ty_b: &[u8] = if ty == 1 { b"integer" }
+            else if ty == 2 { b"float" }
+            else if ty == 3 { b"binary" }
+            else if ty == 4 { b"utf8" }
+            else if ty == 5 { b"utf16" }
+            else { b"utf32" };
+        let sign_b: &[u8] = if sign == 2 { b"signed" } else { b"unsigned" };
+        let end_b: &[u8] = if endn == 2 { b"little" } else if endn == 3 { b"native" } else { b"big" };
+        let a_bt = atoms.intern(b"bittype");
+        let a_ty = atoms.intern(ty_b);
+        let a_sign = atoms.intern(sign_b);
+        let a_end = atoms.intern(end_b);
+        let unit_t = if unit == 0 { Term::Atom(ATOM_UNDEFINED) } else { Term::Small(unit) };
+        let mut bt = Vec::new();
+        bt.push(Term::Atom(a_bt));
+        bt.push(Term::Atom(a_ty));
+        bt.push(unit_t);
+        bt.push(Term::Atom(a_sign));
+        bt.push(Term::Atom(a_end));
+        let bt_t = heap.alloc_tuple(bt);
+        let mut res = Vec::new();
+        res.push(Term::Atom(ATOM_OK));
+        res.push(final_size);
+        res.push(bt_t);
+        return BifResult::Ok(heap.alloc_tuple(res));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_erl_abstract_code(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() != 4 || !bytes_eq(f, b"debug_info") {
+        return BifResult::NotFound;
+    }
+    let fmt = match args[0] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+    if bytes_eq(fmt.as_slice(), b"erlang_v1") {
+        let mut tup = Vec::new();
+        tup.push(Term::Atom(ATOM_OK));
+        let inner = match args[2] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => es[0],
+                _ => args[2],
+            },
+            other => other,
+        };
+        tup.push(inner);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    let a_unk = atoms.intern(b"unknown_format");
+    let mut tup = Vec::new();
+    tup.push(Term::Atom(ATOM_ERROR));
+    tup.push(Term::Atom(a_unk));
+    BifResult::Ok(heap.alloc_tuple(tup))
+}

@@ -1,0 +1,1312 @@
+//! Phase J Wave 2(a): Native Rattle rewrites of OTP 29.2 tree, hash-dict, & legacy PRNG stdlib modules:
+//!   - `dict` (all 21 exports: 15 pure here + 6 HOFs in `vm.rt`; exact OTP `{dict,...}` 9-tuple)
+//!   - `gb_sets` (all 42 exports: 38 pure here + 4 HOFs in `vm.rt`; exact OTP `{Size, Tree}` & iterators)
+//!   - `gb_trees` (all 31 exports: 30 pure here + 1 HOF `map/2` in `vm.rt`; exact OTP `{Size, Tree}` & iterators)
+//!   - `random` (all 8 exports: pure Wichmann-Hill PRNG here + pdict wrappers in `vm.rt`)
+//!
+//! Verified via `scripts/diff_rattle_native.sh` with NO `stdlib/ebin` or `kernel/ebin` on the code path.
+
+use std::vec::Vec;
+use crate::atom::{
+    bytes_eq, AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_NONE, ATOM_OK, ATOM_TRUE,
+};
+use crate::bifs_data::{hash_term, list_to_vec};
+use crate::bifs_math::{bif_add, BifResult};
+use crate::heap::{Heap, HeapObj, Term};
+use crate::softfloat::{f64_add, f64_div, f64_from_i64, f64_mul, f64_sub, f64_to_i64_trunc};
+use crate::term::{term_cmp, term_eq_exact};
+
+fn bool_term(b: bool) -> Term {
+    Term::Atom(if b { ATOM_TRUE } else { ATOM_FALSE })
+}
+
+fn copy_terms(xs: &[Term]) -> Vec<Term> {
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < xs.len() { out.push(xs[i]); i += 1; }
+    out
+}
+
+fn is_nil_atom(atoms: &AtomTable, t: Term) -> bool {
+    match t {
+        Term::Atom(a) => bytes_eq(atoms.get_bytes(a), b"nil"),
+        _ => false,
+    }
+}
+
+// =========================================================================
+// 1. `dict` (21 / 21 exports — 15 pure here + 6 HOFs in `vm.rt`)
+//    Exact OTP `{dict, Size, N, MaxN, Bso, ExpSize, ConSize, Empty, Segs}`
+//    with improper cons `[Key | Val]` bucket entries and `=:=` key equality.
+// =========================================================================
+
+pub fn dict_extract_pairs(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<Vec<(Term, Term)>> {
+    let segs_t = match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 9 => match es[0] {
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"dict") => es[8],
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let segs = match segs_t {
+        Term::Boxed(si) => match heap.get(si) {
+            Some(HeapObj::Tuple(ss)) => copy_terms(ss.as_slice()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    let mut si: usize = 0;
+    while si < segs.len() {
+        if let Term::Boxed(bi) = segs[si] {
+            if let Some(HeapObj::Tuple(bks)) = heap.get(bi) {
+                let bks_copy = copy_terms(bks.as_slice());
+                let mut bk: usize = 0;
+                while bk < bks_copy.len() {
+                    if let Some(entries) = list_to_vec(heap, bks_copy[bk]) {
+                        let mut k: usize = 0;
+                        while k < entries.len() {
+                            if let Term::Boxed(ci) = entries[k] {
+                                if let Some(HeapObj::Cons(hd, tl)) = heap.get(ci) {
+                                    out.push((*hd, *tl));
+                                }
+                            }
+                            k += 1;
+                        }
+                    }
+                    bk += 1;
+                }
+            }
+        }
+        si += 1;
+    }
+    Some(out)
+}
+
+pub fn dict_store_pair(heap: &Heap, atoms: &AtomTable, pairs: &mut Vec<(Term, Term)>, k: Term, v: Term) {
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        if term_eq_exact(heap, atoms, pairs[i].0, k) {
+            pairs[i].1 = v;
+            return;
+        }
+        i += 1;
+    }
+    pairs.push((k, v));
+}
+
+pub fn dict_build(heap: &mut Heap, atoms: &mut AtomTable, pairs: &[(Term, Term)]) -> Term {
+    let mut dedup: Vec<(Term, Term)> = Vec::new();
+    let mut i: usize = 0;
+    while i < pairs.len() {
+        dict_store_pair(heap, atoms, &mut dedup, pairs[i].0, pairs[i].1);
+        i += 1;
+    }
+    let size = dedup.len();
+    let mut max_n: usize = 16;
+    while size > max_n * 5 { max_n *= 2; }
+    let n = max_n;
+    let bso = max_n / 2;
+    let exp_size = max_n * 5;
+    let con_size = max_n * 3;
+    let num_segs = max_n / 16;
+    let mut buckets: Vec<Vec<(Term, Term)>> = Vec::new();
+    let mut b: usize = 0;
+    while b < max_n { buckets.push(Vec::new()); b += 1; }
+    let mut ei: usize = 0;
+    while ei < dedup.len() {
+        let h = 1 + (hash_term(heap, atoms, dedup[ei].0) % (n as u64));
+        let slot = if h >= 1 && (h as usize) <= max_n { (h as usize) - 1 } else { 0 };
+        buckets[slot].push(dedup[ei]);
+        ei += 1;
+    }
+    let mut empty_slots = Vec::new();
+    let mut k: usize = 0;
+    while k < 16 { empty_slots.push(Term::Nil); k += 1; }
+    let empty_seg = heap.alloc_tuple(empty_slots);
+    let mut seg_terms = Vec::new();
+    let mut s: usize = 0;
+    while s < num_segs {
+        let mut slots = Vec::new();
+        let mut j: usize = 0;
+        while j < 16 {
+            let bidx = s * 16 + j;
+            let mut acc = Term::Nil;
+            let mut bi = buckets[bidx].len();
+            while bi > 0 {
+                bi -= 1;
+                let kv = heap.alloc_cons(buckets[bidx][bi].0, buckets[bidx][bi].1);
+                acc = heap.alloc_cons(kv, acc);
+            }
+            slots.push(acc);
+            j += 1;
+        }
+        seg_terms.push(heap.alloc_tuple(slots));
+        s += 1;
+    }
+    let segs_tup = heap.alloc_tuple(seg_terms);
+    let a_dict = atoms.intern(b"dict");
+    let mut rec = Vec::new();
+    rec.push(Term::Atom(a_dict));
+    rec.push(Term::Small(size as i64));
+    rec.push(Term::Small(n as i64));
+    rec.push(Term::Small(max_n as i64));
+    rec.push(Term::Small(bso as i64));
+    rec.push(Term::Small(exp_size as i64));
+    rec.push(Term::Small(con_size as i64));
+    rec.push(empty_seg);
+    rec.push(segs_tup);
+    heap.alloc_tuple(rec)
+}
+
+pub fn dispatch_dict_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"new") {
+        return BifResult::Ok(dict_build(heap, atoms, &[]));
+    }
+    if args.len() == 1 {
+        if bytes_eq(f, b"from_list") {
+            let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut pairs = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                match items[i] {
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => pairs.push((es[0], es[1])),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    _ => return BifResult::Err(ATOM_BADARG),
+                }
+                i += 1;
+            }
+            return BifResult::Ok(dict_build(heap, atoms, pairs.as_slice()));
+        }
+        let pairs = match dict_extract_pairs(heap, atoms, args[0]) {
+            Some(p) => p,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if bytes_eq(f, b"size") { return BifResult::Ok(Term::Small(pairs.len() as i64)); }
+        if bytes_eq(f, b"is_empty") { return BifResult::Ok(bool_term(pairs.is_empty())); }
+        if bytes_eq(f, b"fetch_keys") {
+            let mut ks = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() { ks.push(pairs[i].0); i += 1; }
+            return BifResult::Ok(heap.alloc_list_from_slice(ks.as_slice()));
+        }
+        if bytes_eq(f, b"to_list") {
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                let mut t = Vec::new();
+                t.push(pairs[i].0);
+                t.push(pairs[i].1);
+                out.push(heap.alloc_tuple(t));
+                i += 1;
+            }
+            return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(f, b"is_key") || bytes_eq(f, b"fetch") || bytes_eq(f, b"find") || bytes_eq(f, b"erase") || bytes_eq(f, b"take") {
+            let pairs = match dict_extract_pairs(heap, atoms, args[1]) {
+                Some(p) => p,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            if bytes_eq(f, b"is_key") {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_eq_exact(heap, atoms, pairs[i].0, args[0]) { return BifResult::Ok(Term::Atom(ATOM_TRUE)); }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
+            if bytes_eq(f, b"fetch") {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_eq_exact(heap, atoms, pairs[i].0, args[0]) { return BifResult::Ok(pairs[i].1); }
+                    i += 1;
+                }
+                return BifResult::Err(ATOM_BADARG);
+            }
+            if bytes_eq(f, b"find") {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(ATOM_OK));
+                        tup.push(pairs[i].1);
+                        return BifResult::Ok(heap.alloc_tuple(tup));
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_ERROR));
+            }
+            if bytes_eq(f, b"erase") {
+                let mut out = Vec::new();
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if !term_eq_exact(heap, atoms, pairs[i].0, args[0]) { out.push(pairs[i]); }
+                    i += 1;
+                }
+                return BifResult::Ok(dict_build(heap, atoms, out.as_slice()));
+            }
+            // take/2
+            let mut found: Option<Term> = None;
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if found.is_none() && term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                    found = Some(pairs[i].1);
+                } else {
+                    out.push(pairs[i]);
+                }
+                i += 1;
+            }
+            return match found {
+                Some(v) => {
+                    let d = dict_build(heap, atoms, out.as_slice());
+                    let mut tup = Vec::new();
+                    tup.push(v);
+                    tup.push(d);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+                None => BifResult::Ok(Term::Atom(ATOM_ERROR)),
+            };
+        }
+    }
+    if args.len() == 3 {
+        if bytes_eq(f, b"store") || bytes_eq(f, b"append") || bytes_eq(f, b"append_list") || bytes_eq(f, b"update_counter") {
+            let mut pairs = match dict_extract_pairs(heap, atoms, args[2]) {
+                Some(p) => p,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            if bytes_eq(f, b"store") {
+                dict_store_pair(heap, atoms, &mut pairs, args[0], args[1]);
+                return BifResult::Ok(dict_build(heap, atoms, pairs.as_slice()));
+            }
+            if bytes_eq(f, b"append") {
+                let mut found = false;
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                        let mut xs = match list_to_vec(heap, pairs[i].1) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                        xs.push(args[1]);
+                        pairs[i].1 = heap.alloc_list_from_slice(xs.as_slice());
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    let single = heap.alloc_cons(args[1], Term::Nil);
+                    pairs.push((args[0], single));
+                }
+                return BifResult::Ok(dict_build(heap, atoms, pairs.as_slice()));
+            }
+            if bytes_eq(f, b"append_list") {
+                let add = match list_to_vec(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let mut found = false;
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                        let mut xs = match list_to_vec(heap, pairs[i].1) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                        let mut k: usize = 0;
+                        while k < add.len() { xs.push(add[k]); k += 1; }
+                        pairs[i].1 = heap.alloc_list_from_slice(xs.as_slice());
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    let lst = heap.alloc_list_from_slice(add.as_slice());
+                    pairs.push((args[0], lst));
+                }
+                return BifResult::Ok(dict_build(heap, atoms, pairs.as_slice()));
+            }
+            // update_counter/3
+            let mut found = false;
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if term_eq_exact(heap, atoms, pairs[i].0, args[0]) {
+                    let nv = match bif_add(heap, pairs[i].1, args[1]) {
+                        BifResult::Ok(v) => v,
+                        BifResult::Err(e) => return BifResult::Err(e),
+                        BifResult::NotFound => return BifResult::Err(ATOM_BADARG),
+                    };
+                    pairs[i].1 = nv;
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found { pairs.push((args[0], args[1])); }
+            return BifResult::Ok(dict_build(heap, atoms, pairs.as_slice()));
+        }
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 2. `gb_sets` (42 / 42 exports — 38 pure here + 4 HOFs in `vm.rt`)
+//    Exact OTP `{Size, nil | {Key, Left, Right}}` & `{ordered|reversed, Stack}`.
+// =========================================================================
+
+fn gb_set_collect_inorder(heap: &Heap, atoms: &AtomTable, node: Term, out: &mut Vec<Term>) -> bool {
+    if is_nil_atom(atoms, node) { return true; }
+    match node {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => {
+                let k = es[0];
+                let l = es[1];
+                let r = es[2];
+                if !gb_set_collect_inorder(heap, atoms, l, out) { return false; }
+                out.push(k);
+                gb_set_collect_inorder(heap, atoms, r, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn gb_set_to_vec(heap: &Heap, atoms: &AtomTable, s: Term) -> Option<Vec<Term>> {
+    let root = match s {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                Term::Small(n) if n >= 0 => es[1],
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    if !gb_set_collect_inorder(heap, atoms, root, &mut out) { return None; }
+    Some(out)
+}
+
+fn gb_set_build_node(heap: &mut Heap, nil_t: Term, sorted: &[Term], lo: usize, hi: usize) -> Term {
+    if lo >= hi { return nil_t; }
+    let mid = lo + (hi - lo) / 2;
+    let l = gb_set_build_node(heap, nil_t, sorted, lo, mid);
+    let r = gb_set_build_node(heap, nil_t, sorted, mid + 1, hi);
+    let mut tup = Vec::new();
+    tup.push(sorted[mid]);
+    tup.push(l);
+    tup.push(r);
+    heap.alloc_tuple(tup)
+}
+
+pub fn gb_set_from_sorted(heap: &mut Heap, atoms: &mut AtomTable, sorted: &[Term]) -> Term {
+    let nil_t = Term::Atom(atoms.intern(b"nil"));
+    let root = gb_set_build_node(heap, nil_t, sorted, 0, sorted.len());
+    let mut tup = Vec::new();
+    tup.push(Term::Small(sorted.len() as i64));
+    tup.push(root);
+    heap.alloc_tuple(tup)
+}
+
+pub fn gb_set_from_unsorted(heap: &mut Heap, atoms: &mut AtomTable, raw: &[Term]) -> Term {
+    let sorted = crate::stdlib_pure::ordset_from_vec(heap, atoms, raw);
+    gb_set_from_sorted(heap, atoms, sorted.as_slice())
+}
+
+fn gb_set_contains(heap: &Heap, atoms: &AtomTable, sorted: &[Term], key: Term) -> bool {
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = term_cmp(heap, atoms, key, sorted[mid], false);
+        if c == 0 { return true; }
+        if c < 0 { hi = mid; } else { lo = mid + 1; }
+    }
+    false
+}
+
+fn gb_set_push_side(heap: &Heap, atoms: &AtomTable, mut node: Term, rev: bool, stack: &mut Vec<Term>) {
+    let mut tmp = Vec::new();
+    while !is_nil_atom(atoms, node) {
+        tmp.push(node);
+        match node {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => {
+                    node = if rev { es[2] } else { es[1] };
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    // tmp is [root, ..., leaf]; stack top is at index 0 (so push in reverse of tmp onto front)
+    let mut new_stack = Vec::new();
+    let mut i = tmp.len();
+    while i > 0 { i -= 1; new_stack.push(tmp[i]); }
+    let mut j: usize = 0;
+    while j < stack.len() { new_stack.push(stack[j]); j += 1; }
+    *stack = new_stack;
+}
+
+fn gb_set_iter_from_node(heap: &Heap, atoms: &AtomTable, key: Term, mut node: Term, rev: bool) -> Vec<Term> {
+    let mut tmp = Vec::new();
+    while !is_nil_atom(atoms, node) {
+        match node {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 3 => {
+                    let nk = es[0];
+                    let l = es[1];
+                    let r = es[2];
+                    let c = term_cmp(heap, atoms, key, nk, false);
+                    if !rev {
+                        if c <= 0 {
+                            tmp.push(node);
+                            node = l;
+                        } else {
+                            node = r;
+                        }
+                    } else {
+                        if c >= 0 {
+                            tmp.push(node);
+                            node = r;
+                        } else {
+                            node = l;
+                        }
+                    }
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    let mut stack = Vec::new();
+    let mut i = tmp.len();
+    while i > 0 { i -= 1; stack.push(tmp[i]); }
+    stack
+}
+
+fn gb_set_make_iter(heap: &mut Heap, atoms: &mut AtomTable, rev: bool, stack: &[Term]) -> Term {
+    let tag = Term::Atom(atoms.intern(if rev { b"reversed" } else { b"ordered" }));
+    let sl = heap.alloc_list_from_slice(stack);
+    let mut tup = Vec::new();
+    tup.push(tag);
+    tup.push(sl);
+    heap.alloc_tuple(tup)
+}
+
+pub fn dispatch_gb_sets_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.is_empty() && (bytes_eq(f, b"empty") || bytes_eq(f, b"new")) {
+        return BifResult::Ok(gb_set_from_sorted(heap, atoms, &[]));
+    }
+    if args.len() == 1 {
+        if bytes_eq(f, b"singleton") {
+            let arr: [Term; 1] = [args[0]];
+            return BifResult::Ok(gb_set_from_sorted(heap, atoms, &arr));
+        }
+        if bytes_eq(f, b"is_set") {
+            return BifResult::Ok(bool_term(gb_set_to_vec(heap, atoms, args[0]).is_some()));
+        }
+        if bytes_eq(f, b"from_list") || bytes_eq(f, b"from_ordset") {
+            let items = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(gb_set_from_unsorted(heap, atoms, items.as_slice()));
+        }
+        if bytes_eq(f, b"next") {
+            let (rev, stack_t) = match args[0] {
+                Term::Nil => return BifResult::Ok(Term::Atom(ATOM_NONE)),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                        Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"ordered") => (false, es[1]),
+                        Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"reversed") => (true, es[1]),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    Some(HeapObj::Cons(_, _)) => (false, args[0]),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let stack = match list_to_vec(heap, stack_t) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if stack.is_empty() { return BifResult::Ok(Term::Atom(ATOM_NONE)); }
+            let (k, next_sub) = match stack[0] {
+                Term::Boxed(ni) => match heap.get(ni) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 3 => (es[0], if rev { es[1] } else { es[2] }),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut rest = Vec::new();
+            let mut i: usize = 1;
+            while i < stack.len() { rest.push(stack[i]); i += 1; }
+            gb_set_push_side(heap, atoms, next_sub, rev, &mut rest);
+            let next_iter = gb_set_make_iter(heap, atoms, rev, rest.as_slice());
+            let mut tup = Vec::new();
+            tup.push(k);
+            tup.push(next_iter);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"union") {
+            let list = match list_to_vec(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut all = Vec::new();
+            let mut i: usize = 0;
+            while i < list.len() {
+                let es = match gb_set_to_vec(heap, atoms, list[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let mut k: usize = 0;
+                while k < es.len() { all.push(es[k]); k += 1; }
+                i += 1;
+            }
+            return BifResult::Ok(gb_set_from_unsorted(heap, atoms, all.as_slice()));
+        }
+        if bytes_eq(f, b"intersection") {
+            let list = match list_to_vec(heap, args[0]) { Some(v) if !v.is_empty() => v, _ => return BifResult::Err(ATOM_BADARG) };
+            let mut acc = match gb_set_to_vec(heap, atoms, list[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 1;
+            while i < list.len() {
+                let es = match gb_set_to_vec(heap, atoms, list[i]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+                let mut next = Vec::new();
+                let mut k: usize = 0;
+                while k < acc.len() {
+                    if gb_set_contains(heap, atoms, es.as_slice(), acc[k]) { next.push(acc[k]); }
+                    k += 1;
+                }
+                acc = next;
+                i += 1;
+            }
+            return BifResult::Ok(gb_set_from_sorted(heap, atoms, acc.as_slice()));
+        }
+        if bytes_eq(f, b"iterator") {
+            let root = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut stack = Vec::new();
+            gb_set_push_side(heap, atoms, root, false, &mut stack);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, false, stack.as_slice()));
+        }
+        let elems = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(f, b"is_empty") { return BifResult::Ok(bool_term(elems.is_empty())); }
+        if bytes_eq(f, b"size") { return BifResult::Ok(Term::Small(elems.len() as i64)); }
+        if bytes_eq(f, b"to_list") { return BifResult::Ok(heap.alloc_list_from_slice(elems.as_slice())); }
+        if bytes_eq(f, b"balance") { return BifResult::Ok(gb_set_from_sorted(heap, atoms, elems.as_slice())); }
+        if bytes_eq(f, b"smallest") {
+            if elems.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(elems[0]);
+        }
+        if bytes_eq(f, b"largest") {
+            if elems.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(elems[elems.len() - 1]);
+        }
+        if bytes_eq(f, b"take_smallest") {
+            if elems.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let mut rest = Vec::new();
+            let mut i: usize = 1;
+            while i < elems.len() { rest.push(elems[i]); i += 1; }
+            let ns = gb_set_from_sorted(heap, atoms, rest.as_slice());
+            let mut tup = Vec::new();
+            tup.push(elems[0]);
+            tup.push(ns);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"take_largest") {
+            if elems.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let mut rest = Vec::new();
+            let mut i: usize = 0;
+            while i + 1 < elems.len() { rest.push(elems[i]); i += 1; }
+            let ns = gb_set_from_sorted(heap, atoms, rest.as_slice());
+            let mut tup = Vec::new();
+            tup.push(elems[elems.len() - 1]);
+            tup.push(ns);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(f, b"iterator") {
+            let root = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let rev = match args[1] {
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"ordered") => false,
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"reversed") => true,
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut stack = Vec::new();
+            gb_set_push_side(heap, atoms, root, rev, &mut stack);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, rev, stack.as_slice()));
+        }
+        if bytes_eq(f, b"iterator_from") {
+            let root = match args[1] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let stack = gb_set_iter_from_node(heap, atoms, args[0], root, false);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, false, stack.as_slice()));
+        }
+        if bytes_eq(f, b"is_element") || bytes_eq(f, b"is_member") {
+            let elems = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(bool_term(gb_set_contains(heap, atoms, elems.as_slice(), args[0])));
+        }
+        if bytes_eq(f, b"add") || bytes_eq(f, b"add_element") || bytes_eq(f, b"insert") {
+            let mut elems = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if gb_set_contains(heap, atoms, elems.as_slice(), args[0]) {
+                if bytes_eq(f, b"insert") { return BifResult::Err(ATOM_BADARG); }
+                return BifResult::Ok(args[1]);
+            }
+            elems.push(args[0]);
+            return BifResult::Ok(gb_set_from_unsorted(heap, atoms, elems.as_slice()));
+        }
+        if bytes_eq(f, b"delete") || bytes_eq(f, b"delete_any") || bytes_eq(f, b"del_element") {
+            let elems = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut out = Vec::new();
+            let mut removed = false;
+            let mut i: usize = 0;
+            while i < elems.len() {
+                if term_cmp(heap, atoms, elems[i], args[0], false) == 0 {
+                    removed = true;
+                } else {
+                    out.push(elems[i]);
+                }
+                i += 1;
+            }
+            if !removed && bytes_eq(f, b"delete") { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(gb_set_from_sorted(heap, atoms, out.as_slice()));
+        }
+        if bytes_eq(f, b"smaller") {
+            let elems = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut best: Option<Term> = None;
+            let mut i: usize = 0;
+            while i < elems.len() {
+                if term_cmp(heap, atoms, elems[i], args[0], false) < 0 {
+                    best = Some(elems[i]);
+                } else { break; }
+                i += 1;
+            }
+            return match best {
+                Some(v) => {
+                    let a_found = atoms.intern(b"found");
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(a_found));
+                    tup.push(v);
+                    BifResult::Ok(heap.alloc_tuple(tup))
+                }
+                None => BifResult::Ok(Term::Atom(ATOM_NONE)),
+            };
+        }
+        if bytes_eq(f, b"larger") {
+            let elems = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < elems.len() {
+                if term_cmp(heap, atoms, elems[i], args[0], false) > 0 {
+                    let a_found = atoms.intern(b"found");
+                    let mut tup = Vec::new();
+                    tup.push(Term::Atom(a_found));
+                    tup.push(elems[i]);
+                    return BifResult::Ok(heap.alloc_tuple(tup));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_NONE));
+        }
+        if bytes_eq(f, b"union") {
+            let mut e1 = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let e2 = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < e2.len() { e1.push(e2[i]); i += 1; }
+            return BifResult::Ok(gb_set_from_unsorted(heap, atoms, e1.as_slice()));
+        }
+        if bytes_eq(f, b"intersection") {
+            let e1 = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let e2 = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < e1.len() {
+                if gb_set_contains(heap, atoms, e2.as_slice(), e1[i]) { out.push(e1[i]); }
+                i += 1;
+            }
+            return BifResult::Ok(gb_set_from_sorted(heap, atoms, out.as_slice()));
+        }
+        if bytes_eq(f, b"subtract") || bytes_eq(f, b"difference") {
+            let e1 = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let e2 = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut out = Vec::new();
+            let mut i: usize = 0;
+            while i < e1.len() {
+                if !gb_set_contains(heap, atoms, e2.as_slice(), e1[i]) { out.push(e1[i]); }
+                i += 1;
+            }
+            return BifResult::Ok(gb_set_from_sorted(heap, atoms, out.as_slice()));
+        }
+        if bytes_eq(f, b"is_disjoint") {
+            let e1 = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let e2 = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < e1.len() {
+                if gb_set_contains(heap, atoms, e2.as_slice(), e1[i]) { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"is_subset") {
+            let e1 = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let e2 = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut i: usize = 0;
+            while i < e1.len() {
+                if !gb_set_contains(heap, atoms, e2.as_slice(), e1[i]) { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"is_equal") {
+            let e1 = match gb_set_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let e2 = match gb_set_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if e1.len() != e2.len() { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+            let mut i: usize = 0;
+            while i < e1.len() {
+                if term_cmp(heap, atoms, e1[i], e2[i], false) != 0 { return BifResult::Ok(Term::Atom(ATOM_FALSE)); }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+    }
+    if args.len() == 3 && bytes_eq(f, b"iterator_from") {
+        let root = match args[1] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let rev = match args[2] {
+            Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"ordered") => false,
+            Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"reversed") => true,
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let stack = gb_set_iter_from_node(heap, atoms, args[0], root, rev);
+        return BifResult::Ok(gb_set_make_iter(heap, atoms, rev, stack.as_slice()));
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 3. `gb_trees` (31 / 31 exports — 30 pure here + 1 HOF `map/2` in `vm.rt`)
+//    Exact OTP `{Size, nil | {Key, Val, Left, Right}}` & iterators.
+// =========================================================================
+
+fn gb_tree_collect_inorder(heap: &Heap, atoms: &AtomTable, node: Term, out: &mut Vec<(Term, Term)>) -> bool {
+    if is_nil_atom(atoms, node) { return true; }
+    match node {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+                let k = es[0];
+                let v = es[1];
+                let l = es[2];
+                let r = es[3];
+                if !gb_tree_collect_inorder(heap, atoms, l, out) { return false; }
+                out.push((k, v));
+                gb_tree_collect_inorder(heap, atoms, r, out)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn gb_tree_to_vec(heap: &Heap, atoms: &AtomTable, t: Term) -> Option<Vec<(Term, Term)>> {
+    let root = match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                Term::Small(n) if n >= 0 => es[1],
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    if !gb_tree_collect_inorder(heap, atoms, root, &mut out) { return None; }
+    Some(out)
+}
+
+fn gb_tree_build_node(heap: &mut Heap, nil_t: Term, sorted: &[(Term, Term)], lo: usize, hi: usize) -> Term {
+    if lo >= hi { return nil_t; }
+    let mid = lo + (hi - lo) / 2;
+    let l = gb_tree_build_node(heap, nil_t, sorted, lo, mid);
+    let r = gb_tree_build_node(heap, nil_t, sorted, mid + 1, hi);
+    let mut tup = Vec::new();
+    tup.push(sorted[mid].0);
+    tup.push(sorted[mid].1);
+    tup.push(l);
+    tup.push(r);
+    heap.alloc_tuple(tup)
+}
+
+pub fn gb_tree_from_sorted(heap: &mut Heap, atoms: &mut AtomTable, sorted: &[(Term, Term)]) -> Term {
+    let nil_t = Term::Atom(atoms.intern(b"nil"));
+    let root = gb_tree_build_node(heap, nil_t, sorted, 0, sorted.len());
+    let mut tup = Vec::new();
+    tup.push(Term::Small(sorted.len() as i64));
+    tup.push(root);
+    heap.alloc_tuple(tup)
+}
+
+fn gb_tree_push_side(heap: &Heap, atoms: &AtomTable, mut node: Term, rev: bool, stack: &mut Vec<Term>) {
+    let mut tmp = Vec::new();
+    while !is_nil_atom(atoms, node) {
+        tmp.push(node);
+        match node {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+                    node = if rev { es[3] } else { es[2] };
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    let mut new_stack = Vec::new();
+    let mut i = tmp.len();
+    while i > 0 { i -= 1; new_stack.push(tmp[i]); }
+    let mut j: usize = 0;
+    while j < stack.len() { new_stack.push(stack[j]); j += 1; }
+    *stack = new_stack;
+}
+
+fn gb_tree_iter_from_node(heap: &Heap, atoms: &AtomTable, key: Term, mut node: Term, rev: bool) -> Vec<Term> {
+    let mut tmp = Vec::new();
+    while !is_nil_atom(atoms, node) {
+        match node {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Tuple(es)) if es.len() == 4 => {
+                    let nk = es[0];
+                    let l = es[2];
+                    let r = es[3];
+                    let c = term_cmp(heap, atoms, key, nk, false);
+                    if !rev {
+                        if c <= 0 { tmp.push(node); node = l; } else { node = r; }
+                    } else {
+                        if c >= 0 { tmp.push(node); node = r; } else { node = l; }
+                    }
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    let mut stack = Vec::new();
+    let mut i = tmp.len();
+    while i > 0 { i -= 1; stack.push(tmp[i]); }
+    stack
+}
+
+pub fn dispatch_gb_trees_pure(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"empty") {
+        return BifResult::Ok(gb_tree_from_sorted(heap, atoms, &[]));
+    }
+    if args.len() == 1 {
+        if bytes_eq(f, b"from_orddict") {
+            let pairs = match crate::stdlib_collections::orddict_parse(heap, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            return BifResult::Ok(gb_tree_from_sorted(heap, atoms, pairs.as_slice()));
+        }
+        if bytes_eq(f, b"from_list") {
+            let items = match crate::stdlib_collections::orddict_parse(heap, args[0]) {
+                Some(v) => v,
+                None => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut sorted: Vec<(Term, Term)> = Vec::new();
+            let mut i: usize = 0;
+            while i < items.len() {
+                crate::stdlib_collections::orddict_store_vec(heap, atoms, &mut sorted, items[i].0, items[i].1);
+                i += 1;
+            }
+            return BifResult::Ok(gb_tree_from_sorted(heap, atoms, sorted.as_slice()));
+        }
+        if bytes_eq(f, b"next") {
+            let (rev, stack_t) = match args[0] {
+                Term::Nil => return BifResult::Ok(Term::Atom(ATOM_NONE)),
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => match es[0] {
+                        Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"ordered") => (false, es[1]),
+                        Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"reversed") => (true, es[1]),
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    },
+                    Some(HeapObj::Cons(_, _)) => (false, args[0]),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let stack = match list_to_vec(heap, stack_t) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if stack.is_empty() { return BifResult::Ok(Term::Atom(ATOM_NONE)); }
+            let (k, v, next_sub) = match stack[0] {
+                Term::Boxed(ni) => match heap.get(ni) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 4 => (es[0], es[1], if rev { es[2] } else { es[3] }),
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut rest = Vec::new();
+            let mut i: usize = 1;
+            while i < stack.len() { rest.push(stack[i]); i += 1; }
+            gb_tree_push_side(heap, atoms, next_sub, rev, &mut rest);
+            let next_iter = gb_set_make_iter(heap, atoms, rev, rest.as_slice());
+            let mut tup = Vec::new();
+            tup.push(k);
+            tup.push(v);
+            tup.push(next_iter);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"iterator") {
+            let root = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut stack = Vec::new();
+            gb_tree_push_side(heap, atoms, root, false, &mut stack);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, false, stack.as_slice()));
+        }
+        let pairs = match gb_tree_to_vec(heap, atoms, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if bytes_eq(f, b"is_empty") { return BifResult::Ok(bool_term(pairs.is_empty())); }
+        if bytes_eq(f, b"size") { return BifResult::Ok(Term::Small(pairs.len() as i64)); }
+        if bytes_eq(f, b"balance") { return BifResult::Ok(gb_tree_from_sorted(heap, atoms, pairs.as_slice())); }
+        if bytes_eq(f, b"keys") {
+            let mut ks = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() { ks.push(pairs[i].0); i += 1; }
+            return BifResult::Ok(heap.alloc_list_from_slice(ks.as_slice()));
+        }
+        if bytes_eq(f, b"values") {
+            let mut vs = Vec::new();
+            let mut i: usize = 0;
+            while i < pairs.len() { vs.push(pairs[i].1); i += 1; }
+            return BifResult::Ok(heap.alloc_list_from_slice(vs.as_slice()));
+        }
+        if bytes_eq(f, b"to_list") {
+            return BifResult::Ok(crate::stdlib_collections::orddict_to_term(heap, pairs.as_slice()));
+        }
+        if bytes_eq(f, b"smallest") {
+            if pairs.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let mut tup = Vec::new();
+            tup.push(pairs[0].0);
+            tup.push(pairs[0].1);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"largest") {
+            if pairs.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let last = pairs[pairs.len() - 1];
+            let mut tup = Vec::new();
+            tup.push(last.0);
+            tup.push(last.1);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"take_smallest") {
+            if pairs.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let mut rest = Vec::new();
+            let mut i: usize = 1;
+            while i < pairs.len() { rest.push(pairs[i]); i += 1; }
+            let nt = gb_tree_from_sorted(heap, atoms, rest.as_slice());
+            let mut tup = Vec::new();
+            tup.push(pairs[0].0);
+            tup.push(pairs[0].1);
+            tup.push(nt);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+        if bytes_eq(f, b"take_largest") {
+            if pairs.is_empty() { return BifResult::Err(ATOM_BADARG); }
+            let last = pairs[pairs.len() - 1];
+            let mut rest = Vec::new();
+            let mut i: usize = 0;
+            while i + 1 < pairs.len() { rest.push(pairs[i]); i += 1; }
+            let nt = gb_tree_from_sorted(heap, atoms, rest.as_slice());
+            let mut tup = Vec::new();
+            tup.push(last.0);
+            tup.push(last.1);
+            tup.push(nt);
+            return BifResult::Ok(heap.alloc_tuple(tup));
+        }
+    }
+    if args.len() == 2 {
+        if bytes_eq(f, b"iterator") {
+            let root = match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let rev = match args[1] {
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"ordered") => false,
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"reversed") => true,
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let mut stack = Vec::new();
+            gb_tree_push_side(heap, atoms, root, rev, &mut stack);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, rev, stack.as_slice()));
+        }
+        if bytes_eq(f, b"iterator_from") {
+            let root = match args[1] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let stack = gb_tree_iter_from_node(heap, atoms, args[0], root, false);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, false, stack.as_slice()));
+        }
+        if bytes_eq(f, b"is_defined") || bytes_eq(f, b"get") || bytes_eq(f, b"lookup")
+            || bytes_eq(f, b"delete") || bytes_eq(f, b"delete_any")
+            || bytes_eq(f, b"take") || bytes_eq(f, b"take_any")
+            || bytes_eq(f, b"smaller") || bytes_eq(f, b"larger")
+        {
+            let pairs = match gb_tree_to_vec(heap, atoms, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            if bytes_eq(f, b"is_defined") {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_cmp(heap, atoms, args[0], pairs[i].0, false) == 0 { return BifResult::Ok(Term::Atom(ATOM_TRUE)); }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
+            if bytes_eq(f, b"get") {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_cmp(heap, atoms, args[0], pairs[i].0, false) == 0 { return BifResult::Ok(pairs[i].1); }
+                    i += 1;
+                }
+                return BifResult::Err(ATOM_BADARG);
+            }
+            if bytes_eq(f, b"lookup") {
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_cmp(heap, atoms, args[0], pairs[i].0, false) == 0 {
+                        let a_val = atoms.intern(b"value");
+                        let mut tup = Vec::new();
+                        tup.push(Term::Atom(a_val));
+                        tup.push(pairs[i].1);
+                        return BifResult::Ok(heap.alloc_tuple(tup));
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_NONE));
+            }
+            if bytes_eq(f, b"delete") || bytes_eq(f, b"delete_any") {
+                let mut out = Vec::new();
+                let mut removed = false;
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_cmp(heap, atoms, args[0], pairs[i].0, false) == 0 { removed = true; } else { out.push(pairs[i]); }
+                    i += 1;
+                }
+                if !removed && bytes_eq(f, b"delete") { return BifResult::Err(ATOM_BADARG); }
+                return BifResult::Ok(gb_tree_from_sorted(heap, atoms, out.as_slice()));
+            }
+            if bytes_eq(f, b"take") || bytes_eq(f, b"take_any") {
+                let mut found: Option<Term> = None;
+                let mut out = Vec::new();
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if found.is_none() && term_cmp(heap, atoms, args[0], pairs[i].0, false) == 0 {
+                        found = Some(pairs[i].1);
+                    } else {
+                        out.push(pairs[i]);
+                    }
+                    i += 1;
+                }
+                return match found {
+                    Some(v) => {
+                        let nt = gb_tree_from_sorted(heap, atoms, out.as_slice());
+                        let mut tup = Vec::new();
+                        tup.push(v);
+                        tup.push(nt);
+                        BifResult::Ok(heap.alloc_tuple(tup))
+                    }
+                    None => {
+                        if bytes_eq(f, b"take") { BifResult::Err(ATOM_BADARG) }
+                        else { BifResult::Ok(Term::Atom(ATOM_ERROR)) }
+                    }
+                };
+            }
+            if bytes_eq(f, b"smaller") {
+                let mut best: Option<(Term, Term)> = None;
+                let mut i: usize = 0;
+                while i < pairs.len() {
+                    if term_cmp(heap, atoms, pairs[i].0, args[0], false) < 0 { best = Some(pairs[i]); } else { break; }
+                    i += 1;
+                }
+                return match best {
+                    Some((k, v)) => {
+                        let mut tup = Vec::new();
+                        tup.push(k);
+                        tup.push(v);
+                        BifResult::Ok(heap.alloc_tuple(tup))
+                    }
+                    None => BifResult::Ok(Term::Atom(ATOM_NONE)),
+                };
+            }
+            // larger/2
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if term_cmp(heap, atoms, pairs[i].0, args[0], false) > 0 {
+                    let mut tup = Vec::new();
+                    tup.push(pairs[i].0);
+                    tup.push(pairs[i].1);
+                    return BifResult::Ok(heap.alloc_tuple(tup));
+                }
+                i += 1;
+            }
+            return BifResult::Ok(Term::Atom(ATOM_NONE));
+        }
+    }
+    if args.len() == 3 {
+        if bytes_eq(f, b"iterator_from") {
+            let root = match args[1] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => es[1],
+                    _ => return BifResult::Err(ATOM_BADARG),
+                },
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let rev = match args[2] {
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"ordered") => false,
+                Term::Atom(a) if bytes_eq(atoms.get_bytes(a), b"reversed") => true,
+                _ => return BifResult::Err(ATOM_BADARG),
+            };
+            let stack = gb_tree_iter_from_node(heap, atoms, args[0], root, rev);
+            return BifResult::Ok(gb_set_make_iter(heap, atoms, rev, stack.as_slice()));
+        }
+        if bytes_eq(f, b"insert") || bytes_eq(f, b"update") || bytes_eq(f, b"enter") {
+            let mut pairs = match gb_tree_to_vec(heap, atoms, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut exists = false;
+            let mut i: usize = 0;
+            while i < pairs.len() {
+                if term_cmp(heap, atoms, args[0], pairs[i].0, false) == 0 { exists = true; break; }
+                i += 1;
+            }
+            if bytes_eq(f, b"insert") && exists { return BifResult::Err(ATOM_BADARG); }
+            if bytes_eq(f, b"update") && !exists { return BifResult::Err(ATOM_BADARG); }
+            crate::stdlib_collections::orddict_store_vec(heap, atoms, &mut pairs, args[0], args[1]);
+            return BifResult::Ok(gb_tree_from_sorted(heap, atoms, pairs.as_slice()));
+        }
+    }
+    BifResult::NotFound
+}
+
+// =========================================================================
+// 4. `random` (8 / 8 exports — exact Wichmann-Hill PRNG)
+// =========================================================================
+
+pub fn random_seed0_tuple(heap: &mut Heap) -> Term {
+    let mut tup = Vec::new();
+    tup.push(Term::Small(3172));
+    tup.push(Term::Small(9814));
+    tup.push(Term::Small(20125));
+    heap.alloc_tuple(tup)
+}
+
+fn abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+pub fn random_normalize_seed(a1: i64, a2: i64, a3: i64) -> (i64, i64, i64) {
+    let b1 = (abs_i64(a1) % 30268) + 1;
+    let b2 = (abs_i64(a2) % 30306) + 1;
+    let b3 = (abs_i64(a3) % 30322) + 1;
+    (b1, b2, b3)
+}
+
+pub fn random_unpack_seed(heap: &Heap, t: Term) -> Option<(i64, i64, i64)> {
+    match t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 3 => match (es[0], es[1], es[2]) {
+                (Term::Small(a), Term::Small(b), Term::Small(c)) => Some((a, b, c)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub fn random_step_float(a1: i64, a2: i64, a3: i64) -> (u64, i64, i64, i64) {
+    let b1 = (a1 * 171) % 30269;
+    let b2 = (a2 * 172) % 30307;
+    let b3 = (a3 * 170) % 30323;
+    let r1 = f64_div(f64_from_i64(b1), f64_from_i64(30269)).unwrap_or(0);
+    let r2 = f64_div(f64_from_i64(b2), f64_from_i64(30307)).unwrap_or(0);
+    let r3 = f64_div(f64_from_i64(b3), f64_from_i64(30323)).unwrap_or(0);
+    let sum = f64_add(f64_add(r1, r2), r3);
+    let tr = f64_to_i64_trunc(sum).unwrap_or(0);
+    let frac = f64_sub(sum, f64_from_i64(tr));
+    (frac, b1, b2, b3)
+}
+
+pub fn dispatch_random_pure(heap: &mut Heap, f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"seed0") {
+        return BifResult::Ok(random_seed0_tuple(heap));
+    }
+    if args.len() == 1 && bytes_eq(f, b"uniform_s") {
+        let (a1, a2, a3) = match random_unpack_seed(heap, args[0]) {
+            Some(s) => s,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let (frac, b1, b2, b3) = random_step_float(a1, a2, a3);
+        let flt = heap.alloc_float(frac);
+        let mut st = Vec::new();
+        st.push(Term::Small(b1));
+        st.push(Term::Small(b2));
+        st.push(Term::Small(b3));
+        let st_t = heap.alloc_tuple(st);
+        let mut tup = Vec::new();
+        tup.push(flt);
+        tup.push(st_t);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    if args.len() == 2 && bytes_eq(f, b"uniform_s") {
+        let n = match args[0] { Term::Small(k) if k >= 1 => k, _ => return BifResult::Err(ATOM_BADARG) };
+        let (a1, a2, a3) = match random_unpack_seed(heap, args[1]) {
+            Some(s) => s,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        let (frac, b1, b2, b3) = random_step_float(a1, a2, a3);
+        let prod = f64_mul(frac, f64_from_i64(n));
+        let iv = f64_to_i64_trunc(prod).unwrap_or(0) + 1;
+        let mut st = Vec::new();
+        st.push(Term::Small(b1));
+        st.push(Term::Small(b2));
+        st.push(Term::Small(b3));
+        let st_t = heap.alloc_tuple(st);
+        let mut tup = Vec::new();
+        tup.push(Term::Small(iv));
+        tup.push(st_t);
+        return BifResult::Ok(heap.alloc_tuple(tup));
+    }
+    BifResult::NotFound
+}
