@@ -561,7 +561,7 @@ fn format_binary(bin: &BinaryObj, out: &mut Vec<u8>) {
     push_bytes(out, b">>");
 }
 
-fn format_bigint(bi: &BigIntObj, out: &mut Vec<u8>) {
+pub fn format_bigint(bi: &BigIntObj, out: &mut Vec<u8>) {
     if bi.limbs.is_empty() {
         out.push(b'0');
         return;
