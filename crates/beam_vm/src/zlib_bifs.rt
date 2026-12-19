@@ -1,10 +1,12 @@
-//! Phase F: Pure-Rattle `zlib` Driver & Stateful Stream Implementation.
+//! Phase F + Phase M: Pure-Rattle `zlib` Driver & Stateful Stream Implementation.
 //!
 //! Maps to `erts/emulator/nifs/common/zlib_nif.c` and `lib/erts/src/zlib.erl`.
 //! Uses `crate::zlib::{decompress_zlib, decompress_deflate}` for RFC 1950/1951
-//! decompression and RFC 1951 stored-block DEFLATE encoding + `crypto_hash::{crc32, adler32}`
-//! for spec-compliant `compress`/`uncompress`/`zip`/`unzip`/`gzip`/`gunzip` and stateful
-//! `open`/`deflateInit`/`deflate`/`deflateEnd`/`inflateInit`/`inflate`/`inflateEnd`.
+//! decompression and real RFC 1951 LZ77 + Fixed-Huffman (BTYPE=01) DEFLATE encoding
+//! (with automatic stored-block BTYPE=00 fallback for incompressible data) +
+//! `crypto_hash::{crc32, adler32}` for spec-compliant `compress`/`uncompress`/`zip`/
+//! `unzip`/`gzip`/`gunzip` and stateful `open`/`deflateInit`/`deflate`/`deflateEnd`/
+//! `inflateInit`/`inflate`/`inflateEnd`.
 
 use std::vec::Vec;
 use crate::atom::{ATOM_BADARG, ATOM_OK, AtomTable, bytes_eq};
@@ -14,9 +16,45 @@ use crate::crypto_hash::{adler32_update, crc32_update};
 use crate::heap::{Heap, Term};
 use crate::zlib::{decompress_deflate, decompress_zlib};
 
-/// Encodes `data` into RFC 1951 raw DEFLATE stored blocks (BTYPE=00).
-/// 100% compliant with RFC 1951 and readable by every zlib/zip/gzip decoder.
-pub fn compress_deflate_raw(data: &[u8]) -> Vec<u8> {
+fn bw_put_bits(out: &mut Vec<u8>, acc: &mut u32, nbits: &mut u32, val: u32, count: u32) {
+    *acc |= (val & ((1u32 << count) - 1)) << *nbits;
+    *nbits += count;
+    while *nbits >= 8 {
+        out.push((*acc & 0xFF) as u8);
+        *acc >>= 8;
+        *nbits -= 8;
+    }
+}
+
+fn bw_put_huff(out: &mut Vec<u8>, acc: &mut u32, nbits: &mut u32, code: u32, count: u32) {
+    // RFC 1951 Huffman codes are packed MSB-first into LSB-first bit stream.
+    let mut rev: u32 = 0;
+    let mut i: u32 = 0;
+    while i < count {
+        rev = (rev << 1) | ((code >> i) & 1);
+        i += 1;
+    }
+    bw_put_bits(out, acc, nbits, rev, count);
+}
+
+fn bw_put_litlen(out: &mut Vec<u8>, acc: &mut u32, nbits: &mut u32, sym: u32) {
+    if sym <= 143 {
+        bw_put_huff(out, acc, nbits, 48 + sym, 8);
+    } else if sym <= 255 {
+        bw_put_huff(out, acc, nbits, 400 + (sym - 144), 9);
+    } else if sym <= 279 {
+        bw_put_huff(out, acc, nbits, sym - 256, 7);
+    } else {
+        bw_put_huff(out, acc, nbits, 192 + (sym - 280), 8);
+    }
+}
+
+fn deflate_hash3(data: &[u8], pos: usize) -> usize {
+    let h = ((data[pos] as usize) * 251) ^ ((data[pos + 1] as usize) * 31) ^ (data[pos + 2] as usize);
+    h & 4095
+}
+
+fn compress_deflate_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     if data.is_empty() {
         out.push(0x01u8); // BFINAL=1, BTYPE=00
@@ -46,6 +84,120 @@ pub fn compress_deflate_raw(data: &[u8]) -> Vec<u8> {
         off += chunk;
     }
     out
+}
+
+/// Encodes `data` into RFC 1951 raw DEFLATE using LZ77 + Fixed-Huffman (BTYPE=01),
+/// automatically falling back to stored blocks (BTYPE=00) if incompressible.
+pub fn compress_deflate_raw(data: &[u8]) -> Vec<u8> {
+    if data.len() < 12 {
+        return compress_deflate_stored(data);
+    }
+    let len_base: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ];
+    let len_ebits: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    let dist_base: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    let dist_ebits: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+    ];
+
+    let mut head: Vec<usize> = Vec::new();
+    let mut hi: usize = 0;
+    while hi < 4096 { head.push(usize::MAX); hi += 1; }
+    let mut prev: Vec<usize> = Vec::new();
+    let mut pi: usize = 0;
+    while pi < data.len() { prev.push(usize::MAX); pi += 1; }
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits: u32 = 0;
+    bw_put_bits(&mut out, &mut acc, &mut nbits, 1, 1); // BFINAL = 1
+    bw_put_bits(&mut out, &mut acc, &mut nbits, 1, 2); // BTYPE = 01 (Fixed Huffman)
+
+    let mut pos: usize = 0;
+    while pos < data.len() {
+        let mut best_len: usize = 0;
+        let mut best_dist: usize = 0;
+        if pos + 3 <= data.len() {
+            let h = deflate_hash3(data, pos);
+            let mut cand = head[h];
+            prev[pos] = cand;
+            head[h] = pos;
+            let mut hops: usize = 0;
+            while cand != usize::MAX && hops < 16 {
+                let dist = pos - cand;
+                if dist > 32768 { break; }
+                let max_l = if data.len() - pos < 258 { data.len() - pos } else { 258 };
+                if best_len < max_l && data[cand + best_len] == data[pos + best_len] {
+                    let mut l: usize = 0;
+                    while l < max_l && data[cand + l] == data[pos + l] {
+                        l += 1;
+                    }
+                    if l >= 3 && l > best_len {
+                        best_len = l;
+                        best_dist = dist;
+                        if best_len == 258 { break; }
+                    }
+                }
+                cand = prev[cand];
+                hops += 1;
+            }
+        }
+        if best_len >= 3 {
+            // Emit length code
+            let li: usize = if best_len == 258 {
+                28
+            } else {
+                let mut k: usize = 27;
+                while k > 0 && len_base[k] > best_len { k -= 1; }
+                k
+            };
+            bw_put_litlen(&mut out, &mut acc, &mut nbits, 257 + (li as u32));
+            if len_ebits[li] > 0 {
+                bw_put_bits(&mut out, &mut acc, &mut nbits, (best_len - len_base[li]) as u32, len_ebits[li]);
+            }
+            // Emit distance code (5-bit fixed Huffman MSB-first + extra bits LSB-first)
+            let mut di: usize = 29;
+            while di > 0 && dist_base[di] > best_dist { di -= 1; }
+            bw_put_huff(&mut out, &mut acc, &mut nbits, di as u32, 5);
+            if dist_ebits[di] > 0 {
+                bw_put_bits(&mut out, &mut acc, &mut nbits, (best_dist - dist_base[di]) as u32, dist_ebits[di]);
+            }
+            // Insert intermediate positions into hash chain
+            let end_pos = pos + best_len;
+            pos += 1;
+            while pos < end_pos {
+                if pos + 3 <= data.len() {
+                    let h = deflate_hash3(data, pos);
+                    prev[pos] = head[h];
+                    head[h] = pos;
+                }
+                pos += 1;
+            }
+        } else {
+            bw_put_litlen(&mut out, &mut acc, &mut nbits, data[pos] as u32);
+            pos += 1;
+        }
+    }
+    bw_put_litlen(&mut out, &mut acc, &mut nbits, 256); // End of block
+    if nbits > 0 {
+        out.push((acc & 0xFF) as u8);
+    }
+
+    let stored_sz = data.len() + 5 * ((data.len() / 65535) + 1);
+    if out.len() < stored_sz {
+        out
+    } else {
+        compress_deflate_stored(data)
+    }
 }
 
 /// Encodes `data` as RFC 1950 zlib stream (2-byte header + raw DEFLATE + Adler-32).

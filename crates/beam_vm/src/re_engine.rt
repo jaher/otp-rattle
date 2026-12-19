@@ -8,7 +8,7 @@
 //! `caseless`, `multiline`, `dotall`, `global`, `{offset, N}`, `{capture, ...}`, `{return, ...}`).
 
 use std::vec::Vec;
-use crate::atom::{ATOM_BADARG, ATOM_OK, AtomTable, bytes_eq};
+use crate::atom::{ATOM_BADARG, ATOM_OK, AtomTable, bytes_eq, copy_bytes};
 use crate::bifs_data::{collect_iolist, list_to_vec};
 use crate::bifs_math::BifResult;
 use crate::heap::{Heap, HeapObj, Term};
@@ -47,6 +47,7 @@ struct ReProg {
     classes: Vec<CharClass>,
     subprogs: Vec<ReProg>,
     group_names: Vec<Vec<u8>>,
+    named_gids: Vec<(Vec<u8>, usize)>,
     num_groups: usize,
     caseless: bool,
     multiline: bool,
@@ -109,6 +110,7 @@ impl<'a> ReParser<'a> {
                 classes: Vec::new(),
                 subprogs: Vec::new(),
                 group_names: Vec::new(),
+                named_gids: Vec::new(),
                 num_groups: 0,
                 caseless,
                 multiline,
@@ -266,6 +268,8 @@ impl<'a> ReParser<'a> {
                     }
                     if self.pos >= self.pat.len() || gname.is_empty() { return false; }
                     self.pos += 1; // skip '>'
+                    let next_gid = self.prog.num_groups + 1;
+                    self.prog.named_gids.push((copy_bytes(gname.as_slice()), next_gid));
                     self.prog.group_names.push(gname);
                     capturing = true;
                 } else if k == b'i' || k == b'm' || k == b's' || k == b'U' || k == b'-' {
@@ -738,7 +742,7 @@ fn find_match(prog: &ReProg, input: &[u8], start_off: usize, anchored: bool) -> 
     None
 }
 
-#[derive(Copy, Clone)]
+#[derive(Drop)]
 struct ReOpts {
     caseless: bool,
     multiline: bool,
@@ -746,10 +750,12 @@ struct ReOpts {
     global: bool,
     anchored: bool,
     offset: usize,
-    // capture_mode: 0=all, 1=first, 2=all_but_first, 3=none
+    // capture_mode: 0=all, 1=first, 2=all_but_first, 3=none, 4=all_names, 5=explicit list
     capture_mode: u8,
     // capture_type: 0=index, 1=binary, 2=list
     capture_type: u8,
+    // (is_index, group_idx, group_name)
+    capture_list: Vec<(bool, usize, Vec<u8>)>,
     // return_type for replace/split: 0=iodata/binary, 1=list
     return_list: bool,
     trim: bool,
@@ -765,6 +771,7 @@ fn parse_re_opts(heap: &Heap, atoms: &AtomTable, opts_term: Term, is_split_or_re
         offset: 0,
         capture_mode: 0,
         capture_type: if is_split_or_replace { 1 } else { 0 },
+        capture_list: Vec::new(),
         return_list: false,
         trim: false,
     };
@@ -799,6 +806,28 @@ fn parse_re_opts(heap: &Heap, atoms: &AtomTable, opts_term: Term, is_split_or_re
                                         else if bytes_eq(vs, b"first") { o.capture_mode = 1; }
                                         else if bytes_eq(vs, b"all_but_first") { o.capture_mode = 2; }
                                         else if bytes_eq(vs, b"none") { o.capture_mode = 3; }
+                                        else if bytes_eq(vs, b"all_names") { o.capture_mode = 4; }
+                                    } else if let Some(specs) = list_to_vec(heap, es[1]) {
+                                        o.capture_mode = 5;
+                                        o.capture_list.clear();
+                                        let mut si: usize = 0;
+                                        while si < specs.len() {
+                                            match specs[si] {
+                                                Term::Small(n) if n >= 0 => {
+                                                    o.capture_list.push((true, n as usize, Vec::new()));
+                                                }
+                                                Term::Atom(na) => {
+                                                    o.capture_list.push((false, 0, copy_bytes(atoms.get_bytes(na))));
+                                                }
+                                                other => {
+                                                    let mut nb = Vec::new();
+                                                    if collect_iolist(heap, other, &mut nb) {
+                                                        o.capture_list.push((false, 0, nb));
+                                                    }
+                                                }
+                                            }
+                                            si += 1;
+                                        }
                                     }
                                     if es.len() >= 3 {
                                         if let Term::Atom(ta) = es[2] {
@@ -879,8 +908,53 @@ fn format_cap(heap: &mut Heap, subj: &[u8], start: isize, end: isize, cap_type: 
     }
 }
 
-fn format_match_caps(heap: &mut Heap, subj: &[u8], caps: &[(isize, isize)], opts: ReOpts) -> Term {
+fn format_match_caps(heap: &mut Heap, subj: &[u8], caps: &[(isize, isize)], prog: &ReProg, opts: &ReOpts) -> Term {
     let mut items = Vec::new();
+    if opts.capture_mode == 5 {
+        let mut si: usize = 0;
+        while si < opts.capture_list.len() {
+            let is_idx = opts.capture_list[si].0;
+            let gidx = opts.capture_list[si].1;
+            let gname = opts.capture_list[si].2.as_slice();
+            let resolved: Option<usize> = if is_idx {
+                if gidx < caps.len() { Some(gidx) } else { None }
+            } else {
+                let mut found: Option<usize> = None;
+                let mut ni: usize = 0;
+                while ni < prog.named_gids.len() {
+                    if bytes_eq(prog.named_gids[ni].0.as_slice(), gname) {
+                        let gid = prog.named_gids[ni].1;
+                        if gid < caps.len() && caps[gid].0 >= 0 {
+                            found = Some(gid);
+                            break;
+                        }
+                        if found.is_none() && gid < caps.len() {
+                            found = Some(gid);
+                        }
+                    }
+                    ni += 1;
+                }
+                found
+            };
+            match resolved {
+                Some(idx) => items.push(format_cap(heap, subj, caps[idx].0, caps[idx].1, opts.capture_type)),
+                None => items.push(format_cap(heap, subj, -1, 0, opts.capture_type)),
+            }
+            si += 1;
+        }
+        return heap.alloc_list_from_slice(items.as_slice());
+    }
+    if opts.capture_mode == 4 {
+        let mut ni: usize = 0;
+        while ni < prog.named_gids.len() {
+            let gid = prog.named_gids[ni].1;
+            if gid < caps.len() {
+                items.push(format_cap(heap, subj, caps[gid].0, caps[gid].1, opts.capture_type));
+            }
+            ni += 1;
+        }
+        return heap.alloc_list_from_slice(items.as_slice());
+    }
     let start_i: usize = if opts.capture_mode == 2 { 1 } else { 0 };
     let end_i: usize = if opts.capture_mode == 1 { 1 } else { caps.len() };
     let mut i = start_i;
@@ -954,7 +1028,7 @@ pub fn dispatch_re_bif(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &
                 match find_match(&prog, subj.as_slice(), cur, opts.anchored) {
                     Some(caps) => {
                         let m_end = if caps[0].1 >= 0 { caps[0].1 as usize } else { cur };
-                        all_matches.push(format_match_caps(heap, subj.as_slice(), caps.as_slice(), opts));
+                        all_matches.push(format_match_caps(heap, subj.as_slice(), caps.as_slice(), &prog, &opts));
                         cur = if m_end > cur { m_end } else { cur + 1 };
                         if opts.anchored { break; }
                     }
@@ -978,7 +1052,7 @@ pub fn dispatch_re_bif(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &
                 if opts.capture_mode == 3 {
                     BifResult::Ok(Term::Atom(a_match))
                 } else {
-                    let cap_list = format_match_caps(heap, subj.as_slice(), caps.as_slice(), opts);
+                    let cap_list = format_match_caps(heap, subj.as_slice(), caps.as_slice(), &prog, &opts);
                     let mut tup = Vec::new();
                     tup.push(Term::Atom(a_match));
                     tup.push(cap_list);

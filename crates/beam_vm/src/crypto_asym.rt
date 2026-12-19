@@ -963,7 +963,9 @@ pub fn dispatch_crypto_asym(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], ar
             let mut pb = Vec::new();
             if collect_iolist(heap, args[2], &mut pb) { Some(pb) } else { None }
         } else { None };
-        if is_atom_eq(atoms, args[0], b"eddh") && is_atom_eq(atoms, args[1], b"x25519") {
+        if (is_atom_eq(atoms, args[0], b"eddh") || is_atom_eq(atoms, args[0], b"ecdh"))
+            && is_atom_eq(atoms, args[1], b"x25519")
+        {
             let priv_b = match priv_opt { Some(p) => p, None => host_getrandom(32) };
             let mut base = Vec::new();
             base.push(9u8);
@@ -1010,7 +1012,9 @@ pub fn dispatch_crypto_asym(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], ar
         if !collect_iolist(heap, args[1], &mut peer_b) || !collect_iolist(heap, args[2], &mut my_b) {
             return BifResult::Err(ATOM_BADARG);
         }
-        if is_atom_eq(atoms, args[0], b"eddh") && is_atom_eq(atoms, args[3], b"x25519") {
+        if (is_atom_eq(atoms, args[0], b"eddh") || is_atom_eq(atoms, args[0], b"ecdh"))
+            && is_atom_eq(atoms, args[3], b"x25519")
+        {
             let sh = x25519_scalarmult(my_b.as_slice(), peer_b.as_slice());
             return BifResult::Ok(heap.alloc_binary(sh));
         }

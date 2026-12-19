@@ -51,8 +51,9 @@ use crate::ets::{EtsManager, EtsType, run_ms_on_list_r};
 use crate::heap::{FunObj, HeapObj, Term};
 use crate::host_io::HostIo;
 use crate::host_net::{
-    POLLIN, host_getpid, host_getrandom, host_isatty, host_kernel_version, host_monotonic_ns,
-    host_realtime_ns, host_sleep_ms, poll_fd, sock_close, tcp_recv_nonblock,
+    POLLIN, errno_to_atom_bytes, host_getpid, host_getrandom, host_isatty, host_kernel_version,
+    host_monotonic_ns, host_realtime_ns, host_sleep_ms, poll_fd, sock_close, sock_getsockname,
+    sock_getsockname6, tcp6_accept_nonblock, tcp_accept_nonblock, tcp_recv_nonblock,
     udp6_recvfrom_nonblock, udp_open_host, udp_recvfrom_nonblock, udp_sendto_host,
 };
 use crate::loader::{BeamModule, Operand};
@@ -7924,6 +7925,176 @@ impl BeamVm {
                 let ta = Term::Atom(self.atoms.intern(b"timeout"));
                 return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ta));
             }
+            if self.host_io.has_active_sockets() {
+                let _ = self.pump_active_sockets();
+            }
+            let stepped = self.step_other_procs_budget(pidx, 500);
+            if !stepped {
+                let _ = poll_fd(fd, POLLIN, 5);
+            }
+        }
+    }
+
+    fn dispatch_gen_tcp_accept_coop(&mut self, pidx: usize, args: &[Term]) -> BifResult {
+        let lid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+        let timeout_ms: i64 = if args.len() == 2 {
+            match args[1] {
+                Term::Small(t) if t >= 0 => t,
+                Term::Atom(a) if bytes_eq(self.atoms.get_bytes(a), b"infinity") => 10_000,
+                _ => 5000,
+            }
+        } else {
+            5000
+        };
+        let mut li_opt: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < self.host_io.tcp_listeners.len() {
+            if self.host_io.tcp_listeners[i].alive && self.host_io.tcp_listeners[i].id == lid {
+                li_opt = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let li = match li_opt {
+            Some(v) => v,
+            None => {
+                let cl = Term::Atom(self.atoms.intern(b"closed"));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, cl));
+            }
+        };
+        let lfd = self.host_io.tcp_listeners[li].fd;
+        let bin_mode = self.host_io.tcp_listeners[li].binary_mode;
+        let is_v6 = self.host_io.tcp_listeners[li].is_ipv6;
+        let active_mode = self.host_io.tcp_listeners[li].active_mode;
+        let l_port = self.host_io.tcp_listeners[li].port;
+        let l_owner = self.host_io.tcp_listeners[li].owner_pid;
+        let caller_pid = self.procs[pidx].pid;
+        let deadline_ns = host_monotonic_ns() + timeout_ms * 1_000_000;
+        loop {
+            let cfd = if is_v6 { tcp6_accept_nonblock(lfd) } else { tcp_accept_nonblock(lfd) };
+            if cfd >= 0 {
+                let ufd = cfd as u32;
+                let lport = if is_v6 {
+                    match sock_getsockname6(ufd) { Some((_, p)) => p, None => l_port }
+                } else {
+                    match sock_getsockname(ufd) { Some((_, p)) => p, None => l_port }
+                };
+                let sid = self.host_io.alloc_id();
+                let eff_owner = if caller_pid != 0 { caller_pid } else { l_owner };
+                self.host_io.tcp_streams.push(crate::host_io::LoopTcpStream {
+                    id: sid, fd: ufd, alive: true, local_port: lport,
+                    binary_mode: bin_mode, is_ipv6: is_v6, active_mode, owner_pid: eff_owner,
+                    rx_buf: Vec::new(),
+                });
+                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Port(sid)));
+            }
+            if cfd != -11 && cfd != -4 {
+                let ea = Term::Atom(self.atoms.intern(errno_to_atom_bytes(cfd)));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+            }
+            if self.udp_coop_depth > 0 {
+                self.procs[pidx].reductions = 0;
+                return BifResult::Err(u32::MAX);
+            }
+            if host_monotonic_ns() >= deadline_ns {
+                let ta = Term::Atom(self.atoms.intern(b"timeout"));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ta));
+            }
+            if self.host_io.has_active_sockets() {
+                let _ = self.pump_active_sockets();
+            }
+            let stepped = self.step_other_procs_budget(pidx, 500);
+            if !stepped {
+                let _ = poll_fd(lfd, POLLIN, 5);
+            }
+        }
+    }
+
+    fn dispatch_gen_tcp_recv_coop(&mut self, pidx: usize, args: &[Term]) -> BifResult {
+        let sid = match args[0] { Term::Port(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
+        let want = match args[1] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let timeout_ms: i64 = if args.len() == 3 {
+            match args[2] {
+                Term::Small(t) if t >= 0 => t,
+                Term::Atom(a) if bytes_eq(self.atoms.get_bytes(a), b"infinity") => 10_000,
+                _ => 5000,
+            }
+        } else {
+            5000
+        };
+        let deadline_ns = host_monotonic_ns() + timeout_ms * 1_000_000;
+        loop {
+            let si = match self.host_io.find_stream_idx(sid) {
+                Some(v) => v,
+                None => {
+                    let cl = Term::Atom(self.atoms.intern(b"closed"));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, cl));
+                }
+            };
+            let fd = self.host_io.tcp_streams[si].fd;
+            let bin_mode = self.host_io.tcp_streams[si].binary_mode;
+            let avail = self.host_io.tcp_streams[si].rx_buf.len();
+            if (want == 0 && avail > 0) || (want > 0 && avail >= want) {
+                let take = if want == 0 { avail } else { want };
+                let mut out = Vec::new();
+                let mut k: usize = 0;
+                while k < take { out.push(self.host_io.tcp_streams[si].rx_buf[k]); k += 1; }
+                let mut rest = Vec::new();
+                while k < self.host_io.tcp_streams[si].rx_buf.len() {
+                    rest.push(self.host_io.tcp_streams[si].rx_buf[k]);
+                    k += 1;
+                }
+                self.host_io.tcp_streams[si].rx_buf = rest;
+                let payload = if bin_mode {
+                    self.procs[pidx].heap.alloc_binary(out)
+                } else {
+                    arch_bytes_to_charlist(&mut self.procs[pidx].heap, out.as_slice())
+                };
+                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, payload));
+            }
+            let (rc, chunk) = tcp_recv_nonblock(fd, 65536);
+            if rc > 0 {
+                let mut k: usize = 0;
+                while k < chunk.len() {
+                    self.host_io.tcp_streams[si].rx_buf.push(chunk[k]);
+                    k += 1;
+                }
+                continue;
+            }
+            if rc == 0 {
+                if !self.host_io.tcp_streams[si].rx_buf.is_empty() && want == 0 {
+                    let mut out = Vec::new();
+                    let mut k: usize = 0;
+                    while k < self.host_io.tcp_streams[si].rx_buf.len() {
+                        out.push(self.host_io.tcp_streams[si].rx_buf[k]);
+                        k += 1;
+                    }
+                    self.host_io.tcp_streams[si].rx_buf.clear();
+                    let payload = if bin_mode {
+                        self.procs[pidx].heap.alloc_binary(out)
+                    } else {
+                        arch_bytes_to_charlist(&mut self.procs[pidx].heap, out.as_slice())
+                    };
+                    return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, payload));
+                }
+                let cl = Term::Atom(self.atoms.intern(b"closed"));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, cl));
+            }
+            if rc != -11 && rc != -4 {
+                let ea = Term::Atom(self.atoms.intern(errno_to_atom_bytes(rc)));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+            }
+            if self.udp_coop_depth > 0 {
+                self.procs[pidx].reductions = 0;
+                return BifResult::Err(u32::MAX);
+            }
+            if host_monotonic_ns() >= deadline_ns {
+                let ta = Term::Atom(self.atoms.intern(b"timeout"));
+                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ta));
+            }
+            if self.host_io.has_active_sockets() {
+                let _ = self.pump_active_sockets();
+            }
             let stepped = self.step_other_procs_budget(pidx, 500);
             if !stepped {
                 let _ = poll_fd(fd, POLLIN, 5);
@@ -14069,6 +14240,12 @@ impl BeamVm {
     }
 
     fn dispatch_gen_tcp_vm_v6(&mut self, pidx: usize, f: &[u8], args: &[Term], force_v6: bool) -> BifResult {
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"accept") {
+            return self.dispatch_gen_tcp_accept_coop(pidx, args);
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"recv") {
+            return self.dispatch_gen_tcp_recv_coop(pidx, args);
+        }
         let owner = self.procs[pidx].pid;
         let r = self.host_io.dispatch_gen_tcp_ext(&mut self.procs[pidx].heap, &mut self.atoms, f, args, owner, force_v6);
         match r { BifResult::NotFound => {} other => return other }

@@ -289,6 +289,8 @@ fn main() -> u8 {
     let mut vm = BeamVm::new();
     let mut eval_mod: Option<Vec<u8>> = None;
     let mut eval_fun: Option<Vec<u8>> = None;
+    let mut compile_file: Option<Vec<u8>> = None;
+    let mut compile_outdir: Option<Vec<u8>> = None;
     let mut dist_node: Option<Vec<u8>> = None;
     let mut dist_cookie: Option<Vec<u8>> = None;
     let mut dist_port: u16 = 0;
@@ -317,6 +319,12 @@ fn main() -> u8 {
         } else if bytes_eq(argv[i].as_slice(), b"-max-steps") && i + 1 < argv.len() {
             max_steps = parse_u64_cli(argv[i + 1].as_slice());
             i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-compile") && i + 1 < argv.len() {
+            compile_file = Some(copy_bytes(argv[i + 1].as_slice()));
+            i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-o") && i + 1 < argv.len() {
+            compile_outdir = Some(copy_bytes(argv[i + 1].as_slice()));
+            i += 2;
         } else if bytes_eq(argv[i].as_slice(), b"-eval") && i + 2 < argv.len() {
             eval_mod = Some(copy_bytes(argv[i + 1].as_slice()));
             eval_fun = Some(copy_bytes(argv[i + 2].as_slice()));
@@ -336,10 +344,53 @@ fn main() -> u8 {
         vm.cookie = vm.atoms.intern(ck.as_slice());
     }
 
+    if let Some(cf) = compile_file {
+        // Standalone pure-Rattle Erlang-to-BEAM compiler CLI (`beam_vm -compile <file.erl> [-o <dir>]`)
+        let dummy_idx = vm.procs.len();
+        let mut p = Process::new(vm.next_pid, CodePos { mod_id: 0, ip: 0 });
+        vm.next_pid += 1;
+        let file_t = p.heap.alloc_string(cf.as_slice());
+        let opts_t = match compile_outdir {
+            Some(od) => {
+                let od_t = p.heap.alloc_string(od.as_slice());
+                let mut pair = Vec::new();
+                pair.push(Term::Atom(vm.atoms.intern(b"outdir")));
+                pair.push(od_t);
+                let tup = p.heap.alloc_tuple(pair);
+                p.heap.alloc_cons(tup, Term::Nil)
+            }
+            None => Term::Nil,
+        };
+        vm.procs.push(p);
+        let res = crate::compiler::dispatch_compiler_vm(&mut vm, dummy_idx, b"compile", b"file", &[file_t, opts_t]);
+        match res {
+            crate::bifs_math::BifResult::Ok(val) => {
+                let mut out = Vec::new();
+                format_term(&vm.procs[dummy_idx].heap, &vm.atoms, val, &mut out);
+                println_bytes(out.as_slice());
+                let is_ok = match val {
+                    Term::Boxed(ti) => match vm.procs[dummy_idx].heap.get(ti) {
+                        Some(HeapObj::Tuple(es)) if es.len() >= 1 => match es[0] {
+                            Term::Atom(ATOM_OK) => true,
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                return if is_ok { 0 } else { 1 };
+            }
+            _ => {
+                println_bytes(b"[ERR] compile:file/2 failed");
+                return 1;
+            }
+        }
+    }
+
     let (m_bytes, f_bytes) = match (eval_mod, eval_fun) {
         (Some(m), Some(f)) => (m, f),
         _ => {
-            println_bytes(b"Usage: beam_vm [-pa <dir>]... [-name <node>] [-setcookie <cookie>] -eval <mod> <fun>");
+            println_bytes(b"Usage: beam_vm [-pa <dir>]... [-name <node>] [-setcookie <cookie>] -eval <mod> <fun> | -compile <file.erl> [-o <dir>]");
             return 2;
         }
     };
