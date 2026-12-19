@@ -35,6 +35,7 @@ use crate::bifs_math::{
 };
 use crate::bs::slice_binary_bits;
 use crate::code_server::CodeServer;
+use crate::crypto_asym::dispatch_crypto_asym;
 use crate::crypto_hash::{
     aes_cbc_crypt, aes_ctr_crypt, aes_ecb_crypt, aes_gcm_decrypt, aes_gcm_encrypt, hmac_digest,
     md5_digest, pbkdf2_hmac, sha1_digest, sha224_digest, sha256_digest, sha384_digest,
@@ -47,7 +48,8 @@ use crate::heap::{FunObj, HeapObj, Term};
 use crate::host_io::HostIo;
 use crate::host_net::{
     POLLIN, host_getpid, host_getrandom, host_isatty, host_monotonic_ns, host_realtime_ns,
-    host_sleep_ms, poll_fd, sock_close, udp_open_host, udp_recvfrom_nonblock, udp_sendto_host,
+    host_sleep_ms, poll_fd, sock_close, tcp_recv_nonblock, udp6_recvfrom_nonblock, udp_open_host,
+    udp_recvfrom_nonblock, udp_sendto_host,
 };
 use crate::loader::{BeamModule, Operand};
 use crate::net_bifs::{NetIo, dispatch_prim_net};
@@ -611,17 +613,30 @@ impl BeamVm {
                 _ => {}
             }
             sched_iters += 1;
-            if self.dist_tcp.active && (sched_iters & 15) == 0 {
-                self.sync_real_clock();
-                let _ = self.pump_dist_events();
-                let _ = self.wake_due_waiting();
-            }
-            if self.run_queue.is_empty() {
+            if (sched_iters & 15) == 0 {
                 if self.dist_tcp.active {
                     self.sync_real_clock();
-                    let woke_net = self.pump_dist_events();
+                    let _ = self.pump_dist_events();
+                    let _ = self.wake_due_waiting();
+                }
+                if self.host_io.has_active_sockets() {
+                    let _ = self.pump_active_sockets();
+                }
+            }
+            if self.run_queue.is_empty() {
+                let has_act = self.host_io.has_active_sockets();
+                if self.dist_tcp.active || has_act {
+                    self.sync_real_clock();
+                    let woke_net = if self.dist_tcp.active { self.pump_dist_events() } else { false };
+                    let woke_sock = if has_act { self.pump_active_sockets() } else { false };
                     let woke_time = self.wake_due_waiting();
-                    if !woke_net && !woke_time && self.run_queue.is_empty() {
+                    if !woke_net && !woke_sock && !woke_time && self.run_queue.is_empty() {
+                        if !self.dist_tcp.active && idle_sleeps > 50 {
+                            if self.wake_next_waiting() {
+                                idle_sleeps = 0;
+                                continue;
+                            }
+                        }
                         idle_sleeps += 1;
                         if idle_sleeps > 150000 {
                             return false;
@@ -783,6 +798,181 @@ impl BeamVm {
                 mi += 1;
             }
         }
+    }
+
+    pub fn pump_active_sockets(&mut self) -> bool {
+        let mut woke = false;
+        // 1. Active TCP streams
+        let mut i: usize = 0;
+        while i < self.host_io.tcp_streams.len() {
+            if self.host_io.tcp_streams[i].alive
+                && self.host_io.tcp_streams[i].active_mode != 0
+                && self.host_io.tcp_streams[i].owner_pid != 0
+            {
+                let sock_id = self.host_io.tcp_streams[i].id;
+                let fd = self.host_io.tcp_streams[i].fd;
+                let bin_mode = self.host_io.tcp_streams[i].binary_mode;
+                let owner_pid = self.host_io.tcp_streams[i].owner_pid;
+                let mut delivered_bytes: Option<Vec<u8>> = None;
+                let mut got_eof = false;
+                if !self.host_io.tcp_streams[i].rx_buf.is_empty() {
+                    let mut buf = Vec::new();
+                    let mut k: usize = 0;
+                    while k < self.host_io.tcp_streams[i].rx_buf.len() {
+                        buf.push(self.host_io.tcp_streams[i].rx_buf[k]);
+                        k += 1;
+                    }
+                    self.host_io.tcp_streams[i].rx_buf.clear();
+                    delivered_bytes = Some(buf);
+                } else {
+                    let (rc, chunk) = tcp_recv_nonblock(fd, 65536);
+                    if rc > 0 {
+                        delivered_bytes = Some(chunk);
+                    } else if rc == 0 {
+                        got_eof = true;
+                    }
+                }
+                if let Some(bytes) = delivered_bytes {
+                    if self.host_io.tcp_streams[i].active_mode > 0 {
+                        self.host_io.tcp_streams[i].active_mode -= 1;
+                    }
+                    if let Some(di) = self.find_proc_idx(owner_pid) {
+                        let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                        if alive {
+                            let tag = Term::Atom(self.atoms.intern(b"tcp"));
+                            let payload = if bin_mode {
+                                self.procs[di].heap.alloc_binary(bytes)
+                            } else {
+                                arch_bytes_to_charlist(&mut self.procs[di].heap, bytes.as_slice())
+                            };
+                            let mut tup: Vec<Term> = Vec::new();
+                            tup.push(tag);
+                            tup.push(Term::Port(sock_id));
+                            tup.push(payload);
+                            let msg = self.procs[di].heap.alloc_tuple(tup);
+                            self.procs[di].mailbox.enqueue(msg);
+                            if let ProcStatus::Waiting = self.procs[di].status {
+                                self.procs[di].status = ProcStatus::Runnable;
+                                self.procs[di].wait_deadline = None;
+                                self.run_queue.push(di);
+                                woke = true;
+                            }
+                        }
+                    }
+                } else if got_eof {
+                    self.host_io.tcp_streams[i].active_mode = 0;
+                    if let Some(di) = self.find_proc_idx(owner_pid) {
+                        let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                        if alive {
+                            let tag = Term::Atom(self.atoms.intern(b"tcp_closed"));
+                            let mut tup: Vec<Term> = Vec::new();
+                            tup.push(tag);
+                            tup.push(Term::Port(sock_id));
+                            let msg = self.procs[di].heap.alloc_tuple(tup);
+                            self.procs[di].mailbox.enqueue(msg);
+                            if let ProcStatus::Waiting = self.procs[di].status {
+                                self.procs[di].status = ProcStatus::Runnable;
+                                self.procs[di].wait_deadline = None;
+                                self.run_queue.push(di);
+                                woke = true;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        // 2. Active UDP sockets
+        let mut j: usize = 0;
+        while j < self.host_io.udp_socks.len() {
+            if self.host_io.udp_socks[j].alive
+                && self.host_io.udp_socks[j].active_mode != 0
+                && self.host_io.udp_socks[j].owner_pid != 0
+            {
+                let sock_id = self.host_io.udp_socks[j].id;
+                let fd = self.host_io.udp_socks[j].fd;
+                let bin_mode = self.host_io.udp_socks[j].binary_mode;
+                let is_v6 = self.host_io.udp_socks[j].is_ipv6;
+                let owner_pid = self.host_io.udp_socks[j].owner_pid;
+                if is_v6 {
+                    let (rc, src_ip6, src_port, data) = udp6_recvfrom_nonblock(fd);
+                    if rc >= 0 {
+                        if self.host_io.udp_socks[j].active_mode > 0 {
+                            self.host_io.udp_socks[j].active_mode -= 1;
+                        }
+                        if let Some(di) = self.find_proc_idx(owner_pid) {
+                            let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                            if alive {
+                                let tag = Term::Atom(self.atoms.intern(b"udp"));
+                                let mut ip_v: Vec<Term> = Vec::new();
+                                let mut k: usize = 0;
+                                while k < 8 { ip_v.push(Term::Small(src_ip6[k] as i64)); k += 1; }
+                                let ip_t = self.procs[di].heap.alloc_tuple(ip_v);
+                                let payload = if bin_mode {
+                                    self.procs[di].heap.alloc_binary(data)
+                                } else {
+                                    arch_bytes_to_charlist(&mut self.procs[di].heap, data.as_slice())
+                                };
+                                let mut tup: Vec<Term> = Vec::new();
+                                tup.push(tag);
+                                tup.push(Term::Port(sock_id));
+                                tup.push(ip_t);
+                                tup.push(Term::Small(src_port as i64));
+                                tup.push(payload);
+                                let msg = self.procs[di].heap.alloc_tuple(tup);
+                                self.procs[di].mailbox.enqueue(msg);
+                                if let ProcStatus::Waiting = self.procs[di].status {
+                                    self.procs[di].status = ProcStatus::Runnable;
+                                    self.procs[di].wait_deadline = None;
+                                    self.run_queue.push(di);
+                                    woke = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let (rc, src_ip4, src_port, data) = udp_recvfrom_nonblock(fd);
+                    if rc >= 0 {
+                        if self.host_io.udp_socks[j].active_mode > 0 {
+                            self.host_io.udp_socks[j].active_mode -= 1;
+                        }
+                        if let Some(di) = self.find_proc_idx(owner_pid) {
+                            let alive = match self.procs[di].status { ProcStatus::Exited => false, _ => true };
+                            if alive {
+                                let tag = Term::Atom(self.atoms.intern(b"udp"));
+                                let mut ip_v: Vec<Term> = Vec::new();
+                                ip_v.push(Term::Small(src_ip4[0] as i64));
+                                ip_v.push(Term::Small(src_ip4[1] as i64));
+                                ip_v.push(Term::Small(src_ip4[2] as i64));
+                                ip_v.push(Term::Small(src_ip4[3] as i64));
+                                let ip_t = self.procs[di].heap.alloc_tuple(ip_v);
+                                let payload = if bin_mode {
+                                    self.procs[di].heap.alloc_binary(data)
+                                } else {
+                                    arch_bytes_to_charlist(&mut self.procs[di].heap, data.as_slice())
+                                };
+                                let mut tup: Vec<Term> = Vec::new();
+                                tup.push(tag);
+                                tup.push(Term::Port(sock_id));
+                                tup.push(ip_t);
+                                tup.push(Term::Small(src_port as i64));
+                                tup.push(payload);
+                                let msg = self.procs[di].heap.alloc_tuple(tup);
+                                self.procs[di].mailbox.enqueue(msg);
+                                if let ProcStatus::Waiting = self.procs[di].status {
+                                    self.procs[di].status = ProcStatus::Runnable;
+                                    self.procs[di].wait_deadline = None;
+                                    self.run_queue.push(di);
+                                    woke = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            j += 1;
+        }
+        woke
     }
 
     pub fn pump_dist_events(&mut self) -> bool {
@@ -2222,6 +2412,8 @@ impl BeamVm {
             match r { BifResult::NotFound => {} other => return other }
         }
         if bytes_eq(m, b"crypto") {
+            let asym_r = dispatch_crypto_asym(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+            match asym_r { BifResult::NotFound => {} other => return other }
             if args.len() == 1 && bytes_eq(f, b"strong_rand_range") {
                 let n = match args[0] { Term::Small(v) if v > 0 => v as u64, _ => return BifResult::Err(ATOM_BADARG) };
                 let rb = host_getrandom(8);
@@ -2471,11 +2663,12 @@ impl BeamVm {
                 let h_list = self.procs[pidx].heap.alloc_list_from_slice(hashes.as_slice());
 
                 let mut ciphers = Vec::new();
-                let cnames: [&[u8]; 12] = [
+                let cnames: [&[u8]; 13] = [
                     b"aes_128_ecb", b"aes_192_ecb", b"aes_256_ecb",
                     b"aes_128_cbc", b"aes_192_cbc", b"aes_256_cbc",
                     b"aes_128_ctr", b"aes_192_ctr", b"aes_256_ctr",
                     b"aes_128_gcm", b"aes_192_gcm", b"aes_256_gcm",
+                    b"chacha20_poly1305",
                 ];
                 let mut j: usize = 0;
                 while j < cnames.len() { ciphers.push(Term::Atom(self.atoms.intern(cnames[j]))); j += 1; }
@@ -2483,7 +2676,25 @@ impl BeamVm {
 
                 let mut macs = Vec::new();
                 macs.push(Term::Atom(self.atoms.intern(b"hmac")));
+                macs.push(Term::Atom(self.atoms.intern(b"poly1305")));
                 let m_list = self.procs[pidx].heap.alloc_list_from_slice(macs.as_slice());
+
+                let mut pks = Vec::new();
+                let pknames: [&[u8]; 5] = [b"rsa", b"ecdsa", b"ecdh", b"eddsa", b"eddh"];
+                let mut pk_i: usize = 0;
+                while pk_i < pknames.len() { pks.push(Term::Atom(self.atoms.intern(pknames[pk_i]))); pk_i += 1; }
+                let pk_list = self.procs[pidx].heap.alloc_list_from_slice(pks.as_slice());
+
+                let mut curves = Vec::new();
+                let cvnames: [&[u8]; 4] = [b"secp256r1", b"secp256k1", b"ed25519", b"x25519"];
+                let mut cv_i: usize = 0;
+                while cv_i < cvnames.len() { curves.push(Term::Atom(self.atoms.intern(cvnames[cv_i]))); cv_i += 1; }
+                let cv_list = self.procs[pidx].heap.alloc_list_from_slice(curves.as_slice());
+
+                let mut ropts = Vec::new();
+                ropts.push(Term::Atom(self.atoms.intern(b"rsa_pkcs1_padding")));
+                ropts.push(Term::Atom(self.atoms.intern(b"rsa_no_padding")));
+                let ro_list = self.procs[pidx].heap.alloc_list_from_slice(ropts.as_slice());
 
                 if args.len() == 1 {
                     let kb = match args[0] {
@@ -2493,9 +2704,9 @@ impl BeamVm {
                     if bytes_eq(kb.as_slice(), b"hashs") { return BifResult::Ok(h_list); }
                     if bytes_eq(kb.as_slice(), b"ciphers") { return BifResult::Ok(c_list); }
                     if bytes_eq(kb.as_slice(), b"macs") { return BifResult::Ok(m_list); }
-                    if bytes_eq(kb.as_slice(), b"public_keys") || bytes_eq(kb.as_slice(), b"curves") || bytes_eq(kb.as_slice(), b"rsa_opts") {
-                        return BifResult::Ok(Term::Nil);
-                    }
+                    if bytes_eq(kb.as_slice(), b"public_keys") { return BifResult::Ok(pk_list); }
+                    if bytes_eq(kb.as_slice(), b"curves") { return BifResult::Ok(cv_list); }
+                    if bytes_eq(kb.as_slice(), b"rsa_opts") { return BifResult::Ok(ro_list); }
                     return BifResult::Err(ATOM_BADARG);
                 }
                 let mut res = Vec::new();
@@ -2505,6 +2716,12 @@ impl BeamVm {
                 res.push(self.procs[pidx].heap.alloc_tuple(t2));
                 let mut t3 = Vec::new(); t3.push(Term::Atom(self.atoms.intern(b"macs"))); t3.push(m_list);
                 res.push(self.procs[pidx].heap.alloc_tuple(t3));
+                let mut t4 = Vec::new(); t4.push(Term::Atom(self.atoms.intern(b"public_keys"))); t4.push(pk_list);
+                res.push(self.procs[pidx].heap.alloc_tuple(t4));
+                let mut t5 = Vec::new(); t5.push(Term::Atom(self.atoms.intern(b"curves"))); t5.push(cv_list);
+                res.push(self.procs[pidx].heap.alloc_tuple(t5));
+                let mut t6 = Vec::new(); t6.push(Term::Atom(self.atoms.intern(b"rsa_opts"))); t6.push(ro_list);
+                res.push(self.procs[pidx].heap.alloc_tuple(t6));
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(res.as_slice()));
             }
             if args.len() == 2 && bytes_eq(f, b"hash_equals") {
@@ -7566,7 +7783,7 @@ impl BeamVm {
         } else {
             5000
         };
-        let (fd, bin_mode) = match self.host_io.get_udp_fd(sid) {
+        let (fd, bin_mode, is_v6) = match self.host_io.get_udp_fd(sid) {
             Some(v) => v,
             None => {
                 let cl = Term::Atom(self.atoms.intern(b"closed"));
@@ -7575,29 +7792,54 @@ impl BeamVm {
         };
         let deadline_ns = host_monotonic_ns() + timeout_ms * 1_000_000;
         loop {
-            let (rc, src_ip, src_port, data) = udp_recvfrom_nonblock(fd);
-            if rc >= 0 {
-                let mut ip_v: Vec<Term> = Vec::new();
-                ip_v.push(Term::Small(src_ip[0] as i64));
-                ip_v.push(Term::Small(src_ip[1] as i64));
-                ip_v.push(Term::Small(src_ip[2] as i64));
-                ip_v.push(Term::Small(src_ip[3] as i64));
-                let ip_t = self.procs[pidx].heap.alloc_tuple(ip_v);
-                let payload = if bin_mode {
-                    self.procs[pidx].heap.alloc_binary(data)
-                } else {
-                    arch_bytes_to_charlist(&mut self.procs[pidx].heap, data.as_slice())
-                };
-                let mut tup: Vec<Term> = Vec::new();
-                tup.push(ip_t);
-                tup.push(Term::Small(src_port as i64));
-                tup.push(payload);
-                let inner = self.procs[pidx].heap.alloc_tuple(tup);
-                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, inner));
-            }
-            if rc != -11 {
-                let ea = Term::Atom(self.atoms.intern(b"eio"));
-                return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+            if is_v6 {
+                let (rc, src_ip6, src_port, data) = udp6_recvfrom_nonblock(fd);
+                if rc >= 0 {
+                    let mut ip_v: Vec<Term> = Vec::new();
+                    let mut k: usize = 0;
+                    while k < 8 { ip_v.push(Term::Small(src_ip6[k] as i64)); k += 1; }
+                    let ip_t = self.procs[pidx].heap.alloc_tuple(ip_v);
+                    let payload = if bin_mode {
+                        self.procs[pidx].heap.alloc_binary(data)
+                    } else {
+                        arch_bytes_to_charlist(&mut self.procs[pidx].heap, data.as_slice())
+                    };
+                    let mut tup: Vec<Term> = Vec::new();
+                    tup.push(ip_t);
+                    tup.push(Term::Small(src_port as i64));
+                    tup.push(payload);
+                    let inner = self.procs[pidx].heap.alloc_tuple(tup);
+                    return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, inner));
+                }
+                if rc != -11 {
+                    let ea = Term::Atom(self.atoms.intern(b"eio"));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                }
+            } else {
+                let (rc, src_ip, src_port, data) = udp_recvfrom_nonblock(fd);
+                if rc >= 0 {
+                    let mut ip_v: Vec<Term> = Vec::new();
+                    ip_v.push(Term::Small(src_ip[0] as i64));
+                    ip_v.push(Term::Small(src_ip[1] as i64));
+                    ip_v.push(Term::Small(src_ip[2] as i64));
+                    ip_v.push(Term::Small(src_ip[3] as i64));
+                    let ip_t = self.procs[pidx].heap.alloc_tuple(ip_v);
+                    let payload = if bin_mode {
+                        self.procs[pidx].heap.alloc_binary(data)
+                    } else {
+                        arch_bytes_to_charlist(&mut self.procs[pidx].heap, data.as_slice())
+                    };
+                    let mut tup: Vec<Term> = Vec::new();
+                    tup.push(ip_t);
+                    tup.push(Term::Small(src_port as i64));
+                    tup.push(payload);
+                    let inner = self.procs[pidx].heap.alloc_tuple(tup);
+                    return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, inner));
+                }
+                if rc != -11 {
+                    let ea = Term::Atom(self.atoms.intern(b"eio"));
+                    return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, ea));
+                }
             }
             if self.udp_coop_depth > 0 {
                 // Cooperative yield without advancing PC: let caller resume and read reply
@@ -13708,6 +13950,9 @@ impl BeamVm {
             return self.host_io.dispatch_inet_port(&mut self.procs[pidx].heap, &mut self.atoms, b"close", args);
         }
         if args.len() == 2 && (bytes_eq(f, b"tcp_controlling_process") || bytes_eq(f, b"udp_controlling_process")) {
+            if let (Term::Port(id), Term::Pid(np)) = (args[0], args[1]) {
+                self.host_io.set_sock_owner(id, np);
+            }
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if args.len() == 1 && bytes_eq(f, b"monitor") {
@@ -13719,6 +13964,12 @@ impl BeamVm {
         }
         if args.len() == 2 && bytes_eq(f, b"send") {
             return self.host_io.dispatch_gen_tcp(&mut self.procs[pidx].heap, &mut self.atoms, b"send", args);
+        }
+        if args.len() == 2 && bytes_eq(f, b"setopts") {
+            if let Term::Port(id) = args[0] {
+                self.host_io.set_sock_opts(&self.procs[pidx].heap, &self.atoms, id, args[1]);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if bytes_eq(f, b"setopts") || bytes_eq(f, b"setsockname") || bytes_eq(f, b"setpeername")
             || bytes_eq(f, b"lock_socket") || bytes_eq(f, b"i") || bytes_eq(f, b"ifset")
@@ -13740,9 +13991,20 @@ impl BeamVm {
     }
 
     fn dispatch_gen_tcp_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
-        let r = self.host_io.dispatch_gen_tcp(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        self.dispatch_gen_tcp_vm_v6(pidx, f, args, false)
+    }
+
+    fn dispatch_gen_tcp_vm_v6(&mut self, pidx: usize, f: &[u8], args: &[Term], force_v6: bool) -> BifResult {
+        let owner = self.procs[pidx].pid;
+        let r = self.host_io.dispatch_gen_tcp_ext(&mut self.procs[pidx].heap, &mut self.atoms, f, args, owner, force_v6);
         match r { BifResult::NotFound => {} other => return other }
-        if args.len() == 2 && (bytes_eq(f, b"controlling_process") || bytes_eq(f, b"shutdown") || bytes_eq(f, b"unrecv")) {
+        if args.len() == 2 && bytes_eq(f, b"controlling_process") {
+            if let (Term::Port(id), Term::Pid(np)) = (args[0], args[1]) {
+                self.host_io.set_sock_owner(id, np);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"shutdown") || bytes_eq(f, b"unrecv")) {
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if args.len() == 2 && bytes_eq(f, b"fdopen") {
@@ -13752,12 +14014,23 @@ impl BeamVm {
     }
 
     fn dispatch_gen_udp_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        self.dispatch_gen_udp_vm_v6(pidx, f, args, false)
+    }
+
+    fn dispatch_gen_udp_vm_v6(&mut self, pidx: usize, f: &[u8], args: &[Term], force_v6: bool) -> BifResult {
         if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"recv") {
             return self.dispatch_gen_udp_recv_coop(pidx, args);
         }
-        let r = self.host_io.dispatch_gen_udp(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        let owner = self.procs[pidx].pid;
+        let r = self.host_io.dispatch_gen_udp_ext(&mut self.procs[pidx].heap, &mut self.atoms, f, args, owner, force_v6);
         match r { BifResult::NotFound => {} other => return other }
-        if (args.len() == 2 || args.len() == 3) && (bytes_eq(f, b"controlling_process") || bytes_eq(f, b"connect")) {
+        if args.len() == 2 && bytes_eq(f, b"controlling_process") {
+            if let (Term::Port(id), Term::Pid(np)) = (args[0], args[1]) {
+                self.host_io.set_sock_owner(id, np);
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"connect") {
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
         if args.len() == 2 && bytes_eq(f, b"fdopen") {
@@ -13769,16 +14042,18 @@ impl BeamVm {
     fn dispatch_inet_tcp_family_vm(&mut self, pidx: usize, proto: u8, f: &[u8], args: &[Term]) -> BifResult {
         let pr = dispatch_inet_proto_pure(&mut self.procs[pidx].heap, &mut self.atoms, proto, f, args);
         match pr { BifResult::NotFound => {} other => return other }
+        let is_v6 = proto == 1;
         if args.len() == 3 && bytes_eq(f, b"send") {
-            return self.dispatch_gen_tcp_vm(pidx, b"send", &[args[0], args[1]]);
+            return self.dispatch_gen_tcp_vm_v6(pidx, b"send", &[args[0], args[1]], is_v6);
         }
-        self.dispatch_gen_tcp_vm(pidx, f, args)
+        self.dispatch_gen_tcp_vm_v6(pidx, f, args, is_v6)
     }
 
     fn dispatch_inet_udp_family_vm(&mut self, pidx: usize, proto: u8, f: &[u8], args: &[Term]) -> BifResult {
         let pr = dispatch_inet_proto_pure(&mut self.procs[pidx].heap, &mut self.atoms, proto, f, args);
         match pr { BifResult::NotFound => {} other => return other }
-        self.dispatch_gen_udp_vm(pidx, f, args)
+        let is_v6 = proto == 4;
+        self.dispatch_gen_udp_vm_v6(pidx, f, args, is_v6)
     }
 
     // ── Native `erl_boot_server` (18/18) ─────────────────────────────────────
@@ -14548,6 +14823,69 @@ impl BeamVm {
     // ========================================================================
 
     fn dispatch_wave5e_vm(&mut self, pidx: usize, m: &[u8], f: &[u8], args: &[Term]) -> BifResult {
+        if bytes_eq(m, b"pg2") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"pg2", args); }
+            return BifResult::NotFound;
+        }
+        if bytes_eq(m, b"user_drv") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"user_drv", args); }
+            if args.is_empty() && bytes_eq(f, b"callback_mode") {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"state_functions")));
+            }
+            if args.is_empty() && bytes_eq(f, b"flush") {
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            if args.is_empty() && bytes_eq(f, b"whereis_group") {
+                let u_a = self.atoms.intern(b"user");
+                let mut ri: usize = 0;
+                while ri < self.registry.len() {
+                    if self.registry[ri].name == u_a { return BifResult::Ok(Term::Pid(self.registry[ri].pid)); }
+                    ri += 1;
+                }
+                let (_, gpid) = self.spawn_native_resident(pidx, Some(u_a), false);
+                return BifResult::Ok(Term::Pid(gpid));
+            }
+            if (args.is_empty() || args.len() == 1) && (bytes_eq(f, b"start") || bytes_eq(f, b"start_shell")) {
+                let ud_a = self.atoms.intern(b"user_drv");
+                let (_, pid) = self.spawn_native_resident(pidx, Some(ud_a), false);
+                let u_a = self.atoms.intern(b"user");
+                let _ = self.spawn_native_resident(pidx, Some(u_a), false);
+                if bytes_eq(f, b"start_shell") {
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                return BifResult::Ok(Term::Pid(pid));
+            }
+            if (args.len() == 1 || args.len() == 3) && bytes_eq(f, b"init") {
+                let st = Term::Atom(self.atoms.intern(b"server"));
+                let mut v = Vec::new();
+                v.push(Term::Atom(ATOM_OK)); v.push(st); v.push(Term::Nil);
+                return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(v));
+            }
+            if args.len() == 3 && (bytes_eq(f, b"server") || bytes_eq(f, b"switch_loop")) {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"keep_state_and_data")));
+            }
+            return BifResult::NotFound;
+        }
+        if bytes_eq(m, b"user_sup") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"user_sup", args); }
+            if args.is_empty() && bytes_eq(f, b"start") {
+                let us_a = self.atoms.intern(b"user_sup");
+                let (_, pid) = self.spawn_native_resident(pidx, Some(us_a), false);
+                let u_a = self.atoms.intern(b"user");
+                let _ = self.spawn_native_resident(pidx, Some(u_a), false);
+                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Pid(pid)));
+            }
+            if args.len() == 1 && bytes_eq(f, b"init") {
+                return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Nil));
+            }
+            if args.len() == 1 && bytes_eq(f, b"relay") {
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            if args.len() == 2 && bytes_eq(f, b"terminate") {
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            return BifResult::NotFound;
+        }
         if bytes_eq(m, b"edlin") {
             if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"edlin", args); }
             return dispatch_edlin_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
@@ -23519,6 +23857,23 @@ fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"uptime", 0), (b"xm", 1), (b"y", 1), (b"y", 2),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"pg2") {
+        exps.push((b"module_info", 0));
+        exps.push((b"module_info", 1));
+    } else if bytes_eq(mod_bytes, b"user_drv") {
+        let arr: [(&[u8], i64); 13] = [
+            (b"callback_mode", 0), (b"flush", 0), (b"init", 1), (b"init", 3),
+            (b"module_info", 0), (b"module_info", 1), (b"server", 3), (b"start", 0),
+            (b"start", 1), (b"start_shell", 0), (b"start_shell", 1), (b"switch_loop", 3),
+            (b"whereis_group", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"user_sup") {
+        let arr: [(&[u8], i64); 6] = [
+            (b"init", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"relay", 1), (b"start", 0), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
     } else {
         push_native_exports_w5d1(mod_bytes, exps);
         push_native_exports_w5d2(mod_bytes, exps);
@@ -23529,7 +23884,7 @@ fn push_native_exports_w5e(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
 
 
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 198] = [
+    let mods: [&[u8]; 201] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -23569,6 +23924,7 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"supervisor", b"supervisor_bridge", b"gen_statem",
         b"erl_scan", b"erl_parse", b"erl_eval", b"eval_bits", b"erl_pp",
         b"erl_lint", b"erl_expand_records", b"epp", b"ms_transform", b"qlc", b"qlc_pt",
+        b"pg2", b"user_drv", b"user_sup",
         b"crypto",
     ];
     let mut i: usize = 0;

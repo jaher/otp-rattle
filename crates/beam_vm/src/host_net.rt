@@ -10,6 +10,7 @@ use crate::atom::copy_bytes;
 
 // Linux x86_64 socket constants
 pub const AF_INET: u32 = 2;
+pub const AF_INET6: u32 = 10;
 pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 pub const SOCK_NONBLOCK: u32 = 0x800;
@@ -410,4 +411,136 @@ pub fn udp_recvfrom_nonblock(fd: u32) -> (isize, [u8; 4], u16, Vec<u8>) {
     let mut k: usize = 0;
     while k < n { out.push(buf[k]); k += 1; }
     (rc, ip4, port, out)
+}
+
+// =========================================================================
+// 4. Real Host BSD IPv6 (`AF_INET6`) TCP & UDP Sockets
+// =========================================================================
+
+pub fn make_sockaddr_in6(ip6: [u16; 8], port: u16) -> [u8; 28] {
+    let mut sa: [u8; 28] = [0; 28];
+    sa[0] = (AF_INET6 & 0xFF) as u8;
+    sa[1] = ((AF_INET6 >> 8) & 0xFF) as u8;
+    sa[2] = ((port >> 8) & 0xFF) as u8;
+    sa[3] = (port & 0xFF) as u8;
+    // bytes 4..8: sin6_flowinfo = 0
+    let mut i: usize = 0;
+    while i < 8 {
+        sa[8 + i * 2] = ((ip6[i] >> 8) & 0xFF) as u8;
+        sa[8 + i * 2 + 1] = (ip6[i] & 0xFF) as u8;
+        i += 1;
+    }
+    // bytes 24..28: sin6_scope_id = 0
+    sa
+}
+
+pub fn parse_sockaddr_in6(sa: &[u8]) -> ([u16; 8], u16) {
+    let mut ip6: [u16; 8] = [0; 8];
+    if sa.len() < 24 {
+        return (ip6, 0);
+    }
+    let port = ((sa[2] as u16) << 8) | (sa[3] as u16);
+    let mut i: usize = 0;
+    while i < 8 {
+        ip6[i] = ((sa[8 + i * 2] as u16) << 8) | (sa[8 + i * 2 + 1] as u16);
+        i += 1;
+    }
+    (ip6, port)
+}
+
+pub fn tcp6_listen_host(ip6: [u16; 8], port: u16, backlog: u32) -> isize {
+    let fd = linux::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if fd < 0 { return fd; }
+    let ufd = fd as u32;
+    set_reuseaddr(ufd);
+    let sa = make_sockaddr_in6(ip6, port);
+    let brc = linux::bind(ufd, Some(&sa), 28);
+    if brc < 0 {
+        let _ = unsafe { linux::close(ufd) };
+        return brc;
+    }
+    let lrc = linux::listen(ufd, backlog);
+    if lrc < 0 {
+        let _ = unsafe { linux::close(ufd) };
+        return lrc;
+    }
+    let _ = set_nonblocking(ufd, true);
+    fd
+}
+
+pub fn tcp6_accept_nonblock(listen_fd: u32) -> isize {
+    let mut sa: [u8; 28] = [0; 28];
+    let mut slen: [u8; 4] = [28, 0, 0, 0];
+    let cfd = linux::accept4(listen_fd, &mut sa, &mut slen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if cfd >= 0 {
+        set_tcp_nodelay(cfd as u32);
+    }
+    cfd
+}
+
+pub fn tcp6_connect_host(ip6: [u16; 8], port: u16) -> isize {
+    let fd = linux::socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if fd < 0 { return fd; }
+    let ufd = fd as u32;
+    let sa = make_sockaddr_in6(ip6, port);
+    let crc = linux::connect(ufd, Some(&sa), 28);
+    if crc < 0 {
+        let _ = unsafe { linux::close(ufd) };
+        return crc;
+    }
+    set_tcp_nodelay(ufd);
+    let _ = set_nonblocking(ufd, true);
+    fd
+}
+
+pub fn sock_getsockname6(fd: u32) -> Option<([u16; 8], u16)> {
+    let mut sa: [u8; 28] = [0; 28];
+    let mut slen: [u8; 4] = [28, 0, 0, 0];
+    if linux::getsockname(fd, &mut sa, &mut slen) < 0 { return None; }
+    Some(parse_sockaddr_in6(&sa))
+}
+
+pub fn sock_getpeername6(fd: u32) -> Option<([u16; 8], u16)> {
+    let mut sa: [u8; 28] = [0; 28];
+    let mut slen: [u8; 4] = [28, 0, 0, 0];
+    if linux::getpeername(fd, &mut sa, &mut slen) < 0 { return None; }
+    Some(parse_sockaddr_in6(&sa))
+}
+
+pub fn udp6_open_host(ip6: [u16; 8], port: u16) -> isize {
+    let fd = linux::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if fd < 0 { return fd; }
+    let ufd = fd as u32;
+    set_reuseaddr(ufd);
+    let sa = make_sockaddr_in6(ip6, port);
+    let brc = linux::bind(ufd, Some(&sa), 28);
+    if brc < 0 {
+        let _ = unsafe { linux::close(ufd) };
+        return brc;
+    }
+    let _ = set_nonblocking(ufd, true);
+    fd
+}
+
+pub fn udp6_sendto_host(fd: u32, ip6: [u16; 8], port: u16, data: &[u8]) -> isize {
+    let sa = make_sockaddr_in6(ip6, port);
+    linux::sendto(fd, data, 0, Some(&sa), 28)
+}
+
+pub fn udp6_recvfrom_nonblock(fd: u32) -> (isize, [u16; 8], u16, Vec<u8>) {
+    let mut buf = Vec::new();
+    let mut i: usize = 0;
+    while i < 65536 { buf.push(0u8); i += 1; }
+    let mut sa: [u8; 28] = [0; 28];
+    let mut slen: [u8; 4] = [28, 0, 0, 0];
+    let rc = linux::recvfrom(fd, buf.as_mut_slice(), MSG_DONTWAIT, &mut sa, &mut slen);
+    if rc < 0 {
+        return (rc, [0, 0, 0, 0, 0, 0, 0, 0], 0, Vec::new());
+    }
+    let (ip6, port) = parse_sockaddr_in6(&sa);
+    let n = rc as usize;
+    let mut out = Vec::new();
+    let mut k: usize = 0;
+    while k < n { out.push(buf[k]); k += 1; }
+    (rc, ip6, port, out)
 }

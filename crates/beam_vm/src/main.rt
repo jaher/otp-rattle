@@ -16,6 +16,7 @@ mod bifs_math;
 mod bigint;
 mod bs;
 mod code_server;
+mod crypto_asym;
 mod crypto_hash;
 mod dist_tcp;
 mod etf;

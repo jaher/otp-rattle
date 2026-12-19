@@ -1,0 +1,1149 @@
+//! Phase J(25): Pure-Rattle Asymmetric & AEAD Cryptography
+//!
+//! Completes the `crypto` NIF-equivalent corner 100% natively in Rattle:
+//! - RFC 8439 ChaCha20-Poly1305 AEAD (`chacha20_poly1305`)
+//! - BigInt modular arithmetic (`crypto:mod_pow/3`, modular inverse)
+//! - RFC 7748 X25519 ECDH (`generate_key(eddh, x25519)`, `compute_key(eddh, ...)`)
+//! - RFC 8032 Ed25519 EdDSA (`generate_key(eddsa, ed25519)`, `sign`, `verify`)
+//! - RFC 8017 RSA (`sign`, `verify`, `public_encrypt`, `private_decrypt`)
+//! - FIPS 186-4 / SEC1 ECDH & ECDSA over `secp256r1` (P-256) and `secp256k1` (ASN.1 DER)
+
+use std::vec::Vec;
+use crate::atom::{AtomTable, ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_TRUE, bytes_eq, copy_bytes};
+use crate::bifs_data::{collect_iolist, list_to_vec};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::bigint::{bigint_add, bigint_div_rem, bigint_mul, bigint_sub, term_to_bigint};
+use crate::crypto_hash::{sha1_digest, sha256_digest, sha512_digest};
+use crate::heap::{BigIntObj, Heap, HeapObj, Term};
+use crate::host_net::host_getrandom;
+use crate::term::{bigint_normalize, cmp_limbs, i64_to_bigint};
+
+// ── BigInt byte-codec & modular arithmetic ──────────────────────────────────
+
+fn bi_zero() -> BigIntObj {
+    BigIntObj { neg: false, limbs: Vec::new() }
+}
+
+fn bi_one() -> BigIntObj {
+    let mut l = Vec::new();
+    l.push(1u32);
+    BigIntObj { neg: false, limbs: l }
+}
+
+fn bi_clone(a: &BigIntObj) -> BigIntObj {
+    let mut l = Vec::new();
+    let mut i: usize = 0;
+    while i < a.limbs.len() { l.push(a.limbs[i]); i += 1; }
+    BigIntObj { neg: a.neg, limbs: l }
+}
+
+fn bi_is_zero(a: &BigIntObj) -> bool {
+    a.limbs.is_empty()
+}
+
+fn bi_bit(a: &BigIntObj, bit: usize) -> bool {
+    let w = bit / 32;
+    let b = bit % 32;
+    if w >= a.limbs.len() { return false; }
+    ((a.limbs[w] >> b) & 1) != 0
+}
+
+fn bi_bit_len(a: &BigIntObj) -> usize {
+    if a.limbs.is_empty() { return 0; }
+    let top = a.limbs[a.limbs.len() - 1];
+    let mut bits = (a.limbs.len() - 1) * 32;
+    let mut t = top;
+    while t > 0 { bits += 1; t >>= 1; }
+    bits
+}
+
+pub fn bi_from_be_bytes(bs: &[u8]) -> BigIntObj {
+    let mut limbs: Vec<u32> = Vec::new();
+    let n = bs.len();
+    let mut pos = n;
+    while pos > 0 {
+        let take = if pos >= 4 { 4 } else { pos };
+        let start = pos - take;
+        let mut w: u32 = 0;
+        let mut k = start;
+        while k < pos {
+            w = (w << 8) | (bs[k] as u32);
+            k += 1;
+        }
+        limbs.push(w);
+        pos = start;
+    }
+    bigint_normalize(BigIntObj { neg: false, limbs })
+}
+
+pub fn bi_to_be_bytes_min(a: &BigIntObj) -> Vec<u8> {
+    if a.limbs.is_empty() {
+        let mut v = Vec::new();
+        v.push(0u8);
+        return v;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = a.limbs.len();
+    let mut started = false;
+    while i > 0 {
+        i -= 1;
+        let w = a.limbs[i];
+        let b0 = ((w >> 24) & 0xFF) as u8;
+        let b1 = ((w >> 16) & 0xFF) as u8;
+        let b2 = ((w >> 8) & 0xFF) as u8;
+        let b3 = (w & 0xFF) as u8;
+        if started || b0 != 0 { out.push(b0); started = true; }
+        if started || b1 != 0 { out.push(b1); started = true; }
+        if started || b2 != 0 { out.push(b2); started = true; }
+        if started || b3 != 0 { out.push(b3); started = true; }
+    }
+    if out.is_empty() { out.push(0u8); }
+    out
+}
+
+pub fn bi_to_be_bytes_fixed(a: &BigIntObj, len: usize) -> Vec<u8> {
+    let raw = bi_to_be_bytes_min(a);
+    let mut out: Vec<u8> = Vec::new();
+    if raw.len() >= len {
+        let start = raw.len() - len;
+        let mut i = start;
+        while i < raw.len() { out.push(raw[i]); i += 1; }
+    } else {
+        let pad = len - raw.len();
+        let mut k: usize = 0;
+        while k < pad { out.push(0u8); k += 1; }
+        let mut i: usize = 0;
+        while i < raw.len() { out.push(raw[i]); i += 1; }
+    }
+    out
+}
+
+pub fn bi_from_le_bytes(bs: &[u8]) -> BigIntObj {
+    let mut rev: Vec<u8> = Vec::new();
+    let mut i = bs.len();
+    while i > 0 { i -= 1; rev.push(bs[i]); }
+    bi_from_be_bytes(rev.as_slice())
+}
+
+pub fn bi_to_le_bytes_fixed(a: &BigIntObj, len: usize) -> Vec<u8> {
+    let be = bi_to_be_bytes_fixed(a, len);
+    let mut le: Vec<u8> = Vec::new();
+    let mut i = be.len();
+    while i > 0 { i -= 1; le.push(be[i]); }
+    le
+}
+
+fn hex_nibble(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' { b - b'0' }
+    else if b >= b'a' && b <= b'f' { 10 + (b - b'a') }
+    else if b >= b'A' && b <= b'F' { 10 + (b - b'A') }
+    else { 0 }
+}
+
+fn bi_from_hex(h: &[u8]) -> BigIntObj {
+    let mut bs: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i + 1 < h.len() {
+        bs.push((hex_nibble(h[i]) << 4) | hex_nibble(h[i + 1]));
+        i += 2;
+    }
+    bi_from_be_bytes(bs.as_slice())
+}
+
+fn bi_mod(a: &BigIntObj, m: &BigIntObj) -> BigIntObj {
+    if bi_is_zero(m) { return bi_zero(); }
+    match bigint_div_rem(a, m) {
+        Some((_, mut r)) => {
+            if r.neg && !bi_is_zero(&r) {
+                r = bigint_add(&r, m);
+            }
+            r
+        }
+        None => bi_zero(),
+    }
+}
+
+fn bi_mod_add(a: &BigIntObj, b: &BigIntObj, m: &BigIntObj) -> BigIntObj {
+    let s = bigint_add(a, b);
+    if !s.neg && cmp_limbs(s.limbs.as_slice(), m.limbs.as_slice()) >= 0 {
+        bigint_sub(&s, m)
+    } else {
+        bi_mod(&s, m)
+    }
+}
+
+fn bi_mod_sub(a: &BigIntObj, b: &BigIntObj, m: &BigIntObj) -> BigIntObj {
+    let d = bigint_sub(a, b);
+    if d.neg && !bi_is_zero(&d) {
+        bigint_add(&d, m)
+    } else {
+        bi_mod(&d, m)
+    }
+}
+
+fn bi_mod_mul(a: &BigIntObj, b: &BigIntObj, m: &BigIntObj) -> BigIntObj {
+    let p = bigint_mul(a, b);
+    bi_mod(&p, m)
+}
+
+pub fn bi_mod_pow(base: &BigIntObj, exp: &BigIntObj, modulus: &BigIntObj) -> BigIntObj {
+    if bi_is_zero(modulus) { return bi_zero(); }
+    let one = bi_one();
+    if cmp_limbs(modulus.limbs.as_slice(), one.limbs.as_slice()) == 0 {
+        return bi_zero();
+    }
+    let mut result = bi_one();
+    let mut b = bi_mod(base, modulus);
+    let nbits = bi_bit_len(exp);
+    let mut i: usize = 0;
+    while i < nbits {
+        if bi_bit(exp, i) {
+            result = bi_mod_mul(&result, &b, modulus);
+        }
+        b = bi_mod_mul(&b, &b, modulus);
+        i += 1;
+    }
+    result
+}
+
+fn bi_mod_inv_prime(a: &BigIntObj, p: &BigIntObj) -> BigIntObj {
+    let two = i64_to_bigint(2);
+    let exp = bigint_sub(p, &two);
+    bi_mod_pow(a, &exp, p)
+}
+
+// ── 1. RFC 8439 ChaCha20-Poly1305 AEAD ──────────────────────────────────────
+
+fn u32_le_read(bs: &[u8], off: usize) -> u32 {
+    (bs[off] as u32)
+        | ((bs[off + 1] as u32) << 8)
+        | ((bs[off + 2] as u32) << 16)
+        | ((bs[off + 3] as u32) << 24)
+}
+
+fn rotl32(v: u32, n: u32) -> u32 {
+    (v << n) | (v >> (32 - n))
+}
+
+fn chacha_qr(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]); s[d] ^= s[a]; s[d] = rotl32(s[d], 16);
+    s[c] = s[c].wrapping_add(s[d]); s[b] ^= s[c]; s[b] = rotl32(s[b], 12);
+    s[a] = s[a].wrapping_add(s[b]); s[d] ^= s[a]; s[d] = rotl32(s[d], 8);
+    s[c] = s[c].wrapping_add(s[d]); s[b] ^= s[c]; s[b] = rotl32(s[b], 7);
+}
+
+fn chacha20_block(key: &[u8], counter: u32, nonce: &[u8]) -> [u8; 64] {
+    let init: [u32; 16] = [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        u32_le_read(key, 0), u32_le_read(key, 4), u32_le_read(key, 8), u32_le_read(key, 12),
+        u32_le_read(key, 16), u32_le_read(key, 20), u32_le_read(key, 24), u32_le_read(key, 28),
+        counter,
+        u32_le_read(nonce, 0), u32_le_read(nonce, 4), u32_le_read(nonce, 8),
+    ];
+    let mut s = init;
+    let mut r: usize = 0;
+    while r < 10 {
+        chacha_qr(&mut s, 0, 4, 8, 12);
+        chacha_qr(&mut s, 1, 5, 9, 13);
+        chacha_qr(&mut s, 2, 6, 10, 14);
+        chacha_qr(&mut s, 3, 7, 11, 15);
+        chacha_qr(&mut s, 0, 5, 10, 15);
+        chacha_qr(&mut s, 1, 6, 11, 12);
+        chacha_qr(&mut s, 2, 7, 8, 13);
+        chacha_qr(&mut s, 3, 4, 9, 14);
+        r += 1;
+    }
+    let mut out = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 16 {
+        let w = s[i].wrapping_add(init[i]);
+        out[i * 4] = (w & 0xFF) as u8;
+        out[i * 4 + 1] = ((w >> 8) & 0xFF) as u8;
+        out[i * 4 + 2] = ((w >> 16) & 0xFF) as u8;
+        out[i * 4 + 3] = ((w >> 24) & 0xFF) as u8;
+        i += 1;
+    }
+    out
+}
+
+pub fn chacha20_xor(key: &[u8], start_counter: u32, nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut off: usize = 0;
+    let mut ctr = start_counter;
+    while off < data.len() {
+        let blk = chacha20_block(key, ctr, nonce);
+        let mut k: usize = 0;
+        while k < 64 && off + k < data.len() {
+            out.push(data[off + k] ^ blk[k]);
+            k += 1;
+        }
+        off += 64;
+        ctr = ctr.wrapping_add(1);
+    }
+    out
+}
+
+fn poly1305_mac(otk: &[u8], msg: &[u8]) -> Vec<u8> {
+    // Clamp r (first 16 bytes)
+    let mut rb: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 16 { rb.push(otk[i]); i += 1; }
+    rb[3] &= 15; rb[7] &= 15; rb[11] &= 15; rb[15] &= 15;
+    rb[4] &= 252; rb[8] &= 252; rb[12] &= 252;
+    let r = bi_from_le_bytes(rb.as_slice());
+    let s = bi_from_le_bytes(&otk[16..32]);
+    // p = 2^130 - 5 = 0x03fffffffffffffffffffffffffffffffb
+    let p = bi_from_hex(b"03fffffffffffffffffffffffffffffffb");
+    let mut acc = bi_zero();
+    let mut off: usize = 0;
+    while off < msg.len() {
+        let take = if msg.len() - off >= 16 { 16 } else { msg.len() - off };
+        let mut blk: Vec<u8> = Vec::new();
+        let mut k: usize = 0;
+        while k < take { blk.push(msg[off + k]); k += 1; }
+        blk.push(1u8);
+        let n = bi_from_le_bytes(blk.as_slice());
+        acc = bi_mod_mul(&bigint_add(&acc, &n), &r, &p);
+        off += take;
+    }
+    let total = bigint_add(&acc, &s);
+    bi_to_le_bytes_fixed(&total, 16)
+}
+
+fn poly1305_aead_tag(key: &[u8], nonce: &[u8], aad: &[u8], ct: &[u8]) -> Vec<u8> {
+    let blk0 = chacha20_block(key, 0, nonce);
+    let mut mac_in: Vec<u8> = Vec::new();
+    let mut i: usize = 0; while i < aad.len() { mac_in.push(aad[i]); i += 1; }
+    while (mac_in.len() % 16) != 0 { mac_in.push(0u8); }
+    i = 0; while i < ct.len() { mac_in.push(ct[i]); i += 1; }
+    while (mac_in.len() % 16) != 0 { mac_in.push(0u8); }
+    let al = aad.len() as u64;
+    let cl = ct.len() as u64;
+    let mut b: usize = 0; while b < 8 { mac_in.push(((al >> (b * 8)) & 0xFF) as u8); b += 1; }
+    b = 0; while b < 8 { mac_in.push(((cl >> (b * 8)) & 0xFF) as u8); b += 1; }
+    poly1305_mac(&blk0[0..32], mac_in.as_slice())
+}
+
+pub fn chacha20_poly1305_encrypt(key: &[u8], nonce: &[u8], plain: &[u8], aad: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let ct = chacha20_xor(key, 1, nonce, plain);
+    let tag = poly1305_aead_tag(key, nonce, aad, ct.as_slice());
+    (ct, tag)
+}
+
+pub fn chacha20_poly1305_decrypt(key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8], tag: &[u8]) -> Option<Vec<u8>> {
+    let expected = poly1305_aead_tag(key, nonce, aad, ct);
+    if expected.len() != tag.len() { return None; }
+    let mut diff: u8 = 0;
+    let mut i: usize = 0;
+    while i < tag.len() { diff |= expected[i] ^ tag[i]; i += 1; }
+    if diff != 0 { return None; }
+    Some(chacha20_xor(key, 1, nonce, ct))
+}
+
+// ── 2. RFC 7748 X25519 ──────────────────────────────────────────────────────
+
+fn curve25519_p() -> BigIntObj {
+    bi_from_hex(b"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffed")
+}
+
+pub fn x25519_scalarmult(scalar: &[u8], u_bytes: &[u8]) -> Vec<u8> {
+    let p = curve25519_p();
+    let mut kb = copy_bytes(scalar);
+    while kb.len() < 32 { kb.push(0); }
+    kb[0] &= 248;
+    kb[31] &= 127;
+    kb[31] |= 64;
+    let k = bi_from_le_bytes(&kb[0..32]);
+    let mut ub = copy_bytes(u_bytes);
+    while ub.len() < 32 { ub.push(0); }
+    ub[31] &= 127;
+    let u = bi_mod(&bi_from_le_bytes(&ub[0..32]), &p);
+    let a24 = i64_to_bigint(121665);
+
+    let mut x_2 = bi_one();
+    let mut z_2 = bi_zero();
+    let mut x_3 = bi_clone(&u);
+    let mut z_3 = bi_one();
+    let mut swap = false;
+
+    let mut t: usize = 255;
+    while t > 0 {
+        t -= 1;
+        let kt = bi_bit(&k, t);
+        if swap != kt {
+            let tx = x_2; x_2 = x_3; x_3 = tx;
+            let tz = z_2; z_2 = z_3; z_3 = tz;
+        }
+        swap = kt;
+        let a = bi_mod_add(&x_2, &z_2, &p);
+        let aa = bi_mod_mul(&a, &a, &p);
+        let b = bi_mod_sub(&x_2, &z_2, &p);
+        let bb = bi_mod_mul(&b, &b, &p);
+        let e = bi_mod_sub(&aa, &bb, &p);
+        let c = bi_mod_add(&x_3, &z_3, &p);
+        let d = bi_mod_sub(&x_3, &z_3, &p);
+        let da = bi_mod_mul(&d, &a, &p);
+        let cb = bi_mod_mul(&c, &b, &p);
+        let s1 = bi_mod_add(&da, &cb, &p);
+        let s2 = bi_mod_sub(&da, &cb, &p);
+        x_3 = bi_mod_mul(&s1, &s1, &p);
+        z_3 = bi_mod_mul(&u, &bi_mod_mul(&s2, &s2, &p), &p);
+        x_2 = bi_mod_mul(&aa, &bb, &p);
+        let e_a24 = bi_mod_mul(&a24, &e, &p);
+        z_2 = bi_mod_mul(&e, &bi_mod_add(&aa, &e_a24, &p), &p);
+    }
+    if swap {
+        x_2 = x_3;
+        z_2 = z_3;
+    }
+    let z_inv = bi_mod_inv_prime(&z_2, &p);
+    let res = bi_mod_mul(&x_2, &z_inv, &p);
+    bi_to_le_bytes_fixed(&res, 32)
+}
+
+// ── 3. RFC 8032 Ed25519 ─────────────────────────────────────────────────────
+
+#[derive(Drop)]
+struct EdPoint {
+    x: BigIntObj,
+    y: BigIntObj,
+    z: BigIntObj,
+    t: BigIntObj,
+}
+
+fn ed_d() -> BigIntObj {
+    bi_from_hex(b"52036cee2b6ffe738cc740797779e89800700a4d4141d8ab75eb4dca135978a3")
+}
+
+fn ed_l() -> BigIntObj {
+    bi_from_hex(b"1000000000000000000000000000000014def9dea2f79cd65812631a5cf5d3ed")
+}
+
+fn ed_basepoint(p: &BigIntObj) -> EdPoint {
+    let bx = bi_from_hex(b"216936d3cd6e53fec0a4e231fdd6dc5c692cc7609525a7b2c9562d608f25d51a");
+    let by = bi_from_hex(b"6666666666666666666666666666666666666666666666666666666666666658");
+    let bt = bi_mod_mul(&bx, &by, p);
+    EdPoint { x: bx, y: by, z: bi_one(), t: bt }
+}
+
+fn ed_identity() -> EdPoint {
+    EdPoint { x: bi_zero(), y: bi_one(), z: bi_one(), t: bi_zero() }
+}
+
+fn ed_add(p1: &EdPoint, p2: &EdPoint, p: &BigIntObj, d: &BigIntObj) -> EdPoint {
+    let a = bi_mod_mul(&bi_mod_sub(&p1.y, &p1.x, p), &bi_mod_sub(&p2.y, &p2.x, p), p);
+    let b = bi_mod_mul(&bi_mod_add(&p1.y, &p1.x, p), &bi_mod_add(&p2.y, &p2.x, p), p);
+    let two = i64_to_bigint(2);
+    let k = bi_mod_mul(&two, d, p);
+    let c = bi_mod_mul(&bi_mod_mul(&p1.t, &k, p), &p2.t, p);
+    let dd = bi_mod_mul(&bi_mod_mul(&two, &p1.z, p), &p2.z, p);
+    let e = bi_mod_sub(&b, &a, p);
+    let f = bi_mod_sub(&dd, &c, p);
+    let g = bi_mod_add(&dd, &c, p);
+    let h = bi_mod_add(&b, &a, p);
+    EdPoint {
+        x: bi_mod_mul(&e, &f, p),
+        y: bi_mod_mul(&g, &h, p),
+        t: bi_mod_mul(&e, &h, p),
+        z: bi_mod_mul(&f, &g, p),
+    }
+}
+
+fn ed_scalarmult(pt: &EdPoint, s: &BigIntObj, p: &BigIntObj, d: &BigIntObj) -> EdPoint {
+    let mut acc = ed_identity();
+    let mut cur = EdPoint {
+        x: bi_clone(&pt.x), y: bi_clone(&pt.y), z: bi_clone(&pt.z), t: bi_clone(&pt.t),
+    };
+    let nbits = bi_bit_len(s);
+    let mut i: usize = 0;
+    while i < nbits {
+        if bi_bit(s, i) {
+            acc = ed_add(&acc, &cur, p, d);
+        }
+        cur = ed_add(&cur, &cur, p, d);
+        i += 1;
+    }
+    acc
+}
+
+fn ed_encode(pt: &EdPoint, p: &BigIntObj) -> Vec<u8> {
+    let zi = bi_mod_inv_prime(&pt.z, p);
+    let x = bi_mod_mul(&pt.x, &zi, p);
+    let y = bi_mod_mul(&pt.y, &zi, p);
+    let mut out = bi_to_le_bytes_fixed(&y, 32);
+    if bi_bit(&x, 0) {
+        out[31] |= 0x80;
+    }
+    out
+}
+
+fn ed_decode(bs: &[u8], p: &BigIntObj, d: &BigIntObj) -> Option<EdPoint> {
+    if bs.len() != 32 { return None; }
+    let sign = (bs[31] & 0x80) != 0;
+    let mut yb = copy_bytes(bs);
+    yb[31] &= 0x7F;
+    let y = bi_from_le_bytes(yb.as_slice());
+    if cmp_limbs(y.limbs.as_slice(), p.limbs.as_slice()) >= 0 { return None; }
+    let y2 = bi_mod_mul(&y, &y, p);
+    let one = bi_one();
+    let u = bi_mod_sub(&y2, &one, p);
+    let v = bi_mod_add(&bi_mod_mul(d, &y2, p), &one, p);
+    let v3 = bi_mod_mul(&bi_mod_mul(&v, &v, p), &v, p);
+    let v7 = bi_mod_mul(&bi_mod_mul(&v3, &v3, p), &v, p);
+    let p_m5_8 = bi_from_hex(b"0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd");
+    let uv3 = bi_mod_mul(&u, &v3, p);
+    let uv7 = bi_mod_mul(&u, &v7, p);
+    let mut x = bi_mod_mul(&uv3, &bi_mod_pow(&uv7, &p_m5_8, p), p);
+    let vx2 = bi_mod_mul(&v, &bi_mod_mul(&x, &x, p), p);
+    if cmp_limbs(vx2.limbs.as_slice(), u.limbs.as_slice()) != 0 {
+        let neg_u = bi_mod_sub(&bi_zero(), &u, p);
+        if cmp_limbs(vx2.limbs.as_slice(), neg_u.limbs.as_slice()) != 0 { return None; }
+        let sqrt_m1 = bi_from_hex(b"2b8324804fc1df0b2b4d00993dfbd7a72f431806ad2fe478c4ee1b274a0ea0b0");
+        x = bi_mod_mul(&x, &sqrt_m1, p);
+    }
+    if bi_is_zero(&x) && sign { return None; }
+    if bi_bit(&x, 0) != sign {
+        x = bi_mod_sub(&bi_zero(), &x, p);
+    }
+    let t = bi_mod_mul(&x, &y, p);
+    Some(EdPoint { x, y, z: bi_one(), t })
+}
+
+fn ed25519_public_from_seed(seed: &[u8]) -> Vec<u8> {
+    let p = curve25519_p();
+    let d = ed_d();
+    let mut h = sha512_digest(seed);
+    h[0] &= 248; h[31] &= 63; h[31] |= 64;
+    let a = bi_from_le_bytes(&h[0..32]);
+    let bp = ed_basepoint(&p);
+    let pub_pt = ed_scalarmult(&bp, &a, &p, &d);
+    ed_encode(&pub_pt, &p)
+}
+
+fn ed25519_sign(seed: &[u8], msg: &[u8]) -> Vec<u8> {
+    let p = curve25519_p();
+    let d = ed_d();
+    let l = ed_l();
+    let mut h = sha512_digest(seed);
+    h[0] &= 248; h[31] &= 63; h[31] |= 64;
+    let a = bi_from_le_bytes(&h[0..32]);
+    let bp = ed_basepoint(&p);
+    let pub_bytes = ed_encode(&ed_scalarmult(&bp, &a, &p, &d), &p);
+
+    let mut r_in: Vec<u8> = Vec::new();
+    let mut i: usize = 32; while i < 64 { r_in.push(h[i]); i += 1; }
+    i = 0; while i < msg.len() { r_in.push(msg[i]); i += 1; }
+    let r_hash = sha512_digest(r_in.as_slice());
+    let r = bi_mod(&bi_from_le_bytes(r_hash.as_slice()), &l);
+    let r_bytes = ed_encode(&ed_scalarmult(&bp, &r, &p, &d), &p);
+
+    let mut k_in: Vec<u8> = Vec::new();
+    i = 0; while i < 32 { k_in.push(r_bytes[i]); i += 1; }
+    i = 0; while i < 32 { k_in.push(pub_bytes[i]); i += 1; }
+    i = 0; while i < msg.len() { k_in.push(msg[i]); i += 1; }
+    let k_hash = sha512_digest(k_in.as_slice());
+    let k = bi_mod(&bi_from_le_bytes(k_hash.as_slice()), &l);
+    let s = bi_mod_add(&r, &bi_mod_mul(&k, &a, &l), &l);
+    let s_bytes = bi_to_le_bytes_fixed(&s, 32);
+
+    let mut sig: Vec<u8> = Vec::new();
+    i = 0; while i < 32 { sig.push(r_bytes[i]); i += 1; }
+    i = 0; while i < 32 { sig.push(s_bytes[i]); i += 1; }
+    sig
+}
+
+fn ed25519_verify(pub_bytes: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if pub_bytes.len() != 32 || sig.len() != 64 { return false; }
+    let p = curve25519_p();
+    let d = ed_d();
+    let l = ed_l();
+    let a_pt = match ed_decode(pub_bytes, &p, &d) { Some(pt) => pt, None => return false };
+    let r_pt = match ed_decode(&sig[0..32], &p, &d) { Some(pt) => pt, None => return false };
+    let s = bi_from_le_bytes(&sig[32..64]);
+    if cmp_limbs(s.limbs.as_slice(), l.limbs.as_slice()) >= 0 { return false; }
+
+    let mut k_in: Vec<u8> = Vec::new();
+    let mut i: usize = 0; while i < 32 { k_in.push(sig[i]); i += 1; }
+    i = 0; while i < 32 { k_in.push(pub_bytes[i]); i += 1; }
+    i = 0; while i < msg.len() { k_in.push(msg[i]); i += 1; }
+    let k_hash = sha512_digest(k_in.as_slice());
+    let k = bi_mod(&bi_from_le_bytes(k_hash.as_slice()), &l);
+
+    let bp = ed_basepoint(&p);
+    let lhs = ed_encode(&ed_scalarmult(&bp, &s, &p, &d), &p);
+    let ka = ed_scalarmult(&a_pt, &k, &p, &d);
+    let rhs = ed_encode(&ed_add(&r_pt, &ka, &p, &d), &p);
+    bytes_eq(lhs.as_slice(), rhs.as_slice())
+}
+
+// ── 4. Weierstrass ECC (secp256r1 & secp256k1) — ECDH & ECDSA ───────────────
+
+#[derive(Drop)]
+struct EcCurve {
+    p: BigIntObj,
+    a: BigIntObj,
+    n: BigIntObj,
+    gx: BigIntObj,
+    gy: BigIntObj,
+}
+
+#[derive(Drop)]
+struct EcPoint {
+    inf: bool,
+    x: BigIntObj,
+    y: BigIntObj,
+}
+
+fn ec_curve_params(name: &[u8]) -> Option<EcCurve> {
+    if bytes_eq(name, b"secp256r1") || bytes_eq(name, b"prime256v1") {
+        return Some(EcCurve {
+            p: bi_from_hex(b"ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"),
+            a: bi_from_hex(b"ffffffff00000001000000000000000000000000fffffffffffffffffffffffc"),
+            n: bi_from_hex(b"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"),
+            gx: bi_from_hex(b"6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"),
+            gy: bi_from_hex(b"4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"),
+        });
+    }
+    if bytes_eq(name, b"secp256k1") {
+        return Some(EcCurve {
+            p: bi_from_hex(b"fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f"),
+            a: bi_zero(),
+            n: bi_from_hex(b"fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141"),
+            gx: bi_from_hex(b"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"),
+            gy: bi_from_hex(b"483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"),
+        });
+    }
+    None
+}
+
+#[derive(Drop)]
+struct EcJac {
+    x: BigIntObj,
+    y: BigIntObj,
+    z: BigIntObj,
+}
+
+fn ec_jac_inf() -> EcJac {
+    EcJac { x: bi_zero(), y: bi_one(), z: bi_zero() }
+}
+
+fn ec_jac_from_affine(pt: &EcPoint) -> EcJac {
+    if pt.inf {
+        ec_jac_inf()
+    } else {
+        EcJac { x: bi_clone(&pt.x), y: bi_clone(&pt.y), z: bi_one() }
+    }
+}
+
+fn ec_jac_to_affine(j: &EcJac, c: &EcCurve) -> EcPoint {
+    if bi_is_zero(&j.z) {
+        return EcPoint { inf: true, x: bi_zero(), y: bi_zero() };
+    }
+    let zi = bi_mod_inv_prime(&j.z, &c.p);
+    let zi2 = bi_mod_mul(&zi, &zi, &c.p);
+    let zi3 = bi_mod_mul(&zi2, &zi, &c.p);
+    EcPoint {
+        inf: false,
+        x: bi_mod_mul(&j.x, &zi2, &c.p),
+        y: bi_mod_mul(&j.y, &zi3, &c.p),
+    }
+}
+
+fn ec_jac_double(pt: &EcJac, c: &EcCurve) -> EcJac {
+    if bi_is_zero(&pt.z) || bi_is_zero(&pt.y) {
+        return ec_jac_inf();
+    }
+    let yy = bi_mod_mul(&pt.y, &pt.y, &c.p);
+    let xy2 = bi_mod_mul(&pt.x, &yy, &c.p);
+    let two_xy2 = bi_mod_add(&xy2, &xy2, &c.p);
+    let s = bi_mod_add(&two_xy2, &two_xy2, &c.p);
+    let xx = bi_mod_mul(&pt.x, &pt.x, &c.p);
+    let three_xx = bi_mod_add(&bi_mod_add(&xx, &xx, &c.p), &xx, &c.p);
+    let m = if bi_is_zero(&c.a) {
+        three_xx
+    } else {
+        let zz = bi_mod_mul(&pt.z, &pt.z, &c.p);
+        let z4 = bi_mod_mul(&zz, &zz, &c.p);
+        bi_mod_add(&three_xx, &bi_mod_mul(&c.a, &z4, &c.p), &c.p)
+    };
+    let m2 = bi_mod_mul(&m, &m, &c.p);
+    let two_s = bi_mod_add(&s, &s, &c.p);
+    let x3 = bi_mod_sub(&m2, &two_s, &c.p);
+    let y4 = bi_mod_mul(&yy, &yy, &c.p);
+    let y4_2 = bi_mod_add(&y4, &y4, &c.p);
+    let y4_4 = bi_mod_add(&y4_2, &y4_2, &c.p);
+    let y4_8 = bi_mod_add(&y4_4, &y4_4, &c.p);
+    let y3 = bi_mod_sub(&bi_mod_mul(&m, &bi_mod_sub(&s, &x3, &c.p), &c.p), &y4_8, &c.p);
+    let yz = bi_mod_mul(&pt.y, &pt.z, &c.p);
+    let z3 = bi_mod_add(&yz, &yz, &c.p);
+    EcJac { x: x3, y: y3, z: z3 }
+}
+
+fn ec_jac_add(p1: &EcJac, p2: &EcJac, c: &EcCurve) -> EcJac {
+    if bi_is_zero(&p1.z) {
+        return EcJac { x: bi_clone(&p2.x), y: bi_clone(&p2.y), z: bi_clone(&p2.z) };
+    }
+    if bi_is_zero(&p2.z) {
+        return EcJac { x: bi_clone(&p1.x), y: bi_clone(&p1.y), z: bi_clone(&p1.z) };
+    }
+    let z1z1 = bi_mod_mul(&p1.z, &p1.z, &c.p);
+    let z2z2 = bi_mod_mul(&p2.z, &p2.z, &c.p);
+    let u1 = bi_mod_mul(&p1.x, &z2z2, &c.p);
+    let u2 = bi_mod_mul(&p2.x, &z1z1, &c.p);
+    let s1 = bi_mod_mul(&p1.y, &bi_mod_mul(&p2.z, &z2z2, &c.p), &c.p);
+    let s2 = bi_mod_mul(&p2.y, &bi_mod_mul(&p1.z, &z1z1, &c.p), &c.p);
+    if cmp_limbs(u1.limbs.as_slice(), u2.limbs.as_slice()) == 0 {
+        if cmp_limbs(s1.limbs.as_slice(), s2.limbs.as_slice()) == 0 {
+            return ec_jac_double(p1, c);
+        }
+        return ec_jac_inf();
+    }
+    let h = bi_mod_sub(&u2, &u1, &c.p);
+    let r = bi_mod_sub(&s2, &s1, &c.p);
+    let hh = bi_mod_mul(&h, &h, &c.p);
+    let hhh = bi_mod_mul(&h, &hh, &c.p);
+    let v = bi_mod_mul(&u1, &hh, &c.p);
+    let two_v = bi_mod_add(&v, &v, &c.p);
+    let x3 = bi_mod_sub(&bi_mod_sub(&bi_mod_mul(&r, &r, &c.p), &hhh, &c.p), &two_v, &c.p);
+    let y3 = bi_mod_sub(&bi_mod_mul(&r, &bi_mod_sub(&v, &x3, &c.p), &c.p), &bi_mod_mul(&s1, &hhh, &c.p), &c.p);
+    let z3 = bi_mod_mul(&h, &bi_mod_mul(&p1.z, &p2.z, &c.p), &c.p);
+    EcJac { x: x3, y: y3, z: z3 }
+}
+
+fn ec_add(p1: &EcPoint, p2: &EcPoint, c: &EcCurve) -> EcPoint {
+    let j1 = ec_jac_from_affine(p1);
+    let j2 = ec_jac_from_affine(p2);
+    let sum = ec_jac_add(&j1, &j2, c);
+    ec_jac_to_affine(&sum, c)
+}
+
+fn ec_scalarmult(pt: &EcPoint, k: &BigIntObj, c: &EcCurve) -> EcPoint {
+    let mut acc = ec_jac_inf();
+    let mut cur = ec_jac_from_affine(pt);
+    let nbits = bi_bit_len(k);
+    let mut i: usize = 0;
+    while i < nbits {
+        if bi_bit(k, i) { acc = ec_jac_add(&acc, &cur, c); }
+        cur = ec_jac_double(&cur, c);
+        i += 1;
+    }
+    ec_jac_to_affine(&acc, c)
+}
+
+fn ec_encode_pub(pt: &EcPoint) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x04);
+    let xb = bi_to_be_bytes_fixed(&pt.x, 32);
+    let yb = bi_to_be_bytes_fixed(&pt.y, 32);
+    let mut i: usize = 0; while i < 32 { out.push(xb[i]); i += 1; }
+    i = 0; while i < 32 { out.push(yb[i]); i += 1; }
+    out
+}
+
+fn ec_decode_pub(bs: &[u8]) -> Option<EcPoint> {
+    if bs.len() != 65 || bs[0] != 0x04 { return None; }
+    Some(EcPoint {
+        inf: false,
+        x: bi_from_be_bytes(&bs[1..33]),
+        y: bi_from_be_bytes(&bs[33..65]),
+    })
+}
+
+fn der_encode_int(a: &BigIntObj) -> Vec<u8> {
+    let raw = bi_to_be_bytes_min(a);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x02);
+    let need_zero = (raw[0] & 0x80) != 0;
+    out.push((raw.len() + if need_zero { 1 } else { 0 }) as u8);
+    if need_zero { out.push(0x00); }
+    let mut i: usize = 0; while i < raw.len() { out.push(raw[i]); i += 1; }
+    out
+}
+
+fn der_encode_ecdsa(r: &BigIntObj, s: &BigIntObj) -> Vec<u8> {
+    let rb = der_encode_int(r);
+    let sb = der_encode_int(s);
+    let mut out: Vec<u8> = Vec::new();
+    out.push(0x30);
+    out.push((rb.len() + sb.len()) as u8);
+    let mut i: usize = 0; while i < rb.len() { out.push(rb[i]); i += 1; }
+    i = 0; while i < sb.len() { out.push(sb[i]); i += 1; }
+    out
+}
+
+fn der_decode_ecdsa(der: &[u8]) -> Option<(BigIntObj, BigIntObj)> {
+    if der.len() < 8 || der[0] != 0x30 { return None; }
+    let mut pos: usize = 2;
+    if der[pos] != 0x02 { return None; }
+    pos += 1;
+    let rlen = der[pos] as usize;
+    pos += 1;
+    if pos + rlen >= der.len() { return None; }
+    let r = bi_from_be_bytes(&der[pos..pos + rlen]);
+    pos += rlen;
+    if der[pos] != 0x02 { return None; }
+    pos += 1;
+    let slen = der[pos] as usize;
+    pos += 1;
+    if pos + slen > der.len() { return None; }
+    let s = bi_from_be_bytes(&der[pos..pos + slen]);
+    Some((r, s))
+}
+
+fn ecdsa_sign(curve: &EcCurve, priv_d: &BigIntObj, digest: &[u8]) -> Vec<u8> {
+    let z = bi_from_be_bytes(digest);
+    let g = EcPoint { inf: false, x: bi_clone(&curve.gx), y: bi_clone(&curve.gy) };
+    let one = bi_one();
+    let n_m1 = bigint_sub(&curve.n, &one);
+    let mut attempt: usize = 0;
+    while attempt < 16 {
+        let kb = host_getrandom(32);
+        let k = bigint_add(&bi_mod(&bi_from_be_bytes(kb.as_slice()), &n_m1), &one);
+        let rpt = ec_scalarmult(&g, &k, curve);
+        let r = bi_mod(&rpt.x, &curve.n);
+        if !bi_is_zero(&r) {
+            let k_inv = bi_mod_inv_prime(&k, &curve.n);
+            let s = bi_mod_mul(&k_inv, &bi_mod_add(&z, &bi_mod_mul(&r, priv_d, &curve.n), &curve.n), &curve.n);
+            if !bi_is_zero(&s) {
+                return der_encode_ecdsa(&r, &s);
+            }
+        }
+        attempt += 1;
+    }
+    Vec::new()
+}
+
+fn ecdsa_verify(curve: &EcCurve, pub_pt: &EcPoint, digest: &[u8], der: &[u8]) -> bool {
+    let (r, s) = match der_decode_ecdsa(der) { Some(v) => v, None => return false };
+    if bi_is_zero(&r) || bi_is_zero(&s) { return false; }
+    if cmp_limbs(r.limbs.as_slice(), curve.n.limbs.as_slice()) >= 0 { return false; }
+    if cmp_limbs(s.limbs.as_slice(), curve.n.limbs.as_slice()) >= 0 { return false; }
+    let z = bi_from_be_bytes(digest);
+    let w = bi_mod_inv_prime(&s, &curve.n);
+    let u1 = bi_mod_mul(&z, &w, &curve.n);
+    let u2 = bi_mod_mul(&r, &w, &curve.n);
+    let g = EcPoint { inf: false, x: bi_clone(&curve.gx), y: bi_clone(&curve.gy) };
+    let p1 = ec_scalarmult(&g, &u1, curve);
+    let p2 = ec_scalarmult(pub_pt, &u2, curve);
+    let sum = ec_add(&p1, &p2, curve);
+    if sum.inf { return false; }
+    let v = bi_mod(&sum.x, &curve.n);
+    cmp_limbs(v.limbs.as_slice(), r.limbs.as_slice()) == 0
+}
+
+// ── 5. RSA PKCS#1 v1.5 sign/verify & encrypt/decrypt ────────────────────────
+
+fn term_to_mpi_bi(heap: &Heap, t: Term) -> Option<BigIntObj> {
+    if let Some(bi) = term_to_bigint(heap, t) {
+        return Some(bi);
+    }
+    let mut bs: Vec<u8> = Vec::new();
+    if collect_iolist(heap, t, &mut bs) {
+        return Some(bi_from_be_bytes(bs.as_slice()));
+    }
+    None
+}
+
+fn rsa_digest_info(alg: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
+    if bytes_eq(alg, b"sha256") {
+        let pfx: [u8; 19] = [
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        let dig = sha256_digest(msg);
+        let mut out = Vec::new();
+        let mut i: usize = 0; while i < pfx.len() { out.push(pfx[i]); i += 1; }
+        i = 0; while i < dig.len() { out.push(dig[i]); i += 1; }
+        return Some(out);
+    }
+    if bytes_eq(alg, b"sha512") {
+        let pfx: [u8; 19] = [
+            0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40,
+        ];
+        let dig = sha512_digest(msg);
+        let mut out = Vec::new();
+        let mut i: usize = 0; while i < pfx.len() { out.push(pfx[i]); i += 1; }
+        i = 0; while i < dig.len() { out.push(dig[i]); i += 1; }
+        return Some(out);
+    }
+    if bytes_eq(alg, b"sha") || bytes_eq(alg, b"sha1") {
+        let pfx: [u8; 15] = [
+            0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2b, 0x0e,
+            0x03, 0x02, 0x1a, 0x05, 0x00, 0x04, 0x14,
+        ];
+        let dig = sha1_digest(msg);
+        let mut out = Vec::new();
+        let mut i: usize = 0; while i < pfx.len() { out.push(pfx[i]); i += 1; }
+        i = 0; while i < dig.len() { out.push(dig[i]); i += 1; }
+        return Some(out);
+    }
+    None
+}
+
+fn rsa_emsa_pkcs1(di: &[u8], k: usize) -> Option<Vec<u8>> {
+    if k < di.len() + 11 { return None; }
+    let ps_len = k - di.len() - 3;
+    let mut em: Vec<u8> = Vec::new();
+    em.push(0x00);
+    em.push(0x01);
+    let mut i: usize = 0; while i < ps_len { em.push(0xFF); i += 1; }
+    em.push(0x00);
+    i = 0; while i < di.len() { em.push(di[i]); i += 1; }
+    Some(em)
+}
+
+// ── Top-level `crypto` asymmetric & AEAD dispatcher ─────────────────────────
+
+fn hash_for_ecdsa(alg: &[u8], msg: &[u8]) -> Option<Vec<u8>> {
+    if bytes_eq(alg, b"sha256") { Some(sha256_digest(msg)) }
+    else if bytes_eq(alg, b"sha512") { Some(sha512_digest(msg)) }
+    else if bytes_eq(alg, b"sha") || bytes_eq(alg, b"sha1") { Some(sha1_digest(msg)) }
+    else if bytes_eq(alg, b"none") { Some(copy_bytes(msg)) }
+    else { None }
+}
+
+fn is_atom_eq(atoms: &AtomTable, t: Term, s: &[u8]) -> bool {
+    match t { Term::Atom(a) => bytes_eq(atoms.get_bytes(a), s), _ => false }
+}
+
+pub fn dispatch_crypto_asym(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
+    // `crypto:mod_pow/3`
+    if bytes_eq(f, b"mod_pow") && args.len() == 3 {
+        let n = match term_to_mpi_bi(heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let p = match term_to_mpi_bi(heap, args[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let m = match term_to_mpi_bi(heap, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let r = bi_mod_pow(&n, &p, &m);
+        let bytes = if bi_is_zero(&r) { Vec::new() } else { bi_to_be_bytes_min(&r) };
+        return BifResult::Ok(heap.alloc_binary(bytes));
+    }
+    // `crypto:crypto_one_time_aead/6,7` for `chacha20_poly1305`
+    if bytes_eq(f, b"crypto_one_time_aead") && (args.len() == 6 || args.len() == 7) {
+        if is_atom_eq(atoms, args[0], b"chacha20_poly1305") {
+            let mut key = Vec::new();
+            let mut iv = Vec::new();
+            let mut data = Vec::new();
+            let mut aad = Vec::new();
+            if !collect_iolist(heap, args[1], &mut key) || !collect_iolist(heap, args[2], &mut iv)
+                || !collect_iolist(heap, args[3], &mut data) || !collect_iolist(heap, args[4], &mut aad)
+            {
+                return BifResult::Err(ATOM_BADARG);
+            }
+            if key.len() != 32 || iv.len() != 12 { return BifResult::Err(ATOM_BADARG); }
+            if args.len() == 6 && is_atom_eq(atoms, args[5], b"true") {
+                let (ct, tag) = chacha20_poly1305_encrypt(key.as_slice(), iv.as_slice(), data.as_slice(), aad.as_slice());
+                let ct_t = heap.alloc_binary(ct);
+                let tag_t = heap.alloc_binary(tag);
+                let mut v = Vec::new(); v.push(ct_t); v.push(tag_t);
+                return BifResult::Ok(heap.alloc_tuple(v));
+            }
+            if args.len() == 7 && is_atom_eq(atoms, args[6], b"true") {
+                let tlen = match args[5] { Term::Small(n) if n >= 1 && n <= 16 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+                let (ct, mut tag) = chacha20_poly1305_encrypt(key.as_slice(), iv.as_slice(), data.as_slice(), aad.as_slice());
+                while tag.len() > tlen { let _ = tag.pop(); }
+                let ct_t = heap.alloc_binary(ct);
+                let tag_t = heap.alloc_binary(tag);
+                let mut v = Vec::new(); v.push(ct_t); v.push(tag_t);
+                return BifResult::Ok(heap.alloc_tuple(v));
+            }
+            if args.len() == 7 && is_atom_eq(atoms, args[6], b"false") {
+                let mut tag = Vec::new();
+                if !collect_iolist(heap, args[5], &mut tag) { return BifResult::Err(ATOM_BADARG); }
+                return match chacha20_poly1305_decrypt(key.as_slice(), iv.as_slice(), data.as_slice(), aad.as_slice(), tag.as_slice()) {
+                    Some(pt) => BifResult::Ok(heap.alloc_binary(pt)),
+                    None => BifResult::Ok(Term::Atom(ATOM_ERROR)),
+                };
+            }
+        }
+        return BifResult::NotFound;
+    }
+    // `crypto:generate_key/2,3`
+    if bytes_eq(f, b"generate_key") && (args.len() == 2 || args.len() == 3) {
+        let priv_opt: Option<Vec<u8>> = if args.len() == 3 {
+            let mut pb = Vec::new();
+            if collect_iolist(heap, args[2], &mut pb) { Some(pb) } else { None }
+        } else { None };
+        if is_atom_eq(atoms, args[0], b"eddh") && is_atom_eq(atoms, args[1], b"x25519") {
+            let priv_b = match priv_opt { Some(p) => p, None => host_getrandom(32) };
+            let mut base = Vec::new();
+            base.push(9u8);
+            while base.len() < 32 { base.push(0u8); }
+            let pub_b = x25519_scalarmult(priv_b.as_slice(), base.as_slice());
+            let mut v = Vec::new();
+            v.push(heap.alloc_binary(pub_b));
+            v.push(heap.alloc_binary(priv_b));
+            return BifResult::Ok(heap.alloc_tuple(v));
+        }
+        if is_atom_eq(atoms, args[0], b"eddsa") && is_atom_eq(atoms, args[1], b"ed25519") {
+            let seed = match priv_opt { Some(p) => p, None => host_getrandom(32) };
+            let pub_b = ed25519_public_from_seed(seed.as_slice());
+            let mut v = Vec::new();
+            v.push(heap.alloc_binary(pub_b));
+            v.push(heap.alloc_binary(seed));
+            return BifResult::Ok(heap.alloc_tuple(v));
+        }
+        if is_atom_eq(atoms, args[0], b"ecdh") {
+            let cname = match args[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            if let Some(curve) = ec_curve_params(cname.as_slice()) {
+                let d = match priv_opt {
+                    Some(p) => bi_from_be_bytes(p.as_slice()),
+                    None => {
+                        let rnd = host_getrandom(32);
+                        let one = bi_one();
+                        bigint_add(&bi_mod(&bi_from_be_bytes(rnd.as_slice()), &bigint_sub(&curve.n, &one)), &one)
+                    }
+                };
+                let g = EcPoint { inf: false, x: bi_clone(&curve.gx), y: bi_clone(&curve.gy) };
+                let pub_pt = ec_scalarmult(&g, &d, &curve);
+                let mut v = Vec::new();
+                v.push(heap.alloc_binary(ec_encode_pub(&pub_pt)));
+                v.push(heap.alloc_binary(bi_to_be_bytes_fixed(&d, 32)));
+                return BifResult::Ok(heap.alloc_tuple(v));
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    // `crypto:compute_key/4`
+    if bytes_eq(f, b"compute_key") && args.len() == 4 {
+        let mut peer_b = Vec::new();
+        let mut my_b = Vec::new();
+        if !collect_iolist(heap, args[1], &mut peer_b) || !collect_iolist(heap, args[2], &mut my_b) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if is_atom_eq(atoms, args[0], b"eddh") && is_atom_eq(atoms, args[3], b"x25519") {
+            let sh = x25519_scalarmult(my_b.as_slice(), peer_b.as_slice());
+            return BifResult::Ok(heap.alloc_binary(sh));
+        }
+        if is_atom_eq(atoms, args[0], b"ecdh") {
+            let cname = match args[3] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            if let Some(curve) = ec_curve_params(cname.as_slice()) {
+                if let Some(peer_pt) = ec_decode_pub(peer_b.as_slice()) {
+                    let d = bi_from_be_bytes(my_b.as_slice());
+                    let sh_pt = ec_scalarmult(&peer_pt, &d, &curve);
+                    return BifResult::Ok(heap.alloc_binary(bi_to_be_bytes_fixed(&sh_pt.x, 32)));
+                }
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    // `crypto:sign/4,5`
+    if bytes_eq(f, b"sign") && (args.len() == 4 || args.len() == 5) {
+        let mut msg = Vec::new();
+        if !collect_iolist(heap, args[2], &mut msg) { return BifResult::Err(ATOM_BADARG); }
+        let key_list = match list_to_vec(heap, args[3]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if is_atom_eq(atoms, args[0], b"eddsa") && key_list.len() == 2 && is_atom_eq(atoms, key_list[1], b"ed25519") {
+            let mut seed = Vec::new();
+            if !collect_iolist(heap, key_list[0], &mut seed) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(heap.alloc_binary(ed25519_sign(seed.as_slice(), msg.as_slice())));
+        }
+        if is_atom_eq(atoms, args[0], b"ecdsa") && key_list.len() == 2 {
+            let alg = match args[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            let cname = match key_list[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            let curve = match ec_curve_params(cname.as_slice()) { Some(c) => c, None => return BifResult::Err(ATOM_BADARG) };
+            let priv_d = match term_to_mpi_bi(heap, key_list[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let dig = match hash_for_ecdsa(alg.as_slice(), msg.as_slice()) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(heap.alloc_binary(ecdsa_sign(&curve, &priv_d, dig.as_slice())));
+        }
+        if is_atom_eq(atoms, args[0], b"rsa") && key_list.len() >= 3 {
+            let alg = match args[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            let n = match term_to_mpi_bi(heap, key_list[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let d = match term_to_mpi_bi(heap, key_list[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let k = (bi_bit_len(&n) + 7) / 8;
+            let di = match rsa_digest_info(alg.as_slice(), msg.as_slice()) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let em = match rsa_emsa_pkcs1(di.as_slice(), k) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let s = bi_mod_pow(&bi_from_be_bytes(em.as_slice()), &d, &n);
+            return BifResult::Ok(heap.alloc_binary(bi_to_be_bytes_fixed(&s, k)));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    // `crypto:verify/5,6`
+    if bytes_eq(f, b"verify") && (args.len() == 5 || args.len() == 6) {
+        let mut msg = Vec::new();
+        let mut sig = Vec::new();
+        if !collect_iolist(heap, args[2], &mut msg) || !collect_iolist(heap, args[3], &mut sig) {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let key_list = match list_to_vec(heap, args[4]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        if is_atom_eq(atoms, args[0], b"eddsa") && key_list.len() == 2 && is_atom_eq(atoms, key_list[1], b"ed25519") {
+            let mut pub_b = Vec::new();
+            if !collect_iolist(heap, key_list[0], &mut pub_b) { return BifResult::Err(ATOM_BADARG); }
+            return BifResult::Ok(bool_term(ed25519_verify(pub_b.as_slice(), msg.as_slice(), sig.as_slice())));
+        }
+        if is_atom_eq(atoms, args[0], b"ecdsa") && key_list.len() == 2 {
+            let alg = match args[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            let cname = match key_list[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            let curve = match ec_curve_params(cname.as_slice()) { Some(c) => c, None => return BifResult::Err(ATOM_BADARG) };
+            let mut pub_b = Vec::new();
+            if !collect_iolist(heap, key_list[0], &mut pub_b) { return BifResult::Err(ATOM_BADARG); }
+            let pub_pt = match ec_decode_pub(pub_b.as_slice()) { Some(pt) => pt, None => return BifResult::Ok(Term::Atom(ATOM_FALSE)) };
+            let dig = match hash_for_ecdsa(alg.as_slice(), msg.as_slice()) { Some(d) => d, None => return BifResult::Err(ATOM_BADARG) };
+            return BifResult::Ok(bool_term(ecdsa_verify(&curve, &pub_pt, dig.as_slice(), sig.as_slice())));
+        }
+        if is_atom_eq(atoms, args[0], b"rsa") && key_list.len() >= 2 {
+            let alg = match args[1] { Term::Atom(a) => copy_bytes(atoms.get_bytes(a)), _ => return BifResult::Err(ATOM_BADARG) };
+            let e = match term_to_mpi_bi(heap, key_list[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let n = match term_to_mpi_bi(heap, key_list[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let k = (bi_bit_len(&n) + 7) / 8;
+            let di = match rsa_digest_info(alg.as_slice(), msg.as_slice()) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let expected = match rsa_emsa_pkcs1(di.as_slice(), k) { Some(v) => v, None => return BifResult::Ok(Term::Atom(ATOM_FALSE)) };
+            let m = bi_mod_pow(&bi_from_be_bytes(sig.as_slice()), &e, &n);
+            let actual = bi_to_be_bytes_fixed(&m, k);
+            return BifResult::Ok(bool_term(bytes_eq(expected.as_slice(), actual.as_slice())));
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    // `crypto:public_encrypt/4` & `crypto:private_decrypt/4` (RSA)
+    if bytes_eq(f, b"public_encrypt") && args.len() == 4 && is_atom_eq(atoms, args[0], b"rsa") {
+        let mut plain = Vec::new();
+        if !collect_iolist(heap, args[1], &mut plain) { return BifResult::Err(ATOM_BADARG); }
+        let key_list = match list_to_vec(heap, args[2]) { Some(v) if v.len() >= 2 => v, _ => return BifResult::Err(ATOM_BADARG) };
+        let e = match term_to_mpi_bi(heap, key_list[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let n = match term_to_mpi_bi(heap, key_list[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let k = (bi_bit_len(&n) + 7) / 8;
+        let em = if is_atom_eq(atoms, args[3], b"rsa_no_padding") {
+            plain
+        } else {
+            if k < plain.len() + 11 { return BifResult::Err(ATOM_BADARG); }
+            let ps_len = k - plain.len() - 3;
+            let mut buf = Vec::new();
+            buf.push(0x00); buf.push(0x02);
+            let rnd = host_getrandom(ps_len);
+            let mut i: usize = 0;
+            while i < ps_len {
+                let b = if i < rnd.len() && rnd[i] != 0 { rnd[i] } else { 0x42 };
+                buf.push(b);
+                i += 1;
+            }
+            buf.push(0x00);
+            i = 0; while i < plain.len() { buf.push(plain[i]); i += 1; }
+            buf
+        };
+        let c = bi_mod_pow(&bi_from_be_bytes(em.as_slice()), &e, &n);
+        return BifResult::Ok(heap.alloc_binary(bi_to_be_bytes_fixed(&c, k)));
+    }
+    if bytes_eq(f, b"private_decrypt") && args.len() == 4 && is_atom_eq(atoms, args[0], b"rsa") {
+        let mut ct = Vec::new();
+        if !collect_iolist(heap, args[1], &mut ct) { return BifResult::Err(ATOM_BADARG); }
+        let key_list = match list_to_vec(heap, args[2]) { Some(v) if v.len() >= 3 => v, _ => return BifResult::Err(ATOM_BADARG) };
+        let n = match term_to_mpi_bi(heap, key_list[1]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let d = match term_to_mpi_bi(heap, key_list[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let k = (bi_bit_len(&n) + 7) / 8;
+        let m = bi_mod_pow(&bi_from_be_bytes(ct.as_slice()), &d, &n);
+        let em = bi_to_be_bytes_fixed(&m, k);
+        if is_atom_eq(atoms, args[3], b"rsa_no_padding") {
+            return BifResult::Ok(heap.alloc_binary(em));
+        }
+        if em.len() >= 11 && em[0] == 0x00 && em[1] == 0x02 {
+            let mut i: usize = 2;
+            while i < em.len() && em[i] != 0x00 { i += 1; }
+            if i < em.len() {
+                let mut out = Vec::new();
+                i += 1;
+                while i < em.len() { out.push(em[i]); i += 1; }
+                return BifResult::Ok(heap.alloc_binary(out));
+            }
+        }
+        return BifResult::Err(ATOM_BADARG);
+    }
+    BifResult::NotFound
+}

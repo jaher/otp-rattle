@@ -702,6 +702,9 @@ impl NetIo {
                     alive: true,
                     port: 0,
                     binary_mode: true,
+                    is_ipv6: false,
+                    active_mode: 0,
+                    owner_pid: 0,
                 });
             } else {
                 host_io.tcp_streams.push(LoopTcpStream {
@@ -710,6 +713,9 @@ impl NetIo {
                     alive: true,
                     local_port: 0,
                     binary_mode: true,
+                    is_ipv6: false,
+                    active_mode: 0,
+                    owner_pid: 0,
                     rx_buf: Vec::new(),
                 });
             }
@@ -775,6 +781,9 @@ impl NetIo {
                 alive: true,
                 port: actual_port,
                 binary_mode: bin_mode,
+                is_ipv6: false,
+                active_mode: 0,
+                owner_pid: 0,
             });
             return BifResult::Ok(Term::Atom(ATOM_OK));
         }
