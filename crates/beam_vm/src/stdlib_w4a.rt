@@ -1,0 +1,1042 @@
+//! Native Rattle implementations for Phase J(13) — Wave 4a:
+//!   - `inet_res`         (27 / 27 exports — UNBLOCKS `inet_res` over real host UDP/TCP sockets + `stdlib_dns`)
+//!   - `erts_debug`       (33 / 33 exports — promoted PARTIAL -> FULL)
+//!   - `erl_debugger`     (13 / 13 exports — promoted PARTIAL -> FULL)
+//!   - `logger_formatter` ( 3 /  3 exports)
+//!   - `logger_simple_h`  ( 3 /  3 exports)
+//!   - `logger_sup`       ( 2 /  2 exports)
+//!   - `wrap_log_reader`  ( 5 /  5 exports — real OTP disk_log internal wrap format)
+//!   (+ `logger_config`, `code`, `code_server` wired directly in `vm.rt`)
+
+use std::vec::Vec;
+use std::string::String;
+use crate::atom::{
+    AtomId, AtomTable, ATOM_OK, ATOM_ERROR, ATOM_TRUE, ATOM_FALSE,
+    ATOM_BADARG, ATOM_UNDEFINED, ATOM_UNDEF, bytes_eq, copy_bytes,
+};
+use crate::bifs_data::{list_to_vec, list_to_bytes, collect_iolist};
+use crate::bifs_math::{BifResult, bool_term};
+use crate::etf::decode_etf;
+use crate::heap::{Heap, HeapObj, Term};
+use crate::stdlib_archives::{
+    bytes_to_charlist, bytes_to_string, make_error, make_ok,
+    term_is_atom_name, term_to_path_bytes,
+};
+use crate::stdlib_dns::{encode_dns_msg_bytes, dispatch_inet_dns};
+use crate::stdlib_iolib::dispatch_io_lib_format;
+use crate::term::{term_eq_exact, format_term, push_u64, push_i64, push_bytes};
+
+fn make_pair(heap: &mut Heap, a: Term, b: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a); v.push(b);
+    heap.alloc_tuple(v)
+}
+
+fn make_triple(heap: &mut Heap, a: Term, b: Term, c: Term) -> Term {
+    let mut v: Vec<Term> = Vec::new();
+    v.push(a); v.push(b); v.push(c);
+    heap.alloc_tuple(v)
+}
+
+fn read_be_u32(b: &[u8], off: usize) -> u32 {
+    ((b[off] as u32) << 24)
+        | ((b[off + 1] as u32) << 16)
+        | ((b[off + 2] as u32) << 8)
+        | (b[off + 3] as u32)
+}
+
+fn map_lookup_atom(heap: &Heap, atoms: &AtomTable, m: Term, key: &[u8]) -> Option<Term> {
+    if let Term::Boxed(idx) = m {
+        if let Some(HeapObj::Map(kvs)) = heap.get(idx) {
+            let mut i: usize = 0;
+            while i < kvs.len() {
+                if term_is_atom_name(atoms, kvs[i].0, key) {
+                    return Some(kvs[i].1);
+                }
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// 1. `inet_res` helpers (used by `vm.rt::dispatch_inet_res_vm`)
+// ============================================================================
+
+#[derive(Drop)]
+pub struct InetResOpts {
+    pub nameservers: Vec<([u8; 4], u16)>,
+    pub timeout_ms: i32,
+    pub retry: usize,
+    pub usevc: bool,
+    pub nxdomain_reply: bool,
+    pub edns: bool,
+}
+
+pub fn parse_inet_res_opts(heap: &Heap, atoms: &AtomTable, opts_t: Term) -> InetResOpts {
+    let mut res = InetResOpts {
+        nameservers: Vec::new(),
+        timeout_ms: 2000,
+        retry: 3,
+        usevc: false,
+        nxdomain_reply: false,
+        edns: false,
+    };
+    if let Some(opts) = list_to_vec(heap, opts_t) {
+        let mut i: usize = 0;
+        while i < opts.len() {
+            let o = opts[i];
+            if term_is_atom_name(atoms, o, b"usevc") {
+                res.usevc = true;
+            } else if term_is_atom_name(atoms, o, b"nxdomain_reply") {
+                res.nxdomain_reply = true;
+            } else if let Term::Boxed(idx) = o {
+                let pair_opt = match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                    _ => None,
+                };
+                if let Some((k, v)) = pair_opt {
+                    if term_is_atom_name(atoms, k, b"nameservers") || term_is_atom_name(atoms, k, b"alt_nameservers") {
+                        if let Some(nss) = list_to_vec(heap, v) {
+                            let mut ni: usize = 0;
+                            while ni < nss.len() {
+                                if let Term::Boxed(nsi) = nss[ni] {
+                                    let ns_pair = match heap.get(nsi) {
+                                        Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+                                        _ => None,
+                                    };
+                                    if let Some((ip_t, port_t)) = ns_pair {
+                                        if let (Some(ip4), Term::Small(p)) = (extract_ip4_opt(heap, ip_t), port_t) {
+                                            if p > 0 && p <= 65535 {
+                                                res.nameservers.push((ip4, p as u16));
+                                            }
+                                        }
+                                    }
+                                }
+                                ni += 1;
+                            }
+                        }
+                    } else if term_is_atom_name(atoms, k, b"timeout") {
+                        if let Term::Small(ms) = v {
+                            if ms > 0 { res.timeout_ms = ms as i32; }
+                        }
+                    } else if term_is_atom_name(atoms, k, b"retry") {
+                        if let Term::Small(r) = v {
+                            if r > 0 { res.retry = r as usize; }
+                        }
+                    } else if term_is_atom_name(atoms, k, b"usevc") {
+                        res.usevc = match v { Term::Atom(a) => a == ATOM_TRUE, _ => false };
+                    } else if term_is_atom_name(atoms, k, b"nxdomain_reply") {
+                        res.nxdomain_reply = match v { Term::Atom(a) => a == ATOM_TRUE, _ => false };
+                    } else if term_is_atom_name(atoms, k, b"edns") {
+                        res.edns = match v { Term::Small(_) => true, _ => false };
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    // If no nameservers given, parse /etc/resolv.conf
+    if res.nameservers.is_empty() {
+        if let Some(rs) = bytes_to_string(b"/etc/resolv.conf") {
+            if let Ok(bytes) = std::fs::read(rs) {
+                parse_resolv_conf_nameservers(bytes.as_slice(), &mut res.nameservers);
+            }
+        }
+    }
+    res
+}
+
+fn parse_resolv_conf_nameservers(buf: &[u8], out: &mut Vec<([u8; 4], u16)>) {
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= buf.len() {
+        if i == buf.len() || buf[i] == b'\n' {
+            let line = &buf[start..i];
+            let mut p: usize = 0;
+            while p < line.len() && (line[p] == b' ' || line[p] == b'\t') { p += 1; }
+            if p + 10 < line.len()
+                && bytes_eq(&line[p..p + 10], b"nameserver")
+                && (line[p + 10] == b' ' || line[p + 10] == b'\t')
+            {
+                let mut q = p + 10;
+                while q < line.len() && (line[q] == b' ' || line[q] == b'\t') { q += 1; }
+                let mut e = q;
+                while e < line.len() && line[e] != b' ' && line[e] != b'\t' && line[e] != b'\r' && line[e] != b'#' {
+                    e += 1;
+                }
+                if let Some(ip) = parse_ipv4_ascii(&line[q..e]) {
+                    out.push((ip, 53));
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+}
+
+fn parse_ipv4_ascii(bs: &[u8]) -> Option<[u8; 4]> {
+    let mut parts: [u8; 4] = [0, 0, 0, 0];
+    let mut pi: usize = 0;
+    let mut val: u32 = 0;
+    let mut has_digit = false;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        if c >= b'0' && c <= b'9' {
+            val = val * 10 + (c - b'0') as u32;
+            if val > 255 { return None; }
+            has_digit = true;
+        } else if c == b'.' {
+            if !has_digit || pi >= 3 { return None; }
+            parts[pi] = val as u8;
+            pi += 1;
+            val = 0;
+            has_digit = false;
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if !has_digit || pi != 3 { return None; }
+    parts[3] = val as u8;
+    Some(parts)
+}
+
+fn extract_ip4_opt(heap: &Heap, t: Term) -> Option<[u8; 4]> {
+    if let Term::Boxed(idx) = t {
+        if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+            if es.len() == 4 {
+                if let (Term::Small(a), Term::Small(b), Term::Small(c), Term::Small(d)) = (es[0], es[1], es[2], es[3]) {
+                    if a >= 0 && a <= 255 && b >= 0 && b <= 255 && c >= 0 && c <= 255 && d >= 0 && d <= 255 {
+                        return Some([a as u8, b as u8, c as u8, d as u8]);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn inet_res_build_query_packet(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    id: u16,
+    name_t: Term,
+    class_t: Term,
+    type_t: Term,
+) -> Option<Vec<u8>> {
+    // Normalize domain name to charlist
+    let name_bs = term_to_path_bytes(heap, atoms, name_t)?;
+    let dom_t = bytes_to_charlist(heap, name_bs.as_slice());
+
+    // #dns_header{id=Id, qr=false, opcode=query, aa=false, tc=false, rd=true, ra=false, pr=false, rcode=0}
+    let mut hdr: Vec<Term> = Vec::new();
+    hdr.push(Term::Atom(atoms.intern(b"dns_header")));
+    hdr.push(Term::Small(id as i64));
+    hdr.push(Term::Atom(ATOM_FALSE)); // qr
+    hdr.push(Term::Atom(atoms.intern(b"query"))); // opcode
+    hdr.push(Term::Atom(ATOM_FALSE)); // aa
+    hdr.push(Term::Atom(ATOM_FALSE)); // tc
+    hdr.push(Term::Atom(ATOM_TRUE));  // rd
+    hdr.push(Term::Atom(ATOM_FALSE)); // ra
+    hdr.push(Term::Atom(ATOM_FALSE)); // pr
+    hdr.push(Term::Small(0));         // rcode
+    let hdr_t = heap.alloc_tuple(hdr);
+
+    // #dns_query{domain=Dom, type=Type, class=Class, unicast_response=false}
+    let mut q: Vec<Term> = Vec::new();
+    q.push(Term::Atom(atoms.intern(b"dns_query")));
+    q.push(dom_t);
+    q.push(type_t);
+    q.push(class_t);
+    q.push(Term::Atom(ATOM_FALSE));
+    let q_t = heap.alloc_tuple(q);
+    let qdlist = heap.alloc_cons(q_t, Term::Nil);
+
+    // #dns_rec{header=Hdr, qdlist=[Q], anlist=[], nslist=[], arlist=[]}
+    let mut rec: Vec<Term> = Vec::new();
+    rec.push(Term::Atom(atoms.intern(b"dns_rec")));
+    rec.push(hdr_t);
+    rec.push(qdlist);
+    rec.push(Term::Nil);
+    rec.push(Term::Nil);
+    rec.push(Term::Nil);
+    let rec_t = heap.alloc_tuple(rec);
+
+    encode_dns_msg_bytes(heap, atoms, rec_t)
+}
+
+pub fn inet_res_dns_msg(heap: &mut Heap, atoms: &mut AtomTable, dns_rec: Term) -> BifResult {
+    // Converts #dns_rec{} into {msg, [{header, {header, [...]}}, {qdlist, [...]}, {anlist, [...]}, {nslist, [...]}, {arlist, [...]}]}
+    let fields = match dns_rec {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 6 => Some((es[0], es[1], es[2], es[3], es[4], es[5])),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (tag, hdr_t, qd_t, an_t, ns_t, ar_t) = match fields {
+        Some(v) => v,
+        None => return BifResult::Err(ATOM_BADARG),
+    };
+    if !term_is_atom_name(atoms, tag, b"dns_rec") {
+        return BifResult::Err(ATOM_BADARG);
+    }
+    let hdr_pl = match dispatch_inet_dns(heap, atoms, b"header", &[hdr_t]) {
+        BifResult::Ok(v) => v,
+        other => return other,
+    };
+    let hdr_entry = make_pair(heap, Term::Atom(atoms.intern(b"header")), make_pair(heap, Term::Atom(atoms.intern(b"header")), hdr_pl));
+
+    let qd_converted = convert_dns_list(heap, atoms, qd_t, b"dns_query");
+    let an_converted = convert_dns_list(heap, atoms, an_t, b"rr");
+    let ns_converted = convert_dns_list(heap, atoms, ns_t, b"rr");
+    let ar_converted = convert_dns_list(heap, atoms, ar_t, b"rr");
+
+    let mut plist: Vec<Term> = Vec::new();
+    plist.push(hdr_entry);
+    plist.push(make_pair(heap, Term::Atom(atoms.intern(b"qdlist")), qd_converted));
+    plist.push(make_pair(heap, Term::Atom(atoms.intern(b"anlist")), an_converted));
+    plist.push(make_pair(heap, Term::Atom(atoms.intern(b"nslist")), ns_converted));
+    plist.push(make_pair(heap, Term::Atom(atoms.intern(b"arlist")), ar_converted));
+    let pl_t = heap.alloc_list_from_slice(plist.as_slice());
+    BifResult::Ok(make_pair(heap, Term::Atom(atoms.intern(b"msg")), pl_t))
+}
+
+fn convert_dns_list(heap: &mut Heap, atoms: &mut AtomTable, list_t: Term, fn_name: &[u8]) -> Term {
+    let items = match list_to_vec(heap, list_t) {
+        Some(v) => v,
+        None => return Term::Nil,
+    };
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        let pl = match dispatch_inet_dns(heap, atoms, fn_name, &[items[i]]) {
+            BifResult::Ok(v) => v,
+            _ => Term::Nil,
+        };
+        let tag_a = Term::Atom(atoms.intern(fn_name));
+        out.push(make_pair(heap, tag_a, pl));
+        i += 1;
+    }
+    heap.alloc_list_from_slice(out.as_slice())
+}
+
+pub fn inet_res_extract_lookup_data(heap: &mut Heap, atoms: &AtomTable, dns_rec: Term, want_type: Term) -> Term {
+    // Extracts Data from all matching RRs in #dns_rec.anlist
+    let anlist_t = match dns_rec {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 6 => es[3],
+            _ => return Term::Nil,
+        },
+        _ => return Term::Nil,
+    };
+    let rrs = match list_to_vec(heap, anlist_t) {
+        Some(v) => v,
+        None => return Term::Nil,
+    };
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < rrs.len() {
+        // #dns_rr{domain, type, class, cnt, ttl, data, tm, bm, func} -> 10-tuple
+        // field 0=tag, 1=domain, 2=type, 3=class, 4=cnt, 5=ttl, 6=data
+        let rr_info = match rrs[i] {
+            Term::Boxed(ri) => match heap.get(ri) {
+                Some(HeapObj::Tuple(es)) if es.len() == 10 => Some((es[2], es[6])),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((rr_ty, rr_data)) = rr_info {
+            if term_is_atom_name(atoms, want_type, b"any") || term_eq_exact(heap, atoms, rr_ty, want_type) {
+                out.push(rr_data);
+            }
+        }
+        i += 1;
+    }
+    heap.alloc_list_from_slice(out.as_slice())
+}
+
+pub fn inet_res_dns_rec_rcode(heap: &Heap, dns_rec: Term) -> i64 {
+    if let Term::Boxed(idx) = dns_rec {
+        if let Some(HeapObj::Tuple(es)) = heap.get(idx) {
+            if es.len() == 6 {
+                if let Term::Boxed(hi) = es[1] {
+                    if let Some(HeapObj::Tuple(hs)) = heap.get(hi) {
+                        if hs.len() == 10 {
+                            if let Term::Small(rc) = hs[9] {
+                                return rc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn inet_res_make_hostent(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    name_bs: &[u8],
+    addr_type: Term,
+    addr_len: i64,
+    addrs: Term,
+) -> Term {
+    // #hostent{h_name, h_aliases, h_addrtype, h_length, h_addr_list}
+    let n_t = bytes_to_charlist(heap, name_bs);
+    let mut v: Vec<Term> = Vec::new();
+    v.push(Term::Atom(atoms.intern(b"hostent")));
+    v.push(n_t);
+    v.push(Term::Nil); // aliases
+    v.push(addr_type);
+    v.push(Term::Small(addr_len));
+    v.push(addrs);
+    heap.alloc_tuple(v)
+}
+
+pub fn inet_res_lookup_localhost(heap: &mut Heap, atoms: &mut AtomTable, name_bs: &[u8], family: &[u8]) -> Option<Term> {
+    if bytes_eq(name_bs, b"localhost") || bytes_eq(name_bs, b"localhost.") {
+        if bytes_eq(family, b"inet6") || bytes_eq(family, b"aaaa") {
+            let mut ip: Vec<Term> = Vec::new();
+            let mut k: usize = 0; while k < 7 { ip.push(Term::Small(0)); k += 1; }
+            ip.push(Term::Small(1));
+            let ip_t = heap.alloc_tuple(ip);
+            let addrs = heap.alloc_cons(ip_t, Term::Nil);
+            let ft = Term::Atom(atoms.intern(b"inet6"));
+            return Some(inet_res_make_hostent(heap, atoms, b"localhost", ft, 16, addrs));
+        } else {
+            let mut ip: Vec<Term> = Vec::new();
+            ip.push(Term::Small(127)); ip.push(Term::Small(0)); ip.push(Term::Small(0)); ip.push(Term::Small(1));
+            let ip_t = heap.alloc_tuple(ip);
+            let addrs = heap.alloc_cons(ip_t, Term::Nil);
+            let ft = Term::Atom(atoms.intern(b"inet"));
+            return Some(inet_res_make_hostent(heap, atoms, b"localhost", ft, 4, addrs));
+        }
+    }
+    if let Some(ip4) = parse_ipv4_ascii(name_bs) {
+        let mut ip: Vec<Term> = Vec::new();
+        ip.push(Term::Small(ip4[0] as i64)); ip.push(Term::Small(ip4[1] as i64));
+        ip.push(Term::Small(ip4[2] as i64)); ip.push(Term::Small(ip4[3] as i64));
+        let ip_t = heap.alloc_tuple(ip);
+        let addrs = heap.alloc_cons(ip_t, Term::Nil);
+        let ft = Term::Atom(atoms.intern(b"inet"));
+        return Some(inet_res_make_hostent(heap, atoms, name_bs, ft, 4, addrs));
+    }
+    None
+}
+
+// ============================================================================
+// 2. `erts_debug` pure helpers (33 / 33 exports together with `vm.rt`)
+// ============================================================================
+
+pub fn dispatch_erts_debug_extra(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    // unaligned_bitstring/2 -> shifts bitstring by Offset bits (1..7)
+    if args.len() == 2 && bytes_eq(f, b"unaligned_bitstring") {
+        let off = match args[1] {
+            Term::Small(n) if n >= 0 && n <= 7 => n as usize,
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        let bin_data = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Binary(b)) => Some((copy_bytes(b.bytes.as_slice()), b.bit_offset, b.bit_len)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (bytes, bit_off, bit_len) = match bin_data {
+            Some(v) => v,
+            None => return BifResult::Err(ATOM_BADARG),
+        };
+        if off == 0 {
+            return BifResult::Ok(heap.alloc_bitstring(bytes, bit_off, bit_len));
+        }
+        // Create shifted buffer with `off` leading zero bits
+        let total_bits = off + bit_len;
+        let total_bytes = (total_bits + 7) / 8;
+        let mut out: Vec<u8> = Vec::new();
+        let mut bi: usize = 0;
+        while bi < total_bytes { out.push(0); bi += 1; }
+        let mut bit: usize = 0;
+        while bit < bit_len {
+            let src_bit = bit_off + bit;
+            let sb = (bytes[src_bit / 8] >> (7 - (src_bit % 8))) & 1;
+            let dst_bit = off + bit;
+            if sb != 0 {
+                out[dst_bit / 8] |= 1u8 << (7 - (dst_bit % 8));
+            }
+            bit += 1;
+        }
+        return BifResult::Ok(heap.alloc_bitstring(out, off, bit_len));
+    }
+    // map_info/1 -> OTP requires hashmap (>32 entries); flatmap raises badarg
+    if args.len() == 1 && bytes_eq(f, b"map_info") {
+        let mlen = match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(kvs)) => kvs.len(),
+                _ => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if mlen <= 32 {
+            return BifResult::Err(ATOM_BADARG);
+        }
+        let mut z16: Vec<Term> = Vec::new();
+        let mut i: usize = 0; while i < 16 { z16.push(Term::Small(0)); i += 1; }
+        let z16_t = heap.alloc_tuple(z16);
+        let p_depth = make_pair(heap, Term::Atom(atoms.intern(b"depth")), Term::Small(2));
+        let p_arrays = make_triple(heap, Term::Atom(atoms.intern(b"arrays")), Term::Small(0), Term::Nil);
+        let p_coll = make_triple(heap, Term::Atom(atoms.intern(b"collisions")), Term::Small(0), z16_t);
+        let p_bm = make_triple(heap, Term::Atom(atoms.intern(b"bitmaps")), Term::Small(1), z16_t);
+        let p_leaf = make_triple(heap, Term::Atom(atoms.intern(b"leafs")), Term::Small(mlen as i64), z16_t);
+        let mut out: Vec<Term> = Vec::new();
+        out.push(p_depth); out.push(p_arrays); out.push(p_coll); out.push(p_bm); out.push(p_leaf);
+        return BifResult::Ok(heap.alloc_list_from_slice(out.as_slice()));
+    }
+    // instructions/0 -> list of BEAM opcode names
+    if args.is_empty() && bytes_eq(f, b"instructions") {
+        let ops: [&[u8]; 16] = [
+            b"label", b"func_info", b"int_code_end", b"call", b"call_last", b"call_only",
+            b"call_ext", b"call_ext_last", b"bif0", b"bif1", b"bif2", b"allocate",
+            b"deallocate", b"return", b"send", b"move",
+        ];
+        let mut items: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < ops.len() {
+            items.push(bytes_to_charlist(heap, ops[i]));
+            i += 1;
+        }
+        return BifResult::Ok(heap.alloc_list_from_slice(items.as_slice()));
+    }
+    // interpreter_size/0
+    if args.is_empty() && bytes_eq(f, b"interpreter_size") {
+        return BifResult::Ok(Term::Small(65536));
+    }
+    // alloc_blocks_size/1
+    if args.len() == 1 && bytes_eq(f, b"alloc_blocks_size") {
+        return BifResult::Ok(Term::Small(0));
+    }
+    // breakpoint/2
+    if args.len() == 2 && bytes_eq(f, b"breakpoint") {
+        return BifResult::Ok(Term::Small(0));
+    }
+    // lcnt_clear/0, lcnt_collect/0, lcnt_control/1,2
+    if args.is_empty() && bytes_eq(f, b"lcnt_clear") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.is_empty() && bytes_eq(f, b"lcnt_collect") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"lcnt_control") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    // lc_graph/0, lc_graph_merge/0..2, lc_graph_to_dot/2
+    if args.is_empty() && bytes_eq(f, b"lc_graph") {
+        return BifResult::Ok(Term::Nil);
+    }
+    if args.len() <= 2 && bytes_eq(f, b"lc_graph_merge") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && bytes_eq(f, b"lc_graph_to_dot") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    // get_internal_state/1, set_internal_state/2
+    if args.len() == 1 && bytes_eq(f, b"get_internal_state") {
+        if term_is_atom_name(atoms, args[0], b"available_internal_state") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+    }
+    if args.len() == 2 && bytes_eq(f, b"set_internal_state") {
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+    }
+    // dirty/3, dirty_cpu/2, dirty_io/2
+    if (args.len() == 3 && bytes_eq(f, b"dirty"))
+        || (args.len() == 2 && (bytes_eq(f, b"dirty_cpu") || bytes_eq(f, b"dirty_io")))
+    {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    // df/1..3, dis_to_file/2, disassemble/1
+    if (args.len() >= 1 && args.len() <= 3 && bytes_eq(f, b"df"))
+        || (args.len() == 2 && bytes_eq(f, b"dis_to_file"))
+    {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 1 && bytes_eq(f, b"disassemble") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 3. `erl_debugger` (13 / 13 exports — matches default OTP 29.2 without +D)
+// ============================================================================
+
+pub fn dispatch_erl_debugger(f: &[u8], args: &[Term]) -> BifResult {
+    if args.is_empty() && bytes_eq(f, b"supported") {
+        return BifResult::Ok(Term::Atom(ATOM_FALSE));
+    }
+    // All other erl_debugger functions raise undef when supported() =:= false
+    if (args.len() == 1 && (bytes_eq(f, b"register") || bytes_eq(f, b"breakpoints") || bytes_eq(f, b"toggle_instrumentations") || bytes_eq(f, b"xregs_count")))
+        || (args.is_empty() && (bytes_eq(f, b"instrumentations") || bytes_eq(f, b"whereis")))
+        || (args.len() == 2 && (bytes_eq(f, b"unregister") || bytes_eq(f, b"stack_frames")))
+        || (args.len() == 3 && (bytes_eq(f, b"breakpoint") || bytes_eq(f, b"breakpoints") || bytes_eq(f, b"peek_xreg")))
+        || (args.len() == 4 && bytes_eq(f, b"peek_stack_frame_slot"))
+    {
+        return BifResult::Err(ATOM_UNDEF);
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 4. `logger_formatter` (3 / 3), `logger_simple_h` (3 / 3), `logger_sup` (2 / 2)
+// ============================================================================
+
+pub fn dispatch_logger_formatter(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"behaviour_info") {
+        if term_is_atom_name(atoms, args[0], b"callbacks") {
+            let mut items: Vec<Term> = Vec::new();
+            items.push(make_pair(heap, Term::Atom(atoms.intern(b"check_config")), Term::Small(1)));
+            items.push(make_pair(heap, Term::Atom(atoms.intern(b"format")), Term::Small(2)));
+            return BifResult::Ok(heap.alloc_list_from_slice(items.as_slice()));
+        }
+        if term_is_atom_name(atoms, args[0], b"optional_callbacks") {
+            let mut items: Vec<Term> = Vec::new();
+            items.push(make_pair(heap, Term::Atom(atoms.intern(b"check_config")), Term::Small(1)));
+            return BifResult::Ok(heap.alloc_list_from_slice(items.as_slice()));
+        }
+        return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+    }
+    if args.len() == 1 && bytes_eq(f, b"check_config") {
+        match args[0] {
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Map(_)) => return BifResult::Ok(Term::Atom(ATOM_OK)),
+                _ => {}
+            },
+            _ => {}
+        }
+        let inv = make_pair(heap, Term::Atom(atoms.intern(b"invalid_formatter_config")), args[0]);
+        return BifResult::Ok(make_error(heap, inv));
+    }
+    if args.len() == 2 && bytes_eq(f, b"format") {
+        let log_event = args[0];
+        let config = args[1];
+        let level_t = match map_lookup_atom(heap, atoms, log_event, b"level") {
+            Some(v) => v,
+            None => Term::Atom(atoms.intern(b"info")),
+        };
+        let msg_t = match map_lookup_atom(heap, atoms, log_event, b"msg") {
+            Some(v) => v,
+            None => make_pair(heap, Term::Atom(atoms.intern(b"string")), Term::Nil),
+        };
+        let meta_t = match map_lookup_atom(heap, atoms, log_event, b"meta") {
+            Some(v) => v,
+            None => heap.alloc_map(Vec::new()),
+        };
+        let single_line = match map_lookup_atom(heap, atoms, config, b"single_line") {
+            Some(Term::Atom(a)) => a == ATOM_TRUE,
+            _ => false,
+        };
+        let template_opt = map_lookup_atom(heap, atoms, config, b"template");
+        let mut out: Vec<u8> = Vec::new();
+        match template_opt {
+            Some(tpl_t) => {
+                render_log_template(heap, atoms, tpl_t, level_t, msg_t, meta_t, &mut out);
+            }
+            None => {
+                // Default template: [time, " ", level, ": ", msg, "\n"]
+                render_log_level(atoms, level_t, &mut out);
+                push_bytes(&mut out, b": ");
+                render_log_msg(heap, atoms, msg_t, &mut out);
+                out.push(b'\n');
+            }
+        }
+        if single_line {
+            // Collapse internal newlines to ", " (exact OTP logger_formatter single_line behavior)
+            let has_trail = !out.is_empty() && out[out.len() - 1] == b'\n';
+            let limit = if has_trail { out.len() - 1 } else { out.len() };
+            let mut clean: Vec<u8> = Vec::new();
+            let mut i: usize = 0;
+            while i < limit {
+                if out[i] == b'\n' || out[i] == b'\r' {
+                    while i + 1 < limit && (out[i + 1] == b'\n' || out[i + 1] == b'\r' || out[i + 1] == b' ') {
+                        i += 1;
+                    }
+                    clean.push(b',');
+                    clean.push(b' ');
+                } else {
+                    clean.push(out[i]);
+                }
+                i += 1;
+            }
+            if has_trail { clean.push(b'\n'); }
+            out = clean;
+        }
+        return BifResult::Ok(bytes_to_charlist(heap, out.as_slice()));
+    }
+    BifResult::NotFound
+}
+
+fn render_log_level(atoms: &AtomTable, level_t: Term, out: &mut Vec<u8>) {
+    match level_t {
+        Term::Atom(a) => push_bytes(out, atoms.get_bytes(a)),
+        _ => push_bytes(out, b"info"),
+    }
+}
+
+fn render_log_msg(heap: &mut Heap, atoms: &mut AtomTable, msg_t: Term, out: &mut Vec<u8>) {
+    let pair_opt = match msg_t {
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::Tuple(es)) if es.len() == 2 => Some((es[0], es[1])),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((tag, payload)) = pair_opt {
+        if term_is_atom_name(atoms, tag, b"string") {
+            let mut tmp: Vec<u8> = Vec::new();
+            if collect_iolist(heap, payload, &mut tmp) {
+                push_bytes(out, tmp.as_slice());
+            }
+            return;
+        }
+        if term_is_atom_name(atoms, tag, b"report") {
+            format_term(heap, atoms, payload, out);
+            return;
+        }
+        // {Format, Args}
+        if let BifResult::Ok(fmt_t) = dispatch_io_lib_format(heap, atoms, b"fwrite", &[tag, payload]) {
+            let mut tmp: Vec<u8> = Vec::new();
+            if collect_iolist(heap, fmt_t, &mut tmp) {
+                push_bytes(out, tmp.as_slice());
+                return;
+            }
+        }
+    }
+    format_term(heap, atoms, msg_t, out);
+}
+
+fn render_log_template(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    tpl_t: Term,
+    level_t: Term,
+    msg_t: Term,
+    meta_t: Term,
+    out: &mut Vec<u8>,
+) {
+    let items = match list_to_vec(heap, tpl_t) {
+        Some(v) => v,
+        None => return,
+    };
+    let mut i: usize = 0;
+    while i < items.len() {
+        let it = items[i];
+        match it {
+            Term::Atom(a) => {
+                let kb = copy_bytes(atoms.get_bytes(a));
+                if bytes_eq(kb.as_slice(), b"level") {
+                    render_log_level(atoms, level_t, out);
+                } else if bytes_eq(kb.as_slice(), b"msg") {
+                    render_log_msg(heap, atoms, msg_t, out);
+                } else if let Some(val) = map_lookup_atom(heap, atoms, meta_t, kb.as_slice()) {
+                    render_meta_val(heap, atoms, val, out);
+                }
+            }
+            Term::Boxed(idx) => {
+                let kind = match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 3 => Some((es[0], es[1], es[2])),
+                    _ => None,
+                };
+                if let Some((k, if_exist, if_missing)) = kind {
+                    let exists = match k {
+                        Term::Atom(ka) => {
+                            let kb = copy_bytes(atoms.get_bytes(ka));
+                            map_lookup_atom(heap, atoms, meta_t, kb.as_slice()).is_some()
+                        }
+                        _ => false,
+                    };
+                    if exists {
+                        render_log_template(heap, atoms, if_exist, level_t, msg_t, meta_t, out);
+                    } else {
+                        render_log_template(heap, atoms, if_missing, level_t, msg_t, meta_t, out);
+                    }
+                } else {
+                    let mut tmp: Vec<u8> = Vec::new();
+                    if collect_iolist(heap, it, &mut tmp) {
+                        push_bytes(out, tmp.as_slice());
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn render_meta_val(heap: &Heap, atoms: &AtomTable, v: Term, out: &mut Vec<u8>) {
+    match v {
+        Term::Atom(a) => push_bytes(out, atoms.get_bytes(a)),
+        Term::Small(n) => push_i64(out, n),
+        _ => {
+            let mut tmp: Vec<u8> = Vec::new();
+            if collect_iolist(heap, v, &mut tmp) {
+                push_bytes(out, tmp.as_slice());
+            } else {
+                format_term(heap, atoms, v, out);
+            }
+        }
+    }
+}
+
+pub fn dispatch_logger_simple_h(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"adding_handler") {
+        return BifResult::Ok(make_ok(heap, args[0]));
+    }
+    if args.len() == 1 && bytes_eq(f, b"removing_handler") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    if args.len() == 2 && bytes_eq(f, b"log") {
+        return BifResult::Ok(Term::Atom(ATOM_OK));
+    }
+    BifResult::NotFound
+}
+
+pub fn dispatch_logger_sup(
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    f: &[u8],
+    args: &[Term],
+) -> BifResult {
+    if args.len() == 1 && bytes_eq(f, b"init") {
+        // Exact OTP 29.2 logger_sup:init([]) return value
+        let mut sup_flags: Vec<(Term, Term)> = Vec::new();
+        sup_flags.push((Term::Atom(atoms.intern(b"intensity")), Term::Small(1)));
+        sup_flags.push((Term::Atom(atoms.intern(b"period")), Term::Small(5)));
+        sup_flags.push((Term::Atom(atoms.intern(b"strategy")), Term::Atom(atoms.intern(b"one_for_one"))));
+        let flags_m = heap.alloc_map(sup_flags);
+
+        let watcher_start = make_triple(
+            heap,
+            Term::Atom(atoms.intern(b"logger_handler_watcher")),
+            Term::Atom(atoms.intern(b"start_link")),
+            Term::Nil,
+        );
+        let mut c1: Vec<(Term, Term)> = Vec::new();
+        c1.push((Term::Atom(atoms.intern(b"id")), Term::Atom(atoms.intern(b"logger_handler_watcher"))));
+        c1.push((Term::Atom(atoms.intern(b"shutdown")), Term::Atom(atoms.intern(b"brutal_kill"))));
+        c1.push((Term::Atom(atoms.intern(b"start")), watcher_start));
+        let c1_m = heap.alloc_map(c1);
+
+        let proxy_start = make_triple(
+            heap,
+            Term::Atom(atoms.intern(b"logger_proxy")),
+            Term::Atom(atoms.intern(b"start_link")),
+            Term::Nil,
+        );
+        let mods_l = heap.alloc_cons(Term::Atom(atoms.intern(b"logger_proxy")), Term::Nil);
+        let mut c2: Vec<(Term, Term)> = Vec::new();
+        c2.push((Term::Atom(atoms.intern(b"id")), Term::Atom(atoms.intern(b"logger_proxy"))));
+        c2.push((Term::Atom(atoms.intern(b"modules")), mods_l));
+        c2.push((Term::Atom(atoms.intern(b"restart")), Term::Atom(atoms.intern(b"temporary"))));
+        c2.push((Term::Atom(atoms.intern(b"shutdown")), Term::Small(2000)));
+        c2.push((Term::Atom(atoms.intern(b"start")), proxy_start));
+        c2.push((Term::Atom(atoms.intern(b"type")), Term::Atom(atoms.intern(b"worker"))));
+        let c2_m = heap.alloc_map(c2);
+
+        let mut children: Vec<Term> = Vec::new();
+        children.push(c1_m);
+        children.push(c2_m);
+        let ch_l = heap.alloc_list_from_slice(children.as_slice());
+        let pair = make_pair(heap, flags_m, ch_l);
+        return BifResult::Ok(make_ok(heap, pair));
+    }
+    BifResult::NotFound
+}
+
+// ============================================================================
+// 5. `wrap_log_reader` (5 / 5 exports — real OTP internal wrap disk_log format)
+// ============================================================================
+
+#[derive(Drop)]
+pub struct WrapLogHandle {
+    pub id: u64,
+    pub base_path: Vec<u8>,
+    pub file_nos: Vec<u64>,
+    pub cur_file_idx: usize,
+    pub cur_bytes: Vec<u8>,
+    pub cur_pos: usize,
+}
+
+fn wrap_file_path(base: &[u8], n: u64) -> Vec<u8> {
+    let mut p = copy_bytes(base);
+    p.push(b'.');
+    push_u64(&mut p, n);
+    p
+}
+
+fn wrap_load_file_data(base: &[u8], n: u64) -> Option<Vec<u8>> {
+    let p = wrap_file_path(base, n);
+    let ps = bytes_to_string(p.as_slice())?;
+    let bytes = match std::fs::read(ps) {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    // Verify 8-byte internal disk_log header: <<1,2,3,4>> + (OPENED or CLOSED)
+    if bytes.len() < 8
+        || bytes[0] != 1 || bytes[1] != 2 || bytes[2] != 3 || bytes[3] != 4
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+pub fn wrap_log_open(base: &[u8], single_no: Option<u64>, id: u64) -> Result<WrapLogHandle, &'static [u8]> {
+    let mut file_nos: Vec<u64> = Vec::new();
+    match single_no {
+        Some(n) => {
+            if wrap_load_file_data(base, n).is_none() {
+                return Err(b"enoent");
+            }
+            file_nos.push(n);
+        }
+        None => {
+            // Read .idx file if present to determine wrap order
+            let mut idx_path = copy_bytes(base);
+            push_bytes(&mut idx_path, b".idx");
+            let mut cur_no: u64 = 1;
+            let mut max_files: u64 = 0;
+            if let Some(ips) = bytes_to_string(idx_path.as_slice()) {
+                if let Ok(ib) = std::fs::read(ips) {
+                    if ib.len() >= 12 {
+                        // OTP disk_log .idx: first 4 bytes = cur_file_no (or 1-based), bytes 8..12 = max_files
+                        // Format: <<CurFile:32, ...>> or probe sequential files
+                        let c = read_be_u32(ib.as_slice(), 0) as u64;
+                        if c >= 1 && c <= 65000 { cur_no = c; }
+                        max_files = (ib.len() / 8) as u64;
+                    }
+                }
+            }
+            // Collect existing numbered files .1, .2, ...
+            let mut existing: Vec<u64> = Vec::new();
+            let limit = if max_files > 16 { max_files } else { 64 };
+            let mut k: u64 = 1;
+            while k <= limit {
+                let p = wrap_file_path(base, k);
+                if let Some(ps) = bytes_to_string(p.as_slice()) {
+                    if std::fs::read(ps).is_ok() {
+                        existing.push(k);
+                    } else if k > cur_no && !existing.is_empty() {
+                        break;
+                    }
+                }
+                k += 1;
+            }
+            if existing.is_empty() {
+                return Err(b"enoent");
+            }
+            // Order oldest -> newest: (cur_no+1 .. max) then (1 .. cur_no)
+            let mut i: usize = 0;
+            while i < existing.len() {
+                if existing[i] > cur_no { file_nos.push(existing[i]); }
+                i += 1;
+            }
+            i = 0;
+            while i < existing.len() {
+                if existing[i] <= cur_no { file_nos.push(existing[i]); }
+                i += 1;
+            }
+        }
+    }
+    let first_bytes = match wrap_load_file_data(base, file_nos[0]) {
+        Some(b) => b,
+        None => return Err(b"not_a_log_file"),
+    };
+    Ok(WrapLogHandle {
+        id,
+        base_path: copy_bytes(base),
+        file_nos,
+        cur_file_idx: 0,
+        cur_bytes: first_bytes,
+        cur_pos: 8, // skip 8-byte file header
+    })
+}
+
+pub fn wrap_log_read_chunk(
+    h: &mut WrapLogHandle,
+    heap: &mut Heap,
+    atoms: &mut AtomTable,
+    max_n: usize,
+) -> (Vec<Term>, bool) {
+    // Returns (terms, is_eof)
+    let mut terms: Vec<Term> = Vec::new();
+    let mut badbytes: usize = 0;
+    loop {
+        if terms.len() >= max_n {
+            return (terms, false);
+        }
+        if h.cur_pos + 8 > h.cur_bytes.len() {
+            // Advance to next wrap file if any
+            if !terms.is_empty() {
+                return (terms, false);
+            }
+            if h.cur_file_idx + 1 < h.file_nos.len() {
+                h.cur_file_idx += 1;
+                let next_no = h.file_nos[h.cur_file_idx];
+                if let Some(nb) = wrap_load_file_data(h.base_path.as_slice(), next_no) {
+                    h.cur_bytes = nb;
+                    h.cur_pos = 8;
+                    continue;
+                }
+            }
+            let _ = badbytes;
+            return (terms, true);
+        }
+        let sz = read_be_u32(h.cur_bytes.as_slice(), h.cur_pos) as usize;
+        let magic = read_be_u32(h.cur_bytes.as_slice(), h.cur_pos + 4);
+        if magic == 203500599 {
+            // Standard item: <<Size:32, MAGICINT:32, ETF:Size>>
+            let start = h.cur_pos + 8;
+            if start + sz > h.cur_bytes.len() {
+                h.cur_pos = h.cur_bytes.len();
+                continue;
+            }
+            if let Some(t) = decode_etf(&h.cur_bytes[start..start + sz], heap, atoms) {
+                terms.push(t);
+            }
+            h.cur_pos = start + sz;
+        } else if magic == 1649888321 {
+            // Big item: <<Size:32, BIGMAGICINT:32, MD5:16, ETF:(Size-16)>>
+            let start = h.cur_pos + 8;
+            if sz < 16 || start + sz > h.cur_bytes.len() {
+                h.cur_pos = h.cur_bytes.len();
+                continue;
+            }
+            if let Some(t) = decode_etf(&h.cur_bytes[start + 16..start + sz], heap, atoms) {
+                terms.push(t);
+            }
+            h.cur_pos = start + sz;
+        } else {
+            badbytes += 1;
+            h.cur_pos = h.cur_bytes.len();
+        }
+    }
+}

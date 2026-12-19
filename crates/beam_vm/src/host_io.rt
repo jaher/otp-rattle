@@ -1186,6 +1186,17 @@ impl HostIo {
     }
 
     /// Real host Linux BSD IPv4 `gen_udp:{open/1,2, send/4, recv/2,3, close/1}`.
+    pub fn get_udp_fd(&self, sid: u64) -> Option<(u32, bool)> {
+        let mut i: usize = 0;
+        while i < self.udp_socks.len() {
+            if self.udp_socks[i].alive && self.udp_socks[i].id == sid {
+                return Some((self.udp_socks[i].fd, self.udp_socks[i].binary_mode));
+            }
+            i += 1;
+        }
+        None
+    }
+
     pub fn dispatch_gen_udp(&mut self, heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {
         if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"open") {
             let req = match args[0] { Term::Small(p) if p >= 0 && p <= 65535 => p as u16, _ => return BifResult::Err(ATOM_BADARG) };

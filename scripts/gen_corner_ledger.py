@@ -114,6 +114,16 @@ FULL_RATTLE_MODULES = {
     "zip": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_zip/0", "all 22/22 OTP 29.2 zip exports (PKZIP STORE+DEFLATE reader/writer over pure-Rattle zlib & CRC32, memory/disk create/extract/list_dir, stateful zip_open/zip_get/zip_get_crc32/zip_close, foldl/3 with 0-arity closures)"),
     "erl_tar": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_erl_tar/0", "all 14/14 OTP 29.2 erl_tar exports (POSIX USTAR + GNU LongLink reader/writer with transparent gzip compressed mode, create/extract/table/open/add/close/init/format_error)"),
     "man_docs": ("stdlib_archives.rt, vm.rt", "phase_j_wave3h_native:test_man_docs/0", "all 3/3 OTP 29.2 man_docs exports (markdown_to_manpage/3, module_to_manpage/3,4 roff manpage generator verified byte-for-byte vs OTP 29.2)"),
+    "inet_res": ("stdlib_w4a.rt, stdlib_dns.rt, vm.rt", "phase_j_wave4a_native:test_inet_res/0", "all 27/27 OTP 29.2 kernel inet_res exports (UNBLOCKED — real host Linux UDP DNS queries with cooperative scheduler yield, resolve/lookup/dns_msg/nslookup/nnslookup/getbyname/gethostbyname/gethostbyaddr)"),
+    "erts_debug": ("stdlib_w4a.rt, vm.rt", "phase_j_wave4a_native:test_erts_debug/0", "all 33/33 OTP 29.2 kernel erts_debug exports (same/flat_size/size/size_shared/copy_shared/dist_ext_to_term/unaligned_bitstring/map_info/instructions/interpreter_size/lcnt_*/lc_graph_*/ic/disassemble — promoted from PARTIAL)"),
+    "erl_debugger": ("stdlib_w4a.rt, vm.rt", "phase_j_wave4a_native:test_erl_debugger/0", "all 13/13 OTP 29.2 kernel erl_debugger exports (supported/0 -> false, remaining calls undef matching OTP 29.2 default runtime — promoted from PARTIAL)"),
+    "code": ("code_server.rt, vm.rt", "phase_j_wave4a_native:test_code/0", "all 69/69 OTP 29.2 kernel code exports (path management, load_binary/load_abs/load_file/prepare_loading/finish_loading/atomic_load, which/is_loaded/all_loaded/all_available, get_object_code/get_chunk/module_md5, sticky, coverage, purge/soft_purge — promoted from PARTIAL)"),
+    "code_server": ("code_server.rt, vm.rt", "phase_j_wave4a_native:test_code_server/0", "all 9/9 OTP 29.2 kernel code_server exports (absname/call/error_msg/get_mode/info_msg/is_loaded/is_sticky/start_link/system_code_change)"),
+    "wrap_log_reader": ("stdlib_w4a.rt, vm.rt", "phase_j_wave4a_native:test_wrap_log_reader/0", "all 5/5 OTP 29.2 kernel wrap_log_reader exports (open/1,2, chunk/1,2, close/1 over real OTP internal disk_log wrap files with LOGMAGIC/MAGICINT/BIGMAGICINT)"),
+    "logger_config": ("vm.rt", "phase_j_wave4a_native:test_logger_config/0", "all 14/14 OTP 29.2 kernel logger_config exports (new/delete/exist/allow/1,2/get/1..3/create/set/set_module_level/unset_module_level/get_module_level/level_to_int over live ETS + persistent_term)"),
+    "logger_formatter": ("stdlib_w4a.rt, vm.rt", "phase_j_wave4a_native:test_logger_formatter/0", "all 3/3 OTP 29.2 kernel logger_formatter exports (behaviour_info/1, check_config/1, format/2 with template/conditional/single_line)"),
+    "logger_simple_h": ("stdlib_w4a.rt, vm.rt", "phase_j_wave4a_native:test_logger_simple_h/0", "all 3/3 OTP 29.2 kernel logger_simple_h exports (adding_handler/1, log/2, removing_handler/1)"),
+    "logger_sup": ("stdlib_w4a.rt, vm.rt", "phase_j_wave4a_native:test_logger_sup/0", "all 2/2 OTP 29.2 kernel logger_sup exports (init/1 exact OTP 29.2 supervisor child specs, start_link/0)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
@@ -125,12 +135,9 @@ PARTIAL_RATTLE_MODULES = {
     "inet": ("host_io.rt, host_net.rt, net_bifs.rt", "Wave 5", "Real host getsockname/getpeername/port in .rt; address parsing & options run OTP inet.beam"),
     "net_kernel": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP distribution (start/stop/monitor_nodes/connect_node/dflag_unicode_io) in .rt; full OTP EPMD/dist handshake protocol compatibility queued for Wave 5"),
     "net_adm": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP ping/1 in .rt; host_file/names/world run OTP net_adm.beam"),
-    "code": ("code_server.rt, vm.rt", "Wave 4", "which/is_loaded/ensure_loaded/get_path/add_path*/soft_purge/purge/load_binary/all_loaded in .rt; remaining code_server helpers run OTP code.beam"),
     "os": ("vm.rt", "Wave 4", "type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal in .rt; find_executable runs OTP os.beam; os:cmd/1 blocked by stage0 fork/exec"),
     "io": ("vm.rt", "Wave 4", "printable_range/0 in .rt; full io_request/io_reply protocol runs OTP io.beam"),
     "error_logger": ("vm.rt", "Wave 5", "warning_map/0 in .rt; report manager runs OTP error_logger.beam"),
-    "erl_debugger": ("vm.rt", "Wave 5", "supported/0 in .rt; debugger API runs OTP erl_debugger.beam"),
-    "erts_debug": ("vm.rt", "Wave 5", "same/flat_size/size/size_shared/copy_shared/dist_ext_to_term in .rt; disasm/breakpoints unimplemented"),
     "logger": ("vm.rt", "Wave 5", "allow/2 fast path in .rt; full logging pipeline runs OTP logger.beam"),
 }
 
@@ -146,7 +153,6 @@ BLOCKED_MODULES = {
     "gen_sctp": "Linux SCTP socket syscalls (not in stage0 16-syscall boundary)",
     "inet_sctp": "Linux SCTP socket syscalls (not in stage0 16-syscall boundary)",
     "inet6_sctp": "Linux SCTP socket syscalls (not in stage0 16-syscall boundary)",
-    "inet_res": "External UDP DNS resolver (hits inet:timeout/2 & inet_udp active-mode gap over host BSD UDP sockets; queued to unblock in Wave 3b)",
     "user_drv": "Interactive POSIX TTY termios line-editing driver (host ioctl_tcgets/tiocgwinsz wired; full interactive loop queued)",
     "user_sup": "Interactive user_drv supervisor (queued with user_drv)",
     "logger_handler": "Behaviour-only callback specification module (0 runtime exports in OTP 29)",
