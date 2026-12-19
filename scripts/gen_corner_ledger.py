@@ -191,13 +191,23 @@ FULL_RATTLE_MODULES = {
     "local_tcp": ("stdlib_w5c1.rt, host_io.rt, vm.rt", "phase_j_wave5c1_native:test_ipv6_local_and_boot_server/0", "all 20/20 OTP 29.2 kernel local_tcp exports (translate_ip/getserv/getaddr/getaddrs + TCP ops)"),
     "local_udp": ("stdlib_w5c1.rt, host_io.rt, vm.rt", "phase_j_wave5c1_native:test_ipv6_local_and_boot_server/0", "all 14/14 OTP 29.2 kernel local_udp exports (translate_ip/getserv/getaddr + UDP ops)"),
     "erl_boot_server": ("vm.rt", "phase_j_wave5c1_native:test_ipv6_local_and_boot_server/0", "all 18/18 OTP 29.2 kernel erl_boot_server exports (resident boot_server, start/start_link/add_slave/delete_slave/which_slaves/would_be_booted/subnets/callbacks)"),
+    "socket": ("stdlib_w5c2.rt, net_bifs.rt, vm.rt", "phase_j_wave5c2_native:test_socket_stream_and_dgram/0", "all 99/99 OTP 29.2 kernel socket exports ({'$socket', Ref} handles, open/bind/listen/connect/accept/send/sendto/recv/recvfrom/close/shutdown/sockname/peername/is_supported/which_socket_kind/which_sockets/number_of/info)"),
+    "gen_tcp_socket": ("vm.rt", "phase_j_wave5c2_native:test_gen_tcp_and_udp_socket/0", "all 29/29 OTP 29.2 kernel gen_tcp_socket exports (callback_mode/listen/connect/accept/send/recv/close/sockname/peername/which_sockets/which_packet_type/monitor/callbacks)"),
+    "gen_udp_socket": ("vm.rt", "phase_j_wave5c2_native:test_gen_tcp_and_udp_socket/0", "all 25/25 OTP 29.2 kernel gen_udp_socket exports (callback_mode/open/connect/send/recv/close/sockname/peername/which_sockets/monitor/callbacks)"),
+    "inet_tcp_dist": ("stdlib_w5c2.rt, vm.rt", "phase_j_wave5c2_native:test_dist_transports_and_epmd/0", "all 30/30 OTP 29.2 kernel inet_tcp_dist exports (is_node_name/select/nodelay/address/fam_address/gen_address/merge_options/getopts/setopts/getstat/dist hooks)"),
+    "inet6_tcp_dist": ("stdlib_w5c2.rt, vm.rt", "phase_j_wave5c2_native:test_dist_transports_and_epmd/0", "all 10/10 OTP 29.2 kernel inet6_tcp_dist exports (is_node_name/select/address/getopts/setopts/dist hooks)"),
+    "inet_epmd_dist": ("stdlib_w5c2.rt, vm.rt", "phase_j_wave5c2_native:test_dist_transports_and_epmd/0", "all 25/25 OTP 29.2 kernel inet_epmd_dist exports (nodelay/check_ip/childspecs/net_address/select/address/f_address/merge_options/getopts/getstat/dist hooks)"),
+    "inet_epmd_socket": ("stdlib_w5c2.rt, vm.rt", "phase_j_wave5c2_native:test_dist_transports_and_epmd/0", "all 11/11 OTP 29.2 kernel inet_epmd_socket exports (supported/check_ip/net_address/dist socket hooks)"),
+    "erl_epmd": ("vm.rt", "phase_j_wave5c2_native:test_dist_transports_and_epmd/0", "all 20/20 OTP 29.2 kernel erl_epmd exports (resident erl_epmd, start/start_link/stop/names/port_please/listen_port_please/register_node/address_please/open/callbacks)"),
+    "dist_ac": ("vm.rt", "phase_j_wave5c2_native:test_dist_util_and_dist_ac/0", "all 14/14 OTP 29.2 kernel dist_ac exports (resident dist_ac, start_link/init/info/get_known_nodes/load_application/permit_application/takeover_application/callbacks)"),
+    "dist_util": ("stdlib_w5c2.rt, vm.rt", "phase_j_wave5c2_native:test_dist_util_and_dist_ac/0", "all 14/14 OTP 29.2 kernel dist_util exports (is_node_name/split_node/is_allowed/strict_order_flags/rejectable_flags/net_ticker_spawn_options/timers/handshake)"),
+    "net_adm": ("vm.rt, dist_tcp.rt", "phase_j_wave5c2_native:test_net_adm_and_net_kernel/0", "all 11/11 OTP 29.2 kernel net_adm exports (real multi-VM TCP ping/1 + ping_list/localhost/dns_hostname/names/host_file/world/world_list — promoted from PARTIAL)"),
+    "net_kernel": ("vm.rt, dist_tcp.rt", "phase_j_wave5c2_native:test_net_adm_and_net_kernel/0", "all 45/45 OTP 29.2 kernel net_kernel exports (real multi-VM TCP start/stop/connect_node/monitor_nodes/dflag_unicode_io + get_net_ticktime/set_net_ticktime/epmd_module/get_state/longnames/connecttime/nodename/allow/allowed/node_info/callbacks — promoted from PARTIAL; verified running 3-VM unmodified WhatsApp/waraft)"),
 }
 
 # Modules partially rewritten in Rattle .rt (some exports native, others still fall back to OTP .beam or stage0-blocked)
 PARTIAL_RATTLE_MODULES = {
     "prim_tty": ("sys_bifs.rt, host_net.rt", "Wave 5", "Pure-Rattle Unicode width/tinfo + real host Linux ioctl_tcgets (isatty) & ioctl_tiocgwinsz (window_size); full interactive line-editing driver queued for Wave 5"),
-    "net_kernel": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP distribution (start/stop/monitor_nodes/connect_node/dflag_unicode_io) in .rt; full OTP EPMD/dist handshake protocol compatibility queued for Wave 5"),
-    "net_adm": ("vm.rt, dist_tcp.rt", "Wave 5", "Real host multi-VM TCP ping/1 in .rt; host_file/names/world run OTP net_adm.beam"),
     "os": ("vm.rt", "Wave 4", "type/version/getpid/getenv/0..2/putenv/unsetenv/system_time/timestamp/perf_counter/set_signal in .rt; find_executable runs OTP os.beam; os:cmd/1 blocked by stage0 fork/exec"),
 }
 

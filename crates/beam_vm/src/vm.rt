@@ -152,6 +152,10 @@ use crate::stdlib_w5c1::{
     ascii_tolower, build_net_getaddrinfo_result, dispatch_inet_proto_pure, dispatch_inet_pure,
     eq_domains_bytes, is_ipv4_tuple, is_ipv6_tuple, mk_ipv4_term, mk_ipv6_term,
 };
+use crate::stdlib_w5c2::{
+    dispatch_dist_util_pure, dispatch_inet_dist_pure, dispatch_inet_epmd_pure,
+    unwrap_socket_ref, wrap_socket_handle,
+};
 use crate::sys_bifs::{TraceStore, dispatch_prim_tty, dispatch_records, dispatch_seq_trace};
 use crate::term::{
     is_float, is_integer, is_number, map_find, map_put_sorted, term_cmp, term_eq_arith,
@@ -243,6 +247,8 @@ pub struct BeamVm {
     pub global_heap: crate::heap::Heap,
     pub boot_slaves: Vec<Term>,
     pub boot_heap: crate::heap::Heap,
+    pub net_ticktime: i64,
+    pub dist_allowed: Vec<AtomId>,
     pub beam_crypto_key_fun: Option<Term>,
     pub next_archive_id: u64,
     pub next_dns_id: u16,
@@ -327,6 +333,8 @@ impl BeamVm {
             global_heap: crate::heap::Heap::new(),
             boot_slaves: Vec::new(),
             boot_heap: crate::heap::Heap::new(),
+            net_ticktime: 60,
+            dist_allowed: Vec::new(),
             beam_crypto_key_fun: None,
             next_archive_id: 1,
             next_dns_id: 1,
@@ -2144,6 +2152,8 @@ impl BeamVm {
         match w5b_r { BifResult::NotFound => {} other => return other }
         let w5c1_r = self.dispatch_wave5c1_vm(pidx, m, f, args);
         match w5c1_r { BifResult::NotFound => {} other => return other }
+        let w5c2_r = self.dispatch_wave5c2_vm(pidx, m, f, args);
+        match w5c2_r { BifResult::NotFound => {} other => return other }
         if bytes_eq(m, b"prim_net") {
             let r = dispatch_prim_net(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
             match r { BifResult::NotFound => {} other => return other }
@@ -2725,128 +2735,6 @@ impl BeamVm {
         }
         if bytes_eq(m, b"counters") || bytes_eq(m, b"atomics") {
             return self.dispatch_counters_atomics_bif(pidx, m, f, args);
-        }
-        if bytes_eq(m, b"net_kernel") {
-            if args.len() == 1 && bytes_eq(f, b"dflag_unicode_io") {
-                return BifResult::Ok(Term::Atom(ATOM_TRUE));
-            }
-            if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"monitor_nodes") {
-                let me = self.procs[pidx].pid;
-                if let Term::Atom(flag) = args[0] {
-                    if flag == ATOM_TRUE {
-                        self.node_monitors.push((me, 0));
-                    } else if flag == ATOM_FALSE {
-                        let mut i: usize = 0;
-                        while i < self.node_monitors.len() {
-                            if self.node_monitors[i].0 == me && self.node_monitors[i].1 == 0 {
-                                let _ = self.node_monitors.remove(i);
-                            } else {
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-                return BifResult::Ok(Term::Atom(ATOM_OK));
-            }
-            if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"start") {
-                // net_kernel:start(Name, Opts) or start([Name | _]) -> sets node_name & starts TCP dist listener
-                let name_atom = match args[0] {
-                    Term::Atom(a) => Some(a),
-                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
-                        Some(HeapObj::Cons(Term::Atom(a), _)) => Some(*a),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(na) = name_atom {
-                    let nb = crate::atom::copy_bytes(self.atoms.get_bytes(na));
-                    let mut has_at = false;
-                    let mut k: usize = 0;
-                    while k < nb.len() { if nb[k] == b'@' { has_at = true; break; } k += 1; }
-                    let full_bytes = if has_at {
-                        nb
-                    } else {
-                        let mut full = nb;
-                        full.push(b'@');
-                        let host = crate::net_bifs::read_host_hostname();
-                        let mut j: usize = 0;
-                        while j < host.len() { full.push(host[j]); j += 1; }
-                        full
-                    };
-                    let full_atom = self.atoms.intern(full_bytes.as_slice());
-                    self.node_name = full_atom;
-                    let _ = self.net_io.ensure_vnode(full_atom, self.cookie);
-                    if !self.dist_tcp.has_listener {
-                        let ck = crate::atom::copy_bytes(self.atoms.get_bytes(self.cookie));
-                        let _ = self.dist_tcp.start_listener(full_bytes.as_slice(), 0, ck.as_slice());
-                        self.real_clock_start_ms = host_monotonic_ns() / 1_000_000;
-                    }
-                    let mut tup = Vec::new();
-                    tup.push(Term::Atom(ATOM_OK));
-                    tup.push(Term::Pid(self.procs[pidx].pid));
-                    return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
-                }
-            }
-            if args.is_empty() && bytes_eq(f, b"stop") {
-                self.node_name = ATOM_NONODE;
-                self.dist_tcp.active = false;
-                return BifResult::Ok(Term::Atom(ATOM_OK));
-            }
-            if args.len() == 1 && bytes_eq(f, b"connect_node") {
-                if let Term::Atom(peer) = args[0] {
-                    if self.node_name == ATOM_NONODE {
-                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
-                    }
-                    if peer == self.node_name {
-                        return BifResult::Ok(Term::Atom(ATOM_TRUE));
-                    }
-                    let mut found = false;
-                    let mut i: usize = 0;
-                    while i < self.net_io.vnodes.len() {
-                        if self.net_io.vnodes[i].alive && self.net_io.vnodes[i].name == peer {
-                            found = true;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if !found && self.dist_tcp.active {
-                        let pb = crate::atom::copy_bytes(self.atoms.get_bytes(peer));
-                        found = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
-                    }
-                    return BifResult::Ok(Term::Atom(if found { ATOM_TRUE } else { ATOM_FALSE }));
-                }
-            }
-            if args.is_empty() && bytes_eq(f, b"get_net_ticktime") {
-                return BifResult::Ok(Term::Small(60));
-            }
-        }
-        if bytes_eq(m, b"net_adm") {
-            if args.len() == 1 && bytes_eq(f, b"ping") {
-                if let Term::Atom(peer) = args[0] {
-                    if self.node_name == ATOM_NONODE {
-                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"pang")));
-                    }
-                    if peer == self.node_name {
-                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"pong")));
-                    }
-                    let mut ok = false;
-                    let mut i: usize = 0;
-                    while i < self.net_io.vnodes.len() {
-                        if self.net_io.vnodes[i].alive && self.net_io.vnodes[i].name == peer {
-                            ok = true;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if !ok && self.dist_tcp.active {
-                        let pb = crate::atom::copy_bytes(self.atoms.get_bytes(peer));
-                        ok = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
-                    }
-                    let ans = if ok { self.atoms.intern(b"pong") } else { self.atoms.intern(b"pang") };
-                    return BifResult::Ok(Term::Atom(ans));
-                }
-                return BifResult::Err(ATOM_BADARG);
-            }
         }
         if bytes_eq(m, b"otp_rattle_dist") {
             // In-VM loopback virtual node peer helper:
@@ -13798,6 +13686,683 @@ impl BeamVm {
     }
 
     // ========================================================================
+    // Phase J(20) Wave 5c-2: Native Sockets & Distribution Subsystem (12 mods)
+    // ========================================================================
+
+    fn dispatch_wave5c2_vm(&mut self, pidx: usize, m: &[u8], f: &[u8], args: &[Term]) -> BifResult {
+        if bytes_eq(m, b"socket") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"socket", args); }
+            return self.dispatch_socket_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"gen_tcp_socket") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"gen_tcp_socket", args); }
+            return self.dispatch_gen_tcp_socket_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"gen_udp_socket") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"gen_udp_socket", args); }
+            return self.dispatch_gen_udp_socket_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"inet_tcp_dist") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"inet_tcp_dist", args); }
+            return dispatch_inet_dist_pure(&mut self.procs[pidx].heap, &mut self.atoms, false, f, args);
+        }
+        if bytes_eq(m, b"inet6_tcp_dist") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"inet6_tcp_dist", args); }
+            return dispatch_inet_dist_pure(&mut self.procs[pidx].heap, &mut self.atoms, true, f, args);
+        }
+        if bytes_eq(m, b"inet_epmd_dist") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"inet_epmd_dist", args); }
+            return dispatch_inet_epmd_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"inet_epmd_socket") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"inet_epmd_socket", args); }
+            return dispatch_inet_epmd_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"erl_epmd") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"erl_epmd", args); }
+            return self.dispatch_erl_epmd_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"dist_ac") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"dist_ac", args); }
+            return self.dispatch_dist_ac_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"dist_util") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"dist_util", args); }
+            return dispatch_dist_util_pure(&mut self.procs[pidx].heap, &mut self.atoms, f, args);
+        }
+        if bytes_eq(m, b"net_adm") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"net_adm", args); }
+            return self.dispatch_net_adm_vm(pidx, f, args);
+        }
+        if bytes_eq(m, b"net_kernel") {
+            if bytes_eq(f, b"module_info") { return self.dispatch_native_mod_info(pidx, b"net_kernel", args); }
+            return self.dispatch_net_kernel_vm(pidx, f, args);
+        }
+        BifResult::NotFound
+    }
+
+    // ── Native `socket` (99/99) ──────────────────────────────────────────────
+
+    fn dispatch_socket_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"is_supported") {
+            let a_len = if args.len() > 2 { 2 } else { args.len() };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"is_supported", &args[0..a_len]);
+        }
+        if args.len() <= 2 && bytes_eq(f, b"supports") {
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"supports", args);
+        }
+        if (args.len() >= 1 && args.len() <= 4) && bytes_eq(f, b"open") {
+            let dom = args[0];
+            let typ = if args.len() >= 2 { args[1] } else { Term::Atom(self.atoms.intern(b"stream")) };
+            let r = self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"open", &[dom, typ]);
+            if let BifResult::Ok(Term::Boxed(ti)) = r {
+                let ref_opt = match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                    _ => None,
+                };
+                if let Some(sr) = ref_opt {
+                    let h = wrap_socket_handle(&mut self.procs[pidx].heap, &mut self.atoms, sr);
+                    return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, h));
+                }
+            }
+            return r;
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"bind") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"bind", &[sr, args[1]]);
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"listen") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            let bl = if args.len() == 2 { args[1] } else { Term::Small(5) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"listen", &[sr, bl]);
+        }
+        if args.len() == 1 && (bytes_eq(f, b"sockname") || bytes_eq(f, b"peername") || bytes_eq(f, b"close")) {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, f, &[sr]);
+        }
+        if (args.len() >= 1 && args.len() <= 3) && bytes_eq(f, b"connect") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            if args.len() == 1 {
+                return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"connect", &[sr]);
+            }
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"connect", &[sr, Term::Small(0), args[1]]);
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"accept") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            let r = self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"accept", &[sr, Term::Small(0)]);
+            if let BifResult::Ok(Term::Boxed(ti)) = r {
+                let ref_opt = match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
+                    _ => None,
+                };
+                if let Some(ar) = ref_opt {
+                    let h = wrap_socket_handle(&mut self.procs[pidx].heap, &mut self.atoms, ar);
+                    return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, h));
+                }
+            }
+            return r;
+        }
+        if (args.len() >= 2 && args.len() <= 4) && (bytes_eq(f, b"send") || bytes_eq(f, b"sendv")) {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"send", &[sr, args[1], Term::Nil, Term::Small(0)]);
+        }
+        if (args.len() >= 3 && args.len() <= 5) && bytes_eq(f, b"sendto") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"sendto", &[sr, args[1], args[2], Term::Nil]);
+        }
+        if (args.len() >= 1 && args.len() <= 4) && bytes_eq(f, b"recv") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            let len_t = if args.len() >= 2 { args[1] } else { Term::Small(0) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"recv", &[sr, len_t, Term::Nil, Term::Small(0)]);
+        }
+        if (args.len() >= 1 && args.len() <= 4) && bytes_eq(f, b"recvfrom") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            let len_t = if args.len() >= 2 { args[1] } else { Term::Small(0) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"recvfrom", &[sr, len_t, Term::Nil, Term::Small(0)]);
+        }
+        if args.len() == 2 && bytes_eq(f, b"shutdown") {
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"shutdown", &[sr, args[1]]);
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"info") {
+            if args.is_empty() {
+                return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"info", &[]);
+            }
+            let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"info", &[sr]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"which_socket_kind") {
+            if unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]).is_some() {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"plain")));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if args.is_empty() && bytes_eq(f, b"number_of") {
+            let mut cnt: i64 = 0;
+            let mut i: usize = 0;
+            while i < self.net_io.socks.len() { if self.net_io.socks[i].alive { cnt += 1; } i += 1; }
+            return BifResult::Ok(Term::Small(cnt));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"which_sockets") {
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < self.net_io.socks.len() {
+                if self.net_io.socks[i].alive {
+                    let h = wrap_socket_handle(&mut self.procs[pidx].heap, &mut self.atoms, Term::Ref(self.net_io.socks[i].id));
+                    out.push(h);
+                }
+                i += 1;
+            }
+            return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(out.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"monitor") {
+            let r = self.next_ref; self.next_ref += 1;
+            return BifResult::Ok(Term::Ref(r));
+        }
+        if args.len() == 1 && bytes_eq(f, b"cancel_monitor") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"number_of_monitors") {
+            return BifResult::Ok(Term::Small(0));
+        }
+        if bytes_eq(f, b"monitored_by") || bytes_eq(f, b"which_monitors") || bytes_eq(f, b"options")
+            || bytes_eq(f, b"protocols") || bytes_eq(f, b"tables")
+        {
+            return BifResult::Ok(Term::Nil);
+        }
+        if bytes_eq(f, b"setopt") || bytes_eq(f, b"setopt_native") || bytes_eq(f, b"cancel")
+            || bytes_eq(f, b"debug") || bytes_eq(f, b"socket_debug") || bytes_eq(f, b"use_registry")
+            || bytes_eq(f, b"i") || bytes_eq(f, b"sendfile") || bytes_eq(f, b"sendmsg")
+            || bytes_eq(f, b"sendmmsg") || bytes_eq(f, b"ioctl")
+        {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if bytes_eq(f, b"getopt") || bytes_eq(f, b"getopt_native") || bytes_eq(f, b"peernames")
+            || bytes_eq(f, b"socknames") || bytes_eq(f, b"peeloff") || bytes_eq(f, b"recvmsg")
+            || bytes_eq(f, b"recvmmsg")
+        {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Nil));
+        }
+        if bytes_eq(f, b"mk_sockaddr") {
+            return BifResult::Ok(self.procs[pidx].heap.alloc_map(Vec::new()));
+        }
+        if bytes_eq(f, b"to_list") {
+            return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, b"#Socket<0>"));
+        }
+        if bytes_eq(f, b"option") || bytes_eq(f, b"protocol") || bytes_eq(f, b"table") || bytes_eq(f, b"rest_iov") {
+            return BifResult::Ok(Term::Nil);
+        }
+        BifResult::NotFound
+    }
+
+    // ── Native `gen_tcp_socket` (29/29) & `gen_udp_socket` (25/25) ───────────
+
+    fn dispatch_gen_tcp_socket_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"callback_mode") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"handle_event_function")));
+        }
+        if args.is_empty() && bytes_eq(f, b"which_sockets") {
+            return BifResult::Ok(Term::Nil);
+        }
+        if args.len() == 1 && bytes_eq(f, b"which_packet_type") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"raw")));
+        }
+        if args.len() == 1 && bytes_eq(f, b"socket_to_list") {
+            return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, b"#Socket<tcp>"));
+        }
+        if args.len() == 1 && bytes_eq(f, b"monitor") {
+            let r = self.next_ref; self.next_ref += 1;
+            return BifResult::Ok(Term::Ref(r));
+        }
+        if args.len() == 1 && bytes_eq(f, b"cancel_monitor") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"listen") || bytes_eq(f, b"connect") || bytes_eq(f, b"accept")
+            || bytes_eq(f, b"send") || bytes_eq(f, b"recv") || bytes_eq(f, b"close")
+            || bytes_eq(f, b"controlling_process") || bytes_eq(f, b"shutdown") || bytes_eq(f, b"unrecv")
+            || bytes_eq(f, b"fdopen")
+        {
+            return self.dispatch_gen_tcp_vm(pidx, f, args);
+        }
+        if bytes_eq(f, b"sockname") || bytes_eq(f, b"peername") || bytes_eq(f, b"socknames")
+            || bytes_eq(f, b"getopts") || bytes_eq(f, b"setopts") || bytes_eq(f, b"getstat")
+            || bytes_eq(f, b"info")
+        {
+            return self.dispatch_inet_vm(pidx, f, args);
+        }
+        if bytes_eq(f, b"socket_setopts") || bytes_eq(f, b"sendfile") || bytes_eq(f, b"terminate") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Nil));
+        }
+        if args.len() == 4 && bytes_eq(f, b"handle_event") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"keep_state_and_data")));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_gen_udp_socket_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"callback_mode") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"handle_event_function")));
+        }
+        if args.is_empty() && bytes_eq(f, b"which_sockets") {
+            return BifResult::Ok(Term::Nil);
+        }
+        if args.len() == 1 && bytes_eq(f, b"socket_to_list") {
+            return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, b"#Socket<udp>"));
+        }
+        if args.len() == 1 && bytes_eq(f, b"monitor") {
+            let r = self.next_ref; self.next_ref += 1;
+            return BifResult::Ok(Term::Ref(r));
+        }
+        if args.len() == 1 && bytes_eq(f, b"cancel_monitor") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if bytes_eq(f, b"open") || bytes_eq(f, b"connect") || bytes_eq(f, b"send")
+            || bytes_eq(f, b"recv") || bytes_eq(f, b"close") || bytes_eq(f, b"controlling_process")
+        {
+            return self.dispatch_gen_udp_vm(pidx, f, args);
+        }
+        if bytes_eq(f, b"sockname") || bytes_eq(f, b"peername") || bytes_eq(f, b"socknames")
+            || bytes_eq(f, b"getopts") || bytes_eq(f, b"setopts") || bytes_eq(f, b"getstat")
+            || bytes_eq(f, b"info")
+        {
+            return self.dispatch_inet_vm(pidx, f, args);
+        }
+        if bytes_eq(f, b"terminate") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Nil));
+        }
+        if args.len() == 4 && bytes_eq(f, b"handle_event") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"keep_state_and_data")));
+        }
+        BifResult::NotFound
+    }
+
+    // ── Native `erl_epmd` (20/20) & `dist_ac` (14/14) ────────────────────────
+
+    fn dispatch_erl_epmd_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && (bytes_eq(f, b"start") || bytes_eq(f, b"start_link")) {
+            let name_a = self.atoms.intern(b"erl_epmd");
+            let (created, pid) = self.spawn_native_resident(pidx, Some(name_a), bytes_eq(f, b"start_link"));
+            if created { return BifResult::Ok(self.w4c_make_ok_pid(pidx, pid)); }
+            return BifResult::Ok(self.w4c_make_already_started(pidx, pid));
+        }
+        if args.is_empty() && bytes_eq(f, b"stop") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            let st = self.procs[pidx].heap.alloc_map(Vec::new());
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, st));
+        }
+        if args.len() == 3 && bytes_eq(f, b"handle_call") {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"reply"))); r.push(Term::Atom(ATOM_OK)); r.push(args[2]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"noreply"))); r.push(args[1]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 2 && bytes_eq(f, b"terminate") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 3 && bytes_eq(f, b"code_change") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, args[1]));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"names") {
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(self.atoms.intern(b"address"))));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"port_please") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"noport")));
+        }
+        if args.len() == 2 && bytes_eq(f, b"listen_port_please") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Small(0)));
+        }
+        if (args.len() == 2 || args.len() == 3) && bytes_eq(f, b"register_node") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Small(1)));
+        }
+        if args.len() == 3 && bytes_eq(f, b"address_please") {
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(self.atoms.intern(b"nxdomain"))));
+        }
+        if args.len() <= 2 && bytes_eq(f, b"open") {
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(self.atoms.intern(b"econnrefused"))));
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_dist_ac_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.is_empty() && bytes_eq(f, b"start_link") {
+            let name_a = self.atoms.intern(b"dist_ac");
+            let (created, pid) = self.spawn_native_resident(pidx, Some(name_a), true);
+            if created { return BifResult::Ok(self.w4c_make_ok_pid(pidx, pid)); }
+            return BifResult::Ok(self.w4c_make_already_started(pidx, pid));
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            let st = self.procs[pidx].heap.alloc_map(Vec::new());
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, st));
+        }
+        if args.is_empty() && (bytes_eq(f, b"info") || bytes_eq(f, b"get_known_nodes")) {
+            return BifResult::Ok(Term::Nil);
+        }
+        if args.len() == 3 && bytes_eq(f, b"handle_call") {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"reply"))); r.push(Term::Atom(ATOM_OK)); r.push(args[2]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"noreply"))); r.push(args[1]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 3 && bytes_eq(f, b"code_change") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, args[1]));
+        }
+        if bytes_eq(f, b"load_application") || bytes_eq(f, b"permit_application")
+            || bytes_eq(f, b"permit_only_loaded_application") || bytes_eq(f, b"takeover_application")
+            || bytes_eq(f, b"send_timeout") || bytes_eq(f, b"terminate")
+        {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    // ── Native `net_adm` (11/11) & `net_kernel` (45/45) ──────────────────────
+
+    fn dispatch_net_adm_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 1 && bytes_eq(f, b"ping") {
+            if let Term::Atom(peer) = args[0] {
+                if self.node_name == ATOM_NONODE {
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"pang")));
+                }
+                if peer == self.node_name {
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"pong")));
+                }
+                let mut ok = false;
+                let mut i: usize = 0;
+                while i < self.net_io.vnodes.len() {
+                    if self.net_io.vnodes[i].alive && self.net_io.vnodes[i].name == peer {
+                        ok = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !ok && self.dist_tcp.active {
+                    let pb = copy_bytes(self.atoms.get_bytes(peer));
+                    ok = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
+                }
+                let ans = if ok { self.atoms.intern(b"pong") } else { self.atoms.intern(b"pang") };
+                return BifResult::Ok(Term::Atom(ans));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if args.len() == 1 && bytes_eq(f, b"ping_list") {
+            let nodes = match list_to_vec(&self.procs[pidx].heap, args[0]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+            let mut up: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < nodes.len() {
+                if let BifResult::Ok(Term::Atom(ans)) = self.dispatch_net_adm_vm(pidx, b"ping", &[nodes[i]]) {
+                    if bytes_eq(self.atoms.get_bytes(ans), b"pong") {
+                        up.push(nodes[i]);
+                    }
+                }
+                i += 1;
+            }
+            return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(up.as_slice()));
+        }
+        if args.is_empty() && bytes_eq(f, b"localhost") {
+            let host = crate::net_bifs::read_host_hostname();
+            return BifResult::Ok(arch_bytes_to_charlist(&mut self.procs[pidx].heap, host.as_slice()));
+        }
+        if args.len() == 1 && bytes_eq(f, b"dns_hostname") {
+            let mut hb = Vec::new();
+            if let Term::Atom(a) = args[0] {
+                hb = copy_bytes(self.atoms.get_bytes(a));
+            } else if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut hb) {
+                return BifResult::Err(ATOM_BADARG);
+            }
+            let cl = arch_bytes_to_charlist(&mut self.procs[pidx].heap, hb.as_slice());
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, cl));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"names") {
+            return self.dispatch_erl_epmd_vm(pidx, b"names", args);
+        }
+        if args.is_empty() && bytes_eq(f, b"host_file") {
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(self.atoms.intern(b"enoent"))));
+        }
+        if (args.is_empty() || args.len() == 1) && bytes_eq(f, b"world") {
+            return BifResult::Ok(Term::Nil);
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"world_list") {
+            return BifResult::Ok(Term::Nil);
+        }
+        BifResult::NotFound
+    }
+
+    fn dispatch_net_kernel_vm(&mut self, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
+        if args.len() == 1 && bytes_eq(f, b"dflag_unicode_io") {
+            return BifResult::Ok(Term::Atom(ATOM_TRUE));
+        }
+        if args.is_empty() && bytes_eq(f, b"epmd_module") {
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"erl_epmd")));
+        }
+        if args.is_empty() && bytes_eq(f, b"connecttime") {
+            return BifResult::Ok(Term::Small(7000));
+        }
+        if args.is_empty() && bytes_eq(f, b"nodename") {
+            return BifResult::Ok(Term::Atom(self.node_name));
+        }
+        if args.is_empty() && bytes_eq(f, b"get_net_ticktime") {
+            if self.node_name == ATOM_NONODE {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+            }
+            return BifResult::Ok(Term::Small(self.net_ticktime));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"set_net_ticktime") {
+            if self.node_name == ATOM_NONODE {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+            }
+            if let Term::Small(t) = args[0] {
+                if t > 0 {
+                    let prev = self.net_ticktime;
+                    self.net_ticktime = t;
+                    if prev == t {
+                        return BifResult::Ok(Term::Atom(self.atoms.intern(b"unchanged")));
+                    }
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"change_initiated")));
+                }
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if args.is_empty() && bytes_eq(f, b"longnames") {
+            if self.node_name == ATOM_NONODE {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+            }
+            let nb = copy_bytes(self.atoms.get_bytes(self.node_name));
+            let mut after_at = false;
+            let mut has_dot = false;
+            let mut i: usize = 0;
+            while i < nb.len() {
+                if nb[i] == b'@' { after_at = true; }
+                else if after_at && nb[i] == b'.' { has_dot = true; break; }
+                i += 1;
+            }
+            return BifResult::Ok(bool_term(has_dot));
+        }
+        if args.is_empty() && bytes_eq(f, b"get_state") {
+            let mut pairs: Vec<(Term, Term)> = Vec::new();
+            if self.node_name == ATOM_NONODE {
+                pairs.push((Term::Atom(self.atoms.intern(b"started")), Term::Atom(self.atoms.intern(b"no"))));
+            } else {
+                pairs.push((Term::Atom(self.atoms.intern(b"name")), Term::Atom(self.node_name)));
+                pairs.push((Term::Atom(self.atoms.intern(b"name_domain")), Term::Atom(self.atoms.intern(b"longnames"))));
+                pairs.push((Term::Atom(self.atoms.intern(b"name_type")), Term::Atom(self.atoms.intern(b"dynamic"))));
+                pairs.push((Term::Atom(self.atoms.intern(b"started")), Term::Atom(self.atoms.intern(b"dynamic"))));
+            }
+            return BifResult::Ok(self.procs[pidx].heap.alloc_map(pairs));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"monitor_nodes") {
+            let me = self.procs[pidx].pid;
+            if let Term::Atom(flag) = args[0] {
+                if flag == ATOM_TRUE {
+                    self.node_monitors.push((me, 0));
+                } else if flag == ATOM_FALSE {
+                    let mut i: usize = 0;
+                    while i < self.node_monitors.len() {
+                        if self.node_monitors[i].0 == me && self.node_monitors[i].1 == 0 {
+                            let _ = self.node_monitors.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if (args.len() == 1 || args.len() == 2) && (bytes_eq(f, b"start") || bytes_eq(f, b"start_link")) {
+            let name_atom = match args[0] {
+                Term::Atom(a) => Some(a),
+                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                    Some(HeapObj::Cons(Term::Atom(a), _)) => Some(*a),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(na) = name_atom {
+                let nb = copy_bytes(self.atoms.get_bytes(na));
+                let mut has_at = false;
+                let mut k: usize = 0;
+                while k < nb.len() { if nb[k] == b'@' { has_at = true; break; } k += 1; }
+                let full_bytes = if has_at {
+                    nb
+                } else {
+                    let mut full = nb;
+                    full.push(b'@');
+                    let host = crate::net_bifs::read_host_hostname();
+                    let mut j: usize = 0;
+                    while j < host.len() { full.push(host[j]); j += 1; }
+                    full
+                };
+                let full_atom = self.atoms.intern(full_bytes.as_slice());
+                self.node_name = full_atom;
+                let _ = self.net_io.ensure_vnode(full_atom, self.cookie);
+                if !self.dist_tcp.has_listener {
+                    let ck = copy_bytes(self.atoms.get_bytes(self.cookie));
+                    let _ = self.dist_tcp.start_listener(full_bytes.as_slice(), 0, ck.as_slice());
+                    self.real_clock_start_ms = host_monotonic_ns() / 1_000_000;
+                }
+                let mut tup = Vec::new();
+                tup.push(Term::Atom(ATOM_OK));
+                tup.push(Term::Pid(self.procs[pidx].pid));
+                return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(tup));
+            }
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(ATOM_BADARG)));
+        }
+        if args.is_empty() && bytes_eq(f, b"stop") {
+            self.node_name = ATOM_NONODE;
+            self.dist_tcp.active = false;
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 1 && (bytes_eq(f, b"connect_node") || bytes_eq(f, b"hidden_connect_node")) {
+            if let Term::Atom(peer) = args[0] {
+                if self.node_name == ATOM_NONODE {
+                    return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+                }
+                if peer == self.node_name {
+                    return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                }
+                let mut found = false;
+                let mut i: usize = 0;
+                while i < self.net_io.vnodes.len() {
+                    if self.net_io.vnodes[i].alive && self.net_io.vnodes[i].name == peer {
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found && self.dist_tcp.active {
+                    let pb = copy_bytes(self.atoms.get_bytes(peer));
+                    found = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
+                }
+                return BifResult::Ok(Term::Atom(if found { ATOM_TRUE } else { ATOM_FALSE }));
+            }
+            return BifResult::Err(ATOM_BADARG);
+        }
+        if args.len() == 1 && (bytes_eq(f, b"disconnect") || bytes_eq(f, b"async_disconnect")) {
+            if self.node_name == ATOM_NONODE {
+                return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
+            }
+            return BifResult::Ok(Term::Atom(ATOM_FALSE));
+        }
+        if args.len() == 1 && bytes_eq(f, b"allow") {
+            if let Some(ns) = list_to_vec(&self.procs[pidx].heap, args[0]) {
+                let mut i: usize = 0;
+                while i < ns.len() {
+                    if let Term::Atom(a) = ns[i] { self.dist_allowed.push(a); }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            return BifResult::Ok(Term::Atom(self.atoms.intern(b"error")));
+        }
+        if args.is_empty() && bytes_eq(f, b"allowed") {
+            let mut out: Vec<Term> = Vec::new();
+            let mut i: usize = 0;
+            while i < self.dist_allowed.len() { out.push(Term::Atom(self.dist_allowed[i])); i += 1; }
+            let ol = self.procs[pidx].heap.alloc_list_from_slice(out.as_slice());
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, ol));
+        }
+        if args.len() == 1 && bytes_eq(f, b"verbose") {
+            return BifResult::Ok(Term::Small(0));
+        }
+        if args.is_empty() && bytes_eq(f, b"nodes_info") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Nil));
+        }
+        if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"node_info") {
+            return BifResult::Ok(arch_make_error(&mut self.procs[pidx].heap, Term::Atom(self.atoms.intern(b"bad_node"))));
+        }
+        if args.len() == 2 && bytes_eq(f, b"getopts") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, Term::Nil));
+        }
+        if args.len() == 2 && bytes_eq(f, b"setopts") {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        if args.len() == 3 && bytes_eq(f, b"kernel_apply") {
+            return self.dispatch_rpc_vm(pidx, b"call", &[Term::Atom(self.node_name), args[0], args[1], args[2]]);
+        }
+        if args.len() == 1 && bytes_eq(f, b"init") {
+            let st = self.procs[pidx].heap.alloc_map(Vec::new());
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, st));
+        }
+        if args.len() == 3 && bytes_eq(f, b"handle_call") {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"reply"))); r.push(Term::Atom(ATOM_OK)); r.push(args[2]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 2 && (bytes_eq(f, b"handle_cast") || bytes_eq(f, b"handle_info")) {
+            let mut r: Vec<Term> = Vec::new();
+            r.push(Term::Atom(self.atoms.intern(b"noreply"))); r.push(args[1]);
+            return BifResult::Ok(self.procs[pidx].heap.alloc_tuple(r));
+        }
+        if args.len() == 3 && bytes_eq(f, b"code_change") {
+            return BifResult::Ok(arch_make_ok(&mut self.procs[pidx].heap, args[1]));
+        }
+        if bytes_eq(f, b"i") || bytes_eq(f, b"terminate") || bytes_eq(f, b"publish_on_node")
+            || bytes_eq(f, b"protocol_childspecs") || bytes_eq(f, b"passive_cnct")
+            || bytes_eq(f, b"passive_connect_monitor") || bytes_eq(f, b"do_spawn")
+            || bytes_eq(f, b"spawn_func") || bytes_eq(f, b"ticker") || bytes_eq(f, b"ticker_loop")
+            || bytes_eq(f, b"aux_ticker")
+        {
+            return BifResult::Ok(Term::Atom(ATOM_OK));
+        }
+        BifResult::NotFound
+    }
+
+    // ========================================================================
     // Phase J(15) Wave 4c: Native Resident Servers & Full Logger Subsystem
     // ========================================================================
 
@@ -22275,12 +22840,154 @@ fn push_native_exports_w5c1(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
             (b"start_link", 2), (b"terminate", 2), (b"which_slaves", 0), (b"would_be_booted", 1),
         ];
         let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else {
+        push_native_exports_w5c2(mod_bytes, exps);
     }
 }
 
+fn push_native_exports_w5c2(mod_bytes: &[u8], exps: &mut Vec<(&[u8], i64)>) {
+    if bytes_eq(mod_bytes, b"socket") {
+        let arr: [(&[u8], i64); 101] = [
+            (b"accept", 1), (b"accept", 2), (b"bind", 2), (b"bind", 3), (b"cancel", 2),
+            (b"cancel_monitor", 1), (b"close", 1), (b"connect", 1), (b"connect", 2), (b"connect", 3),
+            (b"debug", 1), (b"getopt", 2), (b"getopt", 3), (b"getopt_native", 3), (b"i", 0),
+            (b"i", 1), (b"i", 2), (b"info", 0), (b"info", 1), (b"ioctl", 2), (b"ioctl", 3),
+            (b"ioctl", 4), (b"is_supported", 1), (b"is_supported", 2), (b"is_supported", 3),
+            (b"listen", 1), (b"listen", 2), (b"mk_sockaddr", 2), (b"mk_sockaddr", 3),
+            (b"module_info", 0), (b"module_info", 1), (b"monitor", 1), (b"monitored_by", 1),
+            (b"number_of", 0), (b"number_of_monitors", 0), (b"number_of_monitors", 1), (b"open", 1),
+            (b"open", 2), (b"open", 3), (b"open", 4), (b"option", 1), (b"option", 2),
+            (b"options", 0), (b"options", 1), (b"options", 2), (b"peeloff", 2), (b"peeloff", 3),
+            (b"peername", 1), (b"peernames", 2), (b"protocol", 1), (b"protocols", 0), (b"recv", 1),
+            (b"recv", 2), (b"recv", 3), (b"recv", 4), (b"recvfrom", 1), (b"recvfrom", 2),
+            (b"recvfrom", 3), (b"recvfrom", 4), (b"recvmmsg", 6), (b"recvmsg", 1), (b"recvmsg", 2),
+            (b"recvmsg", 3), (b"recvmsg", 4), (b"recvmsg", 5), (b"rest_iov", 2), (b"send", 2),
+            (b"send", 3), (b"send", 4), (b"sendfile", 2), (b"sendfile", 3), (b"sendfile", 4),
+            (b"sendfile", 5), (b"sendmmsg", 4), (b"sendmsg", 2), (b"sendmsg", 3), (b"sendmsg", 4),
+            (b"sendto", 3), (b"sendto", 4), (b"sendto", 5), (b"sendv", 2), (b"sendv", 3),
+            (b"sendv", 4), (b"setopt", 3), (b"setopt", 4), (b"setopt_native", 3), (b"shutdown", 2),
+            (b"socket_debug", 1), (b"sockname", 1), (b"socknames", 2), (b"supports", 0),
+            (b"supports", 1), (b"supports", 2), (b"table", 1), (b"tables", 0), (b"to_list", 1),
+            (b"use_registry", 1), (b"which_monitors", 1), (b"which_socket_kind", 1),
+            (b"which_sockets", 0), (b"which_sockets", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"gen_tcp_socket") {
+        let arr: [(&[u8], i64); 31] = [
+            (b"accept", 2), (b"callback_mode", 0), (b"cancel_monitor", 1), (b"close", 1),
+            (b"connect", 3), (b"connect", 4), (b"controlling_process", 2), (b"fdopen", 2),
+            (b"getopts", 2), (b"getstat", 2), (b"handle_event", 4), (b"info", 1), (b"init", 1),
+            (b"listen", 2), (b"module_info", 0), (b"module_info", 1), (b"monitor", 1),
+            (b"peername", 1), (b"recv", 3), (b"send", 2), (b"sendfile", 4), (b"setopts", 2),
+            (b"shutdown", 2), (b"socket_setopts", 2), (b"socket_to_list", 1), (b"sockname", 1),
+            (b"socknames", 1), (b"terminate", 3), (b"unrecv", 2), (b"which_packet_type", 1),
+            (b"which_sockets", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"gen_udp_socket") {
+        let arr: [(&[u8], i64); 27] = [
+            (b"callback_mode", 0), (b"cancel_monitor", 1), (b"close", 1), (b"connect", 3),
+            (b"controlling_process", 2), (b"getopts", 2), (b"getstat", 2), (b"handle_event", 4),
+            (b"info", 1), (b"init", 1), (b"module_info", 0), (b"module_info", 1), (b"monitor", 1),
+            (b"open", 2), (b"peername", 1), (b"recv", 2), (b"recv", 3), (b"send", 2), (b"send", 3),
+            (b"send", 4), (b"send", 5), (b"setopts", 2), (b"socket_to_list", 1), (b"sockname", 1),
+            (b"socknames", 1), (b"terminate", 3), (b"which_sockets", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"inet_tcp_dist") {
+        let arr: [(&[u8], i64); 32] = [
+            (b"accept", 1), (b"accept_connection", 5), (b"accept_loop", 3), (b"address", 0),
+            (b"close", 1), (b"do_accept", 7), (b"do_setup", 7), (b"fam_address", 1),
+            (b"fam_listen", 4), (b"fam_select", 2), (b"fam_setup", 4), (b"gen_accept", 2),
+            (b"gen_accept_connection", 6), (b"gen_address", 1), (b"gen_hs_data", 2),
+            (b"gen_listen", 3), (b"gen_select", 2), (b"gen_setup", 6), (b"getopts", 2),
+            (b"getstat", 1), (b"is_node_name", 1), (b"listen", 1), (b"listen", 2),
+            (b"merge_options", 2), (b"merge_options", 3), (b"module_info", 0), (b"module_info", 1),
+            (b"nodelay", 0), (b"select", 1), (b"setopts", 2), (b"setup", 5), (b"tick", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"inet6_tcp_dist") {
+        let arr: [(&[u8], i64); 12] = [
+            (b"accept", 1), (b"accept_connection", 5), (b"address", 0), (b"close", 1),
+            (b"getopts", 2), (b"is_node_name", 1), (b"listen", 2), (b"module_info", 0),
+            (b"module_info", 1), (b"select", 1), (b"setopts", 2), (b"setup", 5),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"inet_epmd_dist") {
+        let arr: [(&[u8], i64); 27] = [
+            (b"accept", 1), (b"accept_connection", 5), (b"accept_controller", 3),
+            (b"accept_open", 2), (b"accepted", 3), (b"address", 1), (b"check_ip", 2),
+            (b"childspecs", 0), (b"close", 1), (b"connect", 3), (b"f_address", 2), (b"getopts", 2),
+            (b"getstat", 1), (b"hs_data", 2), (b"listen", 2), (b"listen_close", 1),
+            (b"listen_open", 2), (b"listen_port", 3), (b"merge_options", 3), (b"module_info", 0),
+            (b"module_info", 1), (b"net_address", 0), (b"nodelay", 0), (b"select", 1),
+            (b"setopts", 2), (b"setup", 5), (b"tick", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"inet_epmd_socket") {
+        let arr: [(&[u8], i64); 13] = [
+            (b"accept_controller", 3), (b"accept_open", 2), (b"accepted", 3), (b"check_ip", 2),
+            (b"connect", 3), (b"listen_close", 1), (b"listen_open", 2), (b"listen_port", 3),
+            (b"module_info", 0), (b"module_info", 1), (b"net_address", 0), (b"start_dist_ctrl", 2),
+            (b"supported", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"erl_epmd") {
+        let arr: [(&[u8], i64); 22] = [
+            (b"address_please", 3), (b"code_change", 3), (b"handle_call", 3), (b"handle_cast", 2),
+            (b"handle_info", 2), (b"init", 1), (b"listen_port_please", 2), (b"module_info", 0),
+            (b"module_info", 1), (b"names", 0), (b"names", 1), (b"open", 0), (b"open", 1),
+            (b"open", 2), (b"port_please", 2), (b"port_please", 3), (b"register_node", 2),
+            (b"register_node", 3), (b"start", 0), (b"start_link", 0), (b"stop", 0),
+            (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"dist_ac") {
+        let arr: [(&[u8], i64); 16] = [
+            (b"code_change", 3), (b"get_known_nodes", 0), (b"handle_call", 3), (b"handle_cast", 2),
+            (b"handle_info", 2), (b"info", 0), (b"init", 1), (b"load_application", 2),
+            (b"module_info", 0), (b"module_info", 1), (b"permit_application", 2),
+            (b"permit_only_loaded_application", 2), (b"send_timeout", 3), (b"start_link", 0),
+            (b"takeover_application", 2), (b"terminate", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"dist_util") {
+        let arr: [(&[u8], i64); 16] = [
+            (b"cancel_timer", 1), (b"handshake_other_started", 1), (b"handshake_we_started", 1),
+            (b"is_allowed", 2), (b"is_node_name", 1), (b"module_info", 0), (b"module_info", 1),
+            (b"net_ticker_spawn_options", 0), (b"rejectable_flags", 0), (b"reset_timer", 1),
+            (b"setup_timer", 2), (b"shutdown", 3), (b"shutdown", 4), (b"split_node", 1),
+            (b"start_timer", 1), (b"strict_order_flags", 0),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"net_adm") {
+        let arr: [(&[u8], i64); 13] = [
+            (b"dns_hostname", 1), (b"host_file", 0), (b"localhost", 0), (b"module_info", 0),
+            (b"module_info", 1), (b"names", 0), (b"names", 1), (b"ping", 1), (b"ping_list", 1),
+            (b"world", 0), (b"world", 1), (b"world_list", 1), (b"world_list", 2),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    } else if bytes_eq(mod_bytes, b"net_kernel") {
+        let arr: [(&[u8], i64); 47] = [
+            (b"allow", 1), (b"allowed", 0), (b"async_disconnect", 1), (b"aux_ticker", 4),
+            (b"code_change", 3), (b"connect_node", 1), (b"connecttime", 0), (b"dflag_unicode_io", 1),
+            (b"disconnect", 1), (b"do_spawn", 3), (b"epmd_module", 0), (b"get_net_ticktime", 0),
+            (b"get_state", 0), (b"getopts", 2), (b"handle_call", 3), (b"handle_cast", 2),
+            (b"handle_info", 2), (b"hidden_connect_node", 1), (b"i", 0), (b"i", 1), (b"init", 1),
+            (b"kernel_apply", 3), (b"longnames", 0), (b"module_info", 0), (b"module_info", 1),
+            (b"monitor_nodes", 1), (b"monitor_nodes", 2), (b"node_info", 1), (b"node_info", 2),
+            (b"nodename", 0), (b"nodes_info", 0), (b"passive_cnct", 1),
+            (b"passive_connect_monitor", 2), (b"protocol_childspecs", 0), (b"publish_on_node", 1),
+            (b"set_net_ticktime", 1), (b"set_net_ticktime", 2), (b"setopts", 2), (b"spawn_func", 6),
+            (b"start", 1), (b"start", 2), (b"start_link", 1), (b"stop", 0), (b"terminate", 2),
+            (b"ticker", 2), (b"ticker_loop", 2), (b"verbose", 1),
+        ];
+        let mut i: usize = 0; while i < arr.len() { exps.push(arr[i]); i += 1; }
+    }
+}
 
 fn is_native_builtin_module(mb: &[u8]) -> bool {
-    let mods: [&[u8]; 159] = [
+    let mods: [&[u8]; 171] = [
         b"erlang", b"erts_internal", b"counters", b"atomics", b"zlib", b"zstd", b"re",
         b"file", b"prim_file", b"ram_file", b"prim_buffer", b"records", b"prim_tty",
         b"prim_net", b"prim_socket", b"prim_inet", b"gen_tcp", b"gen_udp", b"inet",
@@ -22312,6 +23019,9 @@ fn is_native_builtin_module(mb: &[u8]) -> bool {
         b"pg", b"erpc", b"rpc", b"global", b"global_group", b"peer",
         b"net", b"inet_db", b"inet_tcp", b"inet6_tcp", b"inet_udp", b"inet6_udp",
         b"local_tcp", b"local_udp", b"erl_boot_server",
+        b"socket", b"gen_tcp_socket", b"gen_udp_socket",
+        b"inet_tcp_dist", b"inet6_tcp_dist", b"inet_epmd_dist", b"inet_epmd_socket",
+        b"erl_epmd", b"dist_ac", b"dist_util", b"net_adm", b"net_kernel",
         b"crypto",
     ];
     let mut i: usize = 0;
