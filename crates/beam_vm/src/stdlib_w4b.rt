@@ -651,6 +651,24 @@ pub fn dispatch_edlin_context(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], 
             let fun_t = bytes_to_charlist(heap, &fwd[fstart..fwd.len() - 1]);
             return BifResult::Ok(make_pair(heap, Term::Atom(atoms.intern(b"function")), fun_t));
         }
+        // Check for "Mod:Fun" (cursor after module:fun prefix without '(') -> {function, Mod}
+        if !fwd.is_empty() {
+            let mut colon_pos: Option<usize> = None;
+            let mut k = fwd.len();
+            while k > 0 {
+                k -= 1;
+                if fwd[k] == b':' { colon_pos = Some(k); break; }
+                if !is_ident_byte(fwd[k]) { break; }
+            }
+            if let Some(cp) = colon_pos {
+                let mut mstart = cp;
+                while mstart > 0 && is_ident_byte(fwd[mstart - 1]) { mstart -= 1; }
+                if mstart < cp {
+                    let mod_t = bytes_to_charlist(heap, &fwd[mstart..cp]);
+                    return BifResult::Ok(make_pair(heap, Term::Atom(atoms.intern(b"function")), mod_t));
+                }
+            }
+        }
         return BifResult::Ok(make_triple(heap, Term::Atom(atoms.intern(b"term")), Term::Nil, Term::Nil));
     }
     BifResult::NotFound

@@ -263,6 +263,10 @@ impl DistTcp {
         tcp_send_all(fd, frame.as_slice()) > 0
     }
 
+    pub fn is_peer_connected(&self, peer_node: &[u8]) -> bool {
+        self.find_alive_peer(peer_node).is_some()
+    }
+
     pub fn ensure_connected(&mut self, peer_node: &[u8]) -> Option<usize> {
         if let Some(idx) = self.find_alive_peer(peer_node) {
             return Some(idx);

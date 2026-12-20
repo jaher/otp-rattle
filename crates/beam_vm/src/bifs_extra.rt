@@ -1317,6 +1317,41 @@ pub fn parse_float_bytes(bytes: &[u8]) -> Option<u64> {
     Some(if neg { f64_neg(val) } else { val })
 }
 
+fn collect_bitstring_list(heap: &Heap, term: Term, bw: &mut crate::bs::BitWriter) -> bool {
+    let mut cur = term;
+    loop {
+        match cur {
+            Term::Nil => return true,
+            Term::Small(b) if b >= 0 && b <= 255 => {
+                bw.push_byte(b as u8);
+                return true;
+            }
+            Term::Boxed(idx) => match heap.get(idx) {
+                Some(HeapObj::Binary(bin)) => {
+                    return bw.push_binary_slice(bin, bin.bit_len);
+                }
+                Some(HeapObj::Cons(hd, tl)) => {
+                    let h = *hd;
+                    let t = *tl;
+                    match h {
+                        Term::Small(b) if b >= 0 && b <= 255 => {
+                            bw.push_byte(b as u8);
+                        }
+                        _ => {
+                            if !collect_bitstring_list(heap, h, bw) {
+                                return false;
+                            }
+                        }
+                    }
+                    cur = t;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
 pub fn dispatch_erlang_extra_bif(
     heap: &mut Heap,
     atoms: &mut AtomTable,
@@ -1552,9 +1587,9 @@ pub fn dispatch_erlang_extra_bif(
         return BifResult::Ok(heap.alloc_cons(b, Term::Nil));
     }
     if args.len() == 1 && bytes_eq(f, b"list_to_bitstring") {
-        let mut buf = Vec::new();
-        if !collect_iolist(heap, args[0], &mut buf) { return BifResult::Err(ATOM_BADARG); }
-        return BifResult::Ok(heap.alloc_binary(buf));
+        let mut bw = crate::bs::BitWriter::new();
+        if !collect_bitstring_list(heap, args[0], &mut bw) { return BifResult::Err(ATOM_BADARG); }
+        return BifResult::Ok(bw.finish(heap));
     }
     if args.len() == 1 && bytes_eq(f, b"bitstring_to_list") {
         let bytes = match extract_binary_bytes(heap, args[0]) { Some(b) => b, None => return BifResult::Err(ATOM_BADARG) };

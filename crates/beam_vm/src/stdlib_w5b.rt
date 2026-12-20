@@ -309,53 +309,23 @@ fn keysort_terms_exact(heap: &Heap, atoms: &AtomTable, pos1: usize, items: &mut 
 }
 
 fn build_make_zeros(heap: &mut Heap, n: i64) -> Term {
+    // Exact OTP 29.2 `dets_utils:make_zeros/1`:
+    //   0 -> []
+    //   1 -> [0, []]
+    //   odd N -> [0 | make_zeros(N - 1)]
+    //   even N -> Z = make_zeros(N div 2), [Z | Z]
     if n <= 0 {
         return Term::Nil;
     }
-    let mut acc = Term::Nil;
-    let mut k: i64 = 1;
-    while k < n {
-        let z = Term::Small(0);
-        let pair = heap.alloc_cons(z, heap.alloc_cons(acc, Term::Nil));
-        acc = heap.alloc_cons(pair, acc);
-        k += 1;
-    }
-    // Wait: OTP dets_utils:make_zeros(N):
-    // make_zeros(0) -> []; make_zeros(1) -> [0]; ...
-    // For N=4: [[[0,[]],0,[]],[0,[]],0,[]]
-    // i.e. f(0) = [], f(1) = [0], wait: f(1) = [0 | []]? Let's match exact OTP recurrence:
-    // N=1: [0] -> no, for N=4 it ends with ,0,[]!
-    // Look at [[[0,[]],0,[]],[0,[]],0,[]]:
-    // k=1: [0, []] (2 elems) -> nope, tail is [0, []] which is length 2: 0 :: [] :: []
-    // Let's trace: Z0 = []; Z1 = [0 | Z0] = [0]; Z2 = [Z1, 0, []] ...
-    // Actually:
-    //   step(0) = []
-    //   step(1) = [0 | []]  ? No, [0, []] = cons(0, cons([], nil))
-    //   Look: A = [0, []]
-    //         B = [A, 0, []] = [A | A]
-    //         C = [B, A, 0, []] = [B | B]!!
-    // YES!! Look at that:
-    //   L(1) = []
-    //   L(2) = [0 | []] -> wait no: L(2) = [0, []] = cons(0, cons([], []))
-    //   L(3) = [[0, []], 0, []] = cons(L(2), L(2))
-    //   L(4) = [[[0, []], 0, []], [0, []], 0, []] = cons(L(3), L(3))!!
-    // Let's verify:
-    //   n == 1 -> [0]? Wait, n == 4 has 3 conses on [0, []]? No:
-    //   L2 = [0, []] -> cons(0, cons([], Nil))
-    //   L3 = cons(L2, L2) = [[0, []], 0, []]
-    //   L4 = cons(L3, L3) = [[[0, []], 0, []], [0, []], 0, []]!!
-    // Exact!
-    let _ = acc;
     if n == 1 {
-        return Term::Nil;
+        return heap.alloc_cons(Term::Small(0), heap.alloc_cons(Term::Nil, Term::Nil));
     }
-    let mut cur = heap.alloc_cons(Term::Small(0), heap.alloc_cons(Term::Nil, Term::Nil));
-    let mut step: i64 = 2;
-    while step < n {
-        cur = heap.alloc_cons(cur, cur);
-        step += 1;
+    if (n % 2) == 1 {
+        let rest = build_make_zeros(heap, n - 1);
+        return heap.alloc_cons(Term::Small(0), rest);
     }
-    cur
+    let half = build_make_zeros(heap, n / 2);
+    heap.alloc_cons(half, half)
 }
 
 pub fn dispatch_dets_utils_pure(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &[Term]) -> BifResult {

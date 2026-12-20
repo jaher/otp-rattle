@@ -297,7 +297,131 @@ class ErlGen:
     {{Sel, Res, Downs}}.
 """
 
-    def gen_module(self, mod_name: str) -> str:
+    def gen_deep_records_and_guards_fn(self, fname):
+        k1 = self.rng.randint(-50, 50)
+        k2 = self.rng.randint(1, 40)
+        k3 = self.rng.randint(-30, 30)
+        return f"""
+{fname}_guard(R, M, B, L) when is_record(R, outer_rec, 5), is_map_key(k, M), map_get(k, M) > 0, byte_size(B) >= 2 ->
+    {{g1, element(#outer_rec.id, R), map_get(k, M), binary_part(B, 0, 2), hd(L), length(L)}};
+{fname}_guard(R, M, B, L) when (tuple_size(R) =:= 5 andalso is_integer(element(2, R), -1000, 1000)) orelse (map_size(M) =:= 0) ->
+    {{g2, abs(element(2, R)), min(byte_size(B), bit_size(B)), max(length(L), 1), tl(L)}};
+{fname}_guard(_R, _M, _B, _L) ->
+    g3.
+
+{fname}(X) ->
+    R0 = #outer_rec{{id = X + {k1}, sub = #inner_rec{{x = {k2}, y = X * 2}}}},
+    R1 = R0#outer_rec{{sub = (R0#outer_rec.sub)#inner_rec{{x = (R0#outer_rec.sub)#inner_rec.x + {k3}}}, vals = [X, {k2}]}},
+    #outer_rec{{id = Id, sub = #inner_rec{{x = SX, y = SY}}, vals = Vs}} = R1,
+    M0 = #{{k => abs(X) + 1, {{comp, X}} => SX, <<1, 2>> => SY, 0.0 => pos_z, -0.0 => neg_z}},
+    M1 = M0#{{k := maps:get(k, M0) + 10, extra => Id}},
+    #{{{{comp, X}} := GotComp, 0.0 := GotPZ, -0.0 := GotNZ}} = M1,
+    G1 = {fname}_guard(R1, M1, <<10, 20, 30>>, [1, 2, 3]),
+    G2 = {fname}_guard(R1, #{{}}, <<5>>, [7, 8]),
+    G3 = {fname}_guard(not_a_rec, #{{other => 1}}, <<>>, []),
+    %% Numeric guard BIFs: trunc, round, floor, ceil, xor, not
+    FVal = (X + 0.75) / 2.0,
+    NF = {{trunc(FVal), round(FVal), floor(FVal), ceil(FVal), (true xor false), (not false)}},
+    {{Id, SX, SY, Vs, GotComp, GotPZ, GotNZ, map_size(M1), G1, G2, G3, NF}}.
+"""
+
+    def gen_deep_try_after_receive_fn(self, fname):
+        n = self.rng.randint(2, 6)
+        return f"""
+{fname}(X) ->
+    put(px_log, []),
+    Log = fun(Tag) -> put(px_log, [Tag | get(px_log)]) end,
+    %% 1. try ... of ... catch ... after (normal path)
+    T1 = try (X + {n}) of
+        V when V > 0 -> {{of_pos, V}};
+        V -> {{of_nonpos, V}}
+    catch _:_ -> unreachable
+    after Log(after_normal) end,
+    %% 2. try ... of ... catch ... after (caught throw)
+    T2 = try
+        erlang:throw({{thr, X}})
+    of _ -> unreachable
+    catch throw:{{thr, Tv}} -> {{got_thr, Tv}}
+    after Log(after_throw) end,
+    %% 3. nested try with outer catch seeing inner after-effect!
+    T3 = try
+        try
+            1 div 0
+        catch throw:_ -> wrong_class
+        after Log(after_inner_reraise) end
+    catch error:badarith:St -> {{outer_caught, is_list(St) andalso length(St) > 0}}
+    after Log(after_outer) end,
+    %% 4. receive ... after 0 and short timeout + selective match
+    Self = self(),
+    R0 = receive never_sent_px_atom -> bad after 0 -> immediate_timeout end,
+    Self ! {{px_m, 2, second}},
+    Self ! {{px_m, 1, first}},
+    M1 = receive {{px_m, 1, A}} -> A after 50 -> tmo1 end,
+    M2 = receive {{px_m, 2, B}} -> B after 50 -> tmo2 end,
+    R3 = receive never_sent_px_atom -> bad after 3 -> short_timeout end,
+    AfterOrder = lists:reverse(get(px_log)),
+    erase(px_log),
+    {{T1, T2, T3, R0, M1, M2, R3, AfterOrder}}.
+"""
+
+    def gen_deep_funs_bc_bifs_fn(self, fname):
+        base_n = self.rng.randint(5, 25)
+        b_list = [self.rng.randint(0, 255) for _ in range(6)]
+        big_v = (1 << 75) + self.rng.randint(1, 999999)
+        return f"""
+{fname}_add(A, B) -> A * 3 + B.
+
+{fname}(X) ->
+    %% Local fun F/A, external fun M:F/A, apply/2, apply/3, multi-clause guarded named_fun
+    FLoc = fun {fname}_add/2,
+    FExt = fun lists:foldl/3,
+    A1 = apply(FLoc, [X, {base_n}]),
+    A2 = apply(lists, sum, [[1, 2, 3, X]]),
+    A3 = FExt(fun(E, Acc) -> FLoc(E, Acc) end, 0, [1, 2, 3, 4]),
+    %% Closure capturing int + map + record + bitstring
+    CapMap = #{{a => X}},
+    CapRec = #inner_rec{{x = X, y = {base_n}}},
+    CapBin = <<X:8, {base_n}:8>>,
+    Clo = fun(D) ->
+        maps:get(a, CapMap) + CapRec#inner_rec.x + CapRec#inner_rec.y + byte_size(CapBin) + D
+    end,
+    %% Multi-clause guarded recursive named_fun (Collatz-like bounded step count)
+    Steps = fun Go(N, Acc) when N =< 1 -> Acc;
+                Go(N, Acc) when N rem 2 =:= 0 -> Go(N div 2, Acc + 1);
+                Go(N, Acc) -> Go(3 * N + 1, Acc + 1)
+            end,
+    %% Binary comprehensions with non-byte-aligned bitstring generators & filters
+    SrcBin = <<{",".join(str(b) for b in b_list)}>>,
+    BC1 = << <<((Hi bxor Lo) band 15):4, (Lo band 3):2>> || <<Hi:4, Lo:4>> <= SrcBin, Hi >= Lo >>,
+    BC2 = << <<(V band 7):3>> || V <- [1, 2, 3, 4, 5, 6, 7, 8], V rem 2 =:= 1 >>,
+    %% Float bitstring little/big round-trip
+    FVal = -12.375,
+    <<FBits:64/float-little>> = <<FVal:64/float-little>>,
+    %% BIF edge cases: radix conversions on BigInts, crc32, adler32, phash2, ETF round-trip, iolist, binary/lists
+    BStr16 = integer_to_list({big_v}, 16),
+    BStrNeg36 = integer_to_list(-{big_v}, 36),
+    BBack16 = list_to_integer(BStr16, 16),
+    BBack36 = list_to_integer(BStrNeg36, 36),
+    Crc = erlang:crc32(SrcBin),
+    Adl = erlang:adler32(SrcBin),
+    Ph = erlang:phash2({{X, SrcBin, CapMap}}, 65536),
+    PhOk = is_integer(Ph) andalso Ph >= 0 andalso Ph < 65536 andalso (Ph =:= erlang:phash2({{X, SrcBin, CapMap}}, 65536)),
+    EtfTerm = {{big, -{big_v}, #{{k => <<1:5, 2:3>>, f => -0.0}}, [1 | tail]}},
+    EtfRt = (binary_to_term(term_to_binary(EtfTerm)) =:= EtfTerm),
+    IoSz = iolist_size([<<"ab">>, [99, <<100, 101>>], []]),
+    IoBin = iolist_to_binary([<<"ab">>, [99, <<100, 101>>], []]),
+    Lcp = binary:longest_common_prefix([<<"prefix_one">>, <<"prefix_two">>, <<"prefix_three">>]),
+    Lcs = binary:longest_common_suffix([<<"a_end">>, <<"bb_end">>, <<"ccc_end">>]),
+    {{MfL, MfA}} = lists:mapfoldl(fun(E, S) -> {{E * 2, S + E}} end, 0, [1, 2, 3, 4]),
+    KList = [{{2, b}}, {{1, a}}, {{2, dup}}, {{3, c}}],
+    KS = lists:ukeysort(1, KList),
+    KR = lists:keyreplace(2, 1, KS, {{2, replaced}}),
+    {{A1, A2, A3, Clo(7), Steps(abs(X) + 7, 0), bit_size(BC1), BC1, bit_size(BC2), BC2,
+      FBits =:= FVal, BBack16 =:= {big_v}, BBack36 =:= -{big_v}, BStrNeg36,
+      Crc, Adl, PhOk, EtfRt, IoSz, IoBin, Lcp, Lcs, MfL, MfA, KR}}.
+"""
+
+    def gen_module(self, mod_name: str, deep: bool = False) -> str:
         env = ["A", "B", "C"]
         expr1 = self.rand_int_expr(env, 0)
         expr2 = self.rand_int_expr(env, 0)
@@ -308,10 +432,28 @@ class ErlGen:
         dyn_w = self.rng.choice([8, 12, 16])
         ctrl_x = self.rng.choice([-3, 0, 4])
         seed_v = self.rng.randint(1, 50)
+        extra_recs = ""
+        extra_fns = ""
+        extra_calls = ""
+        if deep:
+            extra_recs = (
+                "-record(inner_rec, {x = 1, y = ok}).\n"
+                "-record(outer_rec, {id = 0, sub = #inner_rec{}, tag = init, vals = []}).\n"
+            )
+            extra_fns = (
+                self.gen_deep_records_and_guards_fn("deep_rec_fn")
+                + self.gen_deep_try_after_receive_fn("deep_try_fn")
+                + self.gen_deep_funs_bc_bifs_fn("deep_fun_fn")
+            )
+            extra_calls = (
+                f",\n     deep_rec_fn({ctrl_x}),\n"
+                f"     deep_try_fn({ctrl_x}),\n"
+                f"     deep_fun_fn({seed_v})"
+            )
         return f"""-module({mod_name}).
 -export([run/0]).
 -record(fuzz_rec, {{a = 0, b = 1, c = []}}).
-
+{extra_recs}
 arith(A, B, C) ->
     X1 = {expr1},
     X2 = {expr2},
@@ -323,7 +465,7 @@ arith(A, B, C) ->
 {self.gen_closures_maps_records_fn("clos_fn")}
 {self.gen_ordering_and_float_fn("ord_fn")}
 {self.gen_concurrency_gc_fn("conc_fn")}
-
+{extra_fns}
 run() ->
     {{arith({a0}, {b0}, {c0}),
      bits_fn({dyn_w}),
@@ -331,7 +473,7 @@ run() ->
      ctrl_fn({ctrl_x}),
      clos_fn({seed_v}),
      ord_fn(),
-     conc_fn({seed_v})}}.
+     conc_fn({seed_v}){extra_calls}}}.
 """
 
 
@@ -429,6 +571,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--count", type=int, default=25)
+    ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
     ap.add_argument("--keep-failures", default="/tmp/phase_w_fuzz_failures")
     args = ap.parse_args()
 
@@ -440,7 +583,7 @@ def main():
         for idx in range(args.count):
             mod_name = f"fuzz_mod_{args.seed}_{idx}"
             sub_rng = random.Random(rng.randint(0, 2**63 - 1))
-            src = ErlGen(sub_rng).gen_module(mod_name)
+            src = ErlGen(sub_rng).gen_module(mod_name, deep=(args.mode == "deep"))
             ok, msg = run_2x2(mod_name, src, work_dir)
             if ok:
                 passed += 1

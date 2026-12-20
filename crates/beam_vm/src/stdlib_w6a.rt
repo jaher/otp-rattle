@@ -2188,6 +2188,75 @@ pub fn pp_expr_bytes(heap: &Heap, atoms: &AtomTable, ast: Term, out: &mut Vec<u8
         w6_push_bytes(out, b">>");
         return;
     }
+    if es.len() == 3 && w6_is_atom(atoms, es[0], b"fun") {
+        if let Some(inner) = w6_tuple(heap, es[2]) {
+            if inner.len() == 2 && w6_is_atom(atoms, inner[0], b"clauses") {
+                w6_push_bytes(out, b"fun");
+                let clauses = w6_list(heap, inner[1]);
+                let mut ci: usize = 0;
+                while ci < clauses.len() {
+                    if ci > 0 { w6_push_bytes(out, b"; "); }
+                    out.push(b'(');
+                    if let Some(ces) = w6_tuple(heap, clauses[ci]) {
+                        if ces.len() == 5 {
+                            let pats = w6_list(heap, ces[2]);
+                            let mut pi: usize = 0;
+                            while pi < pats.len() {
+                                if pi > 0 { w6_push_bytes(out, b", "); }
+                                pp_expr_bytes(heap, atoms, pats[pi], out);
+                                pi += 1;
+                            }
+                            out.push(b')');
+                            let gs = w6_list(heap, ces[3]);
+                            if !gs.is_empty() {
+                                w6_push_bytes(out, b" when ");
+                                let mut gi: usize = 0;
+                                while gi < gs.len() {
+                                    if gi > 0 { w6_push_bytes(out, b"; "); }
+                                    let ands = w6_list(heap, gs[gi]);
+                                    let mut ai: usize = 0;
+                                    while ai < ands.len() {
+                                        if ai > 0 { w6_push_bytes(out, b", "); }
+                                        pp_expr_bytes(heap, atoms, ands[ai], out);
+                                        ai += 1;
+                                    }
+                                    gi += 1;
+                                }
+                            }
+                            w6_push_bytes(out, b" -> ");
+                            let body = w6_list(heap, ces[4]);
+                            let mut bi: usize = 0;
+                            while bi < body.len() {
+                                if bi > 0 { w6_push_bytes(out, b", "); }
+                                pp_expr_bytes(heap, atoms, body[bi], out);
+                                bi += 1;
+                            }
+                        }
+                    }
+                    ci += 1;
+                }
+                w6_push_bytes(out, b" end");
+                return;
+            }
+            if inner.len() == 3 && w6_is_atom(atoms, inner[0], b"function") {
+                w6_push_bytes(out, b"fun ");
+                if let Term::Atom(fa) = inner[1] { w6_push_bytes(out, atoms.get_bytes(fa)); }
+                out.push(b'/');
+                if let Term::Small(ar) = inner[2] { w6_push_i64(out, ar); }
+                return;
+            }
+            if inner.len() == 4 && w6_is_atom(atoms, inner[0], b"function") {
+                w6_push_bytes(out, b"fun ");
+                pp_expr_bytes(heap, atoms, inner[1], out);
+                out.push(b':');
+                pp_expr_bytes(heap, atoms, inner[2], out);
+                out.push(b'/');
+                pp_expr_bytes(heap, atoms, inner[3], out);
+                return;
+            }
+        }
+        return;
+    }
     if es.len() == 3 && w6_is_atom(atoms, es[0], b"map") {
         w6_push_bytes(out, b"#{");
         let fs = w6_list(heap, es[2]);
@@ -2291,6 +2360,9 @@ pub fn dispatch_erl_pp(heap: &mut Heap, atoms: &mut AtomTable, f: &[u8], args: &
     if bytes_eq(f, b"guard") && (args.len() == 1 || args.len() == 2) {
         let gs = w6_list(heap, args[0]);
         let mut out: Vec<u8> = Vec::new();
+        if !gs.is_empty() {
+            w6_push_bytes(&mut out, b"when ");
+        }
         let mut gi: usize = 0;
         while gi < gs.len() {
             if gi > 0 { w6_push_bytes(&mut out, b"; "); }

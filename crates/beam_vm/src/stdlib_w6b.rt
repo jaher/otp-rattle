@@ -399,6 +399,10 @@ fn eval_bits_build(
                 };
                 // Check type specifiers
                 let mut is_bin = false;
+                let mut is_utf8 = false;
+                let mut is_utf16 = false;
+                let mut is_utf32 = false;
+                let mut is_float = false;
                 let mut is_little = false;
                 let mut unit: usize = 1;
                 if !e6_is_atom(vm, fe[4], b"default") {
@@ -407,7 +411,11 @@ fn eval_bits_build(
                     while ti < tspecs.len() {
                         if e6_is_atom(vm, tspecs[ti], b"binary") || e6_is_atom(vm, tspecs[ti], b"bytes") { is_bin = true; unit = 8; }
                         else if e6_is_atom(vm, tspecs[ti], b"bitstring") || e6_is_atom(vm, tspecs[ti], b"bits") { is_bin = true; unit = 1; }
-                        else if e6_is_atom(vm, tspecs[ti], b"little") { is_little = true; }
+                        else if e6_is_atom(vm, tspecs[ti], b"utf8") { is_utf8 = true; }
+                        else if e6_is_atom(vm, tspecs[ti], b"utf16") { is_utf16 = true; }
+                        else if e6_is_atom(vm, tspecs[ti], b"utf32") { is_utf32 = true; }
+                        else if e6_is_atom(vm, tspecs[ti], b"float") { is_float = true; }
+                        else if e6_is_atom(vm, tspecs[ti], b"little") || e6_is_atom(vm, tspecs[ti], b"native") { is_little = true; }
                         else if let Some(ue) = e6_tuple(vm, pidx, tspecs[ti]) {
                             if ue.len() == 2 && e6_is_atom(vm, ue[0], b"unit") {
                                 if let Term::Small(u) = ue[1] { if u > 0 { unit = u as usize; } }
@@ -432,6 +440,28 @@ fn eval_bits_build(
                     let _ = collect_iolist(&vm.procs[pidx].heap, val, &mut sbs);
                     let mut si: usize = 0;
                     while si < sbs.len() { bw.push_byte(sbs[si]); si += 1; }
+                } else if is_utf8 {
+                    let cp = match val { Term::Small(n) if n >= 0 => n as u32, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+                    if !bw.push_utf8(cp) { return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))); }
+                } else if is_utf16 {
+                    let cp = match val { Term::Small(n) if n >= 0 && n <= 0x10FFFF => n as u32, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+                    if cp < 0x10000 {
+                        bw.push_int(cp as u64, 16, is_little);
+                    } else {
+                        let adj = cp - 0x10000;
+                        bw.push_int((0xD800 + (adj >> 10)) as u64, 16, is_little);
+                        bw.push_int((0xDC00 + (adj & 0x3FF)) as u64, 16, is_little);
+                    }
+                } else if is_utf32 {
+                    let cp = match val { Term::Small(n) if n >= 0 && n <= 0x10FFFF => n as u32, _ => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))) };
+                    bw.push_int(cp as u64, 32, is_little);
+                } else if is_float {
+                    let bits = match crate::term::term_to_f64_bits(&vm.procs[pidx].heap, val) {
+                        Some(b) => b,
+                        None => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
+                    };
+                    let nbits = match sz_opt { Some(n) => n, None => 64 };
+                    bw.push_int(bits, nbits, is_little);
                 } else if is_bin {
                     let mut bbs: Vec<u8> = Vec::new();
                     let _ = collect_iolist(&vm.procs[pidx].heap, val, &mut bbs);
@@ -942,7 +972,8 @@ fn epp_parse_source_forms(vm: &mut BeamVm, pidx: usize, path_bs: &[u8], src: &[u
     fattr.push(f_pair);
     forms.push(vm.procs[pidx].heap.alloc_tuple(fattr));
 
-    let (all_toks, end_line) = match scan_erlang_tokens(&mut vm.procs[pidx].heap, &mut vm.atoms, src, 1) {
+    let pre = crate::compiler::preprocess_source(src, &[], &[]);
+    let (all_toks, end_line) = match scan_erlang_tokens(&mut vm.procs[pidx].heap, &mut vm.atoms, pre.as_slice(), 1) {
         Ok(v) => v,
         Err(_) => (Vec::new(), 1),
     };

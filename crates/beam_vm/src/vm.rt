@@ -3951,6 +3951,20 @@ impl BeamVm {
             if bytes_eq(f, b"time_offset") {
                 return BifResult::Ok(Term::Small(0));
             }
+            if bytes_eq(f, b"garbage_collect") {
+                let target_pid = match args[0] {
+                    Term::Pid(p) => p,
+                    _ => return BifResult::Err(ATOM_BADARG),
+                };
+                if let Some(ti) = self.find_proc_idx(target_pid) {
+                    let alive = match self.procs[ti].status { ProcStatus::Exited => false, _ => true };
+                    if alive {
+                        self.procs[ti].run_gc();
+                        return BifResult::Ok(Term::Atom(ATOM_TRUE));
+                    }
+                }
+                return BifResult::Ok(Term::Atom(ATOM_FALSE));
+            }
             if bytes_eq(f, b"disconnect_node") {
                 if self.node_name == ATOM_NONODE {
                     return BifResult::Ok(Term::Atom(self.atoms.intern(b"ignored")));
@@ -14606,7 +14620,25 @@ impl BeamVm {
         }
         if (args.len() == 1 || args.len() == 2) && bytes_eq(f, b"accept") {
             let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
+            let nowait = args.len() == 2 && match args[1] {
+                Term::Atom(a) => bytes_eq(self.atoms.get_bytes(a), b"nowait"),
+                _ => false,
+            };
             let r = self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"accept", &[sr, Term::Small(0)]);
+            let is_eagain = match r {
+                BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"error") => {
+                        arch_term_is_atom_name(&self.atoms, es[1], b"eagain")
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if is_eagain && !nowait {
+                // Cooperative scheduler yield without advancing PC so peer process can connect!
+                self.procs[pidx].reductions = 0;
+                return BifResult::Err(u32::MAX);
+            }
             if let BifResult::Ok(Term::Boxed(ti)) = r {
                 let ref_opt = match self.procs[pidx].heap.get(ti) {
                     Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"ok") => Some(es[1]),
@@ -14630,7 +14662,26 @@ impl BeamVm {
         if (args.len() >= 1 && args.len() <= 4) && bytes_eq(f, b"recv") {
             let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
             let len_t = if args.len() >= 2 { args[1] } else { Term::Small(0) };
-            return self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"recv", &[sr, len_t, Term::Nil, Term::Small(0)]);
+            let nowait = args.len() >= 3 && match args[args.len() - 1] {
+                Term::Atom(a) => bytes_eq(self.atoms.get_bytes(a), b"nowait"),
+                _ => false,
+            };
+            let r = self.net_io.dispatch_prim_socket(&mut self.procs[pidx].heap, &mut self.atoms, b"recv", &[sr, len_t, Term::Nil, Term::Small(0)]);
+            let is_eagain = match r {
+                BifResult::Ok(Term::Boxed(ti)) => match self.procs[pidx].heap.get(ti) {
+                    Some(HeapObj::Tuple(es)) if es.len() == 2 && arch_term_is_atom_name(&self.atoms, es[0], b"error") => {
+                        arch_term_is_atom_name(&self.atoms, es[1], b"eagain")
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if is_eagain && !nowait {
+                // Cooperative scheduler yield without advancing PC so peer process can send!
+                self.procs[pidx].reductions = 0;
+                return BifResult::Err(u32::MAX);
+            }
+            return r;
         }
         if (args.len() >= 1 && args.len() <= 4) && bytes_eq(f, b"recvfrom") {
             let sr = match unwrap_socket_ref(&self.procs[pidx].heap, &self.atoms, args[0]) { Some(r) => r, None => return BifResult::Err(ATOM_BADARG) };
@@ -14910,7 +14961,11 @@ impl BeamVm {
                 }
                 if !ok && self.dist_tcp.active {
                     let pb = copy_bytes(self.atoms.get_bytes(peer));
+                    let was_connected = self.dist_tcp.is_peer_connected(pb.as_slice());
                     ok = self.dist_tcp.ensure_connected(pb.as_slice()).is_some();
+                    if ok && !was_connected {
+                        self.notify_node_up(peer);
+                    }
                 }
                 let ans = if ok { self.atoms.intern(b"pong") } else { self.atoms.intern(b"pang") };
                 return BifResult::Ok(Term::Atom(ans));

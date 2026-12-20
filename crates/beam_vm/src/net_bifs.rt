@@ -603,6 +603,19 @@ impl NetIo {
             let si = match self.find_sock(args[0]) { Some(i) => i, None => return BifResult::Ok(err_tuple(heap, atoms, b"closed")) };
             let req = match args[1] { Term::Small(n) if n > 0 => n as usize, _ => 0 };
             if self.socks[si].rx_buf.is_empty() {
+                let pid = self.socks[si].peer_id;
+                let mut peer_alive = false;
+                let mut pk: usize = 0;
+                while pk < self.socks.len() {
+                    if self.socks[pk].alive && self.socks[pk].id == pid {
+                        peer_alive = true;
+                        break;
+                    }
+                    pk += 1;
+                }
+                if peer_alive {
+                    return BifResult::Ok(err_tuple(heap, atoms, b"eagain"));
+                }
                 return BifResult::Ok(err_tuple(heap, atoms, b"closed"));
             }
             let take = if req == 0 || req >= self.socks[si].rx_buf.len() { self.socks[si].rx_buf.len() } else { req };

@@ -503,7 +503,7 @@ pub fn dispatch_erlang_data_bif(
         }
         if bytes_eq(name, b"list_to_integer") {
             let bs = match list_to_bytes(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
-            return parse_int_radix(bs.as_slice(), 10);
+            return parse_int_radix(heap, bs.as_slice(), 10);
         }
         if bytes_eq(name, b"binary_to_list") {
             let mut out = Vec::new();
@@ -676,15 +676,25 @@ fn dispatch_erlang_data_bif2(
         if !collect_iolist(heap, a, &mut raw) { return BifResult::Err(ATOM_BADARG); }
         return BifResult::Ok(Term::Atom(atoms.intern(raw.as_slice())));
     }
-    if bytes_eq(name, b"integer_to_list") {
+    if bytes_eq(name, b"integer_to_list") || bytes_eq(name, b"integer_to_binary") {
         let base = match b { Term::Small(r) if r >= 2 && r <= 36 => r as u64, _ => return BifResult::Err(ATOM_BADARG) };
-        let n = match a { Term::Small(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
-        return BifResult::Ok(heap.alloc_string(format_int_radix(n, base).as_slice()));
+        let bs = match a {
+            Term::Small(v) => format_int_radix(v, base),
+            Term::Boxed(_) => match crate::bigint::term_to_bigint(heap, a) {
+                Some(bi) => format_bigint_radix(&bi, base),
+                None => return BifResult::Err(ATOM_BADARG),
+            },
+            _ => return BifResult::Err(ATOM_BADARG),
+        };
+        if bytes_eq(name, b"integer_to_binary") {
+            return BifResult::Ok(heap.alloc_binary(bs));
+        }
+        return BifResult::Ok(heap.alloc_string(bs.as_slice()));
     }
     if bytes_eq(name, b"list_to_integer") {
         let base = match b { Term::Small(r) if r >= 2 && r <= 36 => r as i64, _ => return BifResult::Err(ATOM_BADARG) };
         let bs = match list_to_bytes(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
-        return parse_int_radix(bs.as_slice(), base);
+        return parse_int_radix(heap, bs.as_slice(), base);
     }
     if bytes_eq(name, b"split_binary") {
         let pos = match b { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
@@ -824,14 +834,19 @@ pub fn dispatch_binary_bif(heap: &mut Heap, name: &[u8], args: &[Term]) -> BifRe
     BifResult::NotFound
 }
 
-fn parse_int_radix(bs: &[u8], base: i64) -> BifResult {
+fn parse_int_radix(heap: &mut Heap, bs: &[u8], base: i64) -> BifResult {
     if bs.is_empty() { return BifResult::Err(ATOM_BADARG); }
     let mut pos: usize = 0;
     let mut neg = false;
     if bs[0] == b'-' { neg = true; pos = 1; }
     else if bs[0] == b'+' { pos = 1; }
     if pos >= bs.len() { return BifResult::Err(ATOM_BADARG); }
+    // Fast path for small integers (< 2^56) + seamless BigInt promotion for arbitrary width!
     let mut acc: i64 = 0;
+    let mut big_opt: Option<crate::heap::BigIntObj> = None;
+    let mut base_limbs: Vec<u32> = Vec::new();
+    base_limbs.push(base as u32);
+    let base_bi = crate::heap::BigIntObj { neg: false, limbs: base_limbs };
     while pos < bs.len() {
         let c = bs[pos];
         let d: i64 = if c >= b'0' && c <= b'9' {
@@ -844,10 +859,74 @@ fn parse_int_radix(bs: &[u8], base: i64) -> BifResult {
             return BifResult::Err(ATOM_BADARG);
         };
         if d >= base { return BifResult::Err(ATOM_BADARG); }
-        acc = acc * base + d;
+        if let Some(cur) = big_opt {
+            let mut d_limbs: Vec<u32> = Vec::new();
+            if d > 0 { d_limbs.push(d as u32); }
+            let d_bi = crate::heap::BigIntObj { neg: false, limbs: d_limbs };
+            let prod = crate::bigint::bigint_mul(&cur, &base_bi);
+            big_opt = Some(crate::bigint::bigint_add(&prod, &d_bi));
+        } else if acc > (i64::MAX - d) / base {
+            let mut a_limbs: Vec<u32> = Vec::new();
+            let lo = (acc as u64 & 0xFFFF_FFFF) as u32;
+            let hi = ((acc as u64) >> 32) as u32;
+            if hi != 0 {
+                a_limbs.push(lo);
+                a_limbs.push(hi);
+            } else if lo != 0 {
+                a_limbs.push(lo);
+            }
+            let cur = crate::heap::BigIntObj { neg: false, limbs: a_limbs };
+            let mut d_limbs: Vec<u32> = Vec::new();
+            if d > 0 { d_limbs.push(d as u32); }
+            let d_bi = crate::heap::BigIntObj { neg: false, limbs: d_limbs };
+            let prod = crate::bigint::bigint_mul(&cur, &base_bi);
+            big_opt = Some(crate::bigint::bigint_add(&prod, &d_bi));
+        } else {
+            acc = acc * base + d;
+        }
         pos += 1;
     }
+    if let Some(mut bi) = big_opt {
+        bi.neg = neg && !bi.limbs.is_empty();
+        return BifResult::Ok(crate::term::bigint_to_term(heap, bi));
+    }
     BifResult::Ok(Term::Small(if neg { -acc } else { acc }))
+}
+
+fn format_bigint_radix(bi: &crate::heap::BigIntObj, base: u64) -> Vec<u8> {
+    if bi.limbs.is_empty() {
+        let mut v = Vec::new();
+        v.push(b'0');
+        return v;
+    }
+    let mut cur = crate::bigint::bigint_abs(bi);
+    let mut b_limbs: Vec<u32> = Vec::new();
+    b_limbs.push(base as u32);
+    let div_bi = crate::heap::BigIntObj { neg: false, limbs: b_limbs };
+    let mut rev: Vec<u8> = Vec::new();
+    while !cur.limbs.is_empty() {
+        match crate::bigint::bigint_div_rem(&cur, &div_bi) {
+            Some((q, r)) => {
+                let d = if r.limbs.is_empty() { 0u8 } else { (r.limbs[0] & 0xFF) as u8 };
+                rev.push(if d < 10 { b'0' + d } else { b'A' + (d - 10) });
+                cur = q;
+            }
+            None => break,
+        }
+    }
+    if rev.is_empty() {
+        rev.push(b'0');
+    }
+    let mut out = Vec::new();
+    if bi.neg {
+        out.push(b'-');
+    }
+    let mut i = rev.len();
+    while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    out
 }
 
 fn format_int_radix(n: i64, base: u64) -> Vec<u8> {

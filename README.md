@@ -85,7 +85,7 @@ EXTRA_PA="$PWD/waraft/ebin" ./scripts/diff_beam.sh phase_i_wa_raft i_ets_wa_raft
 ./scripts/diff_rattle_native.sh phase_j_wave4a_native test_inet_res test_erts_debug test_erl_debugger test_code test_code_server test_wrap_log_reader test_logger_config test_logger_formatter test_logger_simple_h test_logger_sup
 ./scripts/diff_rattle_native.sh phase_j_wave4b_native test_sups_and_kernel test_logger_handlers test_shell_docs_markdown test_edlin_helpers test_inet_and_global test_raw_file_io
 
-# Phases L-W: Live kernel SCTP, deep regression, 4-corner parity & live post-start/relay/real-.so lifecycle, pure-Rattle compiler (24/24 unmodified waraft .erl -> 3-VM cluster + 202/202 [100.0%] unmodified OTP 29.2 stdlib+kernel .erl self-host + closed-loop execution), & Phase W adversarial 2x2 compiler+VM fuzzing + native/GC/ETS/2-VM TCP dist FIFO ordering stress!
+# Phases L-X: Live kernel SCTP, deep regression, 4-corner parity & live post-start/relay/real-.so lifecycle, pure-Rattle compiler (24/24 unmodified waraft .erl -> 3-VM cluster + 202/202 [100.0%] unmodified OTP 29.2 stdlib+kernel .erl self-host + closed-loop execution), & Phases W-X adversarial 2x2 compiler+VM fuzzing (75 modules / 300 runs) + CT least-probed FULL suites + 48-worker ETS/GC/sched + 2-VM FIFO & 3-VM TCP partition/reconnect/kill-9 stress!
 ./scripts/test_phase_l_deep.sh
 ./scripts/diff_rattle_native.sh phase_m_deep_regression test_collections_deep test_text_encoding_deep test_compression_crypto_deep test_storage_file_io_deep test_behaviours_concurrency_deep test_networking_and_compiler_deep
 ./scripts/test_phase_n_otp_app_compile.sh
@@ -97,6 +97,7 @@ EXTRA_PA="$PWD/waraft/ebin" ./scripts/diff_beam.sh phase_i_wa_raft i_ets_wa_raft
 ./scripts/test_phase_u_full_202_selfhost.sh
 ./scripts/test_phase_v_deep_corners_and_selfhost_loop.sh
 ./scripts/test_phase_w_adversarial.sh
+./scripts/test_phase_x_adversarial.sh
 
 # Regenerate the 202-module OTP 29.2 ledger and the Every-Corner Rattle Rewrite Ledger
 python3 scripts/gen_module_sweep.py

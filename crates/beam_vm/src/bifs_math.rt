@@ -363,6 +363,39 @@ pub fn dispatch_erlang_guard_bif(
             let ar = match b { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
             return BifResult::Ok(bool_term(is_fun_arity(heap, a, ar)));
         }
+        if bytes_eq(name, b"is_record") {
+            let tag_a = match b { Term::Atom(ta) => ta, _ => return BifResult::Err(ATOM_BADARG) };
+            let ok = match a {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if !es.is_empty() => match es[0] {
+                        Term::Atom(ea) => ea == tag_a,
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            };
+            return BifResult::Ok(bool_term(ok));
+        }
+    }
+    if args.len() == 3 && bytes_eq(name, b"is_record") {
+        let tag_a = match args[1] { Term::Atom(ta) => ta, _ => return BifResult::Err(ATOM_BADARG) };
+        let sz = match args[2] { Term::Small(n) if n >= 0 => n as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let ok = if sz == 0 {
+            false
+        } else {
+            match args[0] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(es)) if es.len() == sz => match es[0] {
+                        Term::Atom(ea) => ea == tag_a,
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            }
+        };
+        return BifResult::Ok(bool_term(ok));
     }
     if args.len() == 3 && bytes_eq(name, b"is_integer") {
         let val = args[0];

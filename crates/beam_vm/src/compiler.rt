@@ -57,16 +57,28 @@ struct FuncGen {
     next_y: usize,
     max_y: usize,
     in_try: usize,
+    try_base_y: usize,
+    try_depth_cap: usize,
 }
 
 impl FuncGen {
-    fn new(arity: usize) -> FuncGen {
+    fn new(arity: usize, max_try: usize) -> FuncGen {
         FuncGen {
             code: Vec::new(),
             vars: Vec::new(),
-            next_y: arity,
-            max_y: arity,
+            next_y: arity + max_try,
+            max_y: arity + max_try,
             in_try: 0,
+            try_base_y: arity,
+            try_depth_cap: max_try,
+        }
+    }
+
+    fn alloc_try_y(&mut self) -> usize {
+        if self.in_try < self.try_depth_cap {
+            self.try_base_y + (self.try_depth_cap - 1 - self.in_try)
+        } else {
+            self.alloc_y()
         }
     }
 
@@ -1227,7 +1239,7 @@ fn preprocess_source_with_macros(
     out
 }
 
-fn preprocess_source(src: &[u8], inc_dirs: &[Vec<u8>], init_defs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub fn preprocess_source(src: &[u8], inc_dirs: &[Vec<u8>], init_defs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
     let mut macros: Vec<MacroDef> = Vec::new();
     let mut i: usize = 0;
     while i < init_defs.len() {
@@ -3117,7 +3129,7 @@ fn compile_expr(
     }
     // Legacy `catch E`
     if es.len() == 3 && c_is_atom(atoms, es[0], b"catch") {
-        let yc = fg.alloc_y();
+        let yc = fg.alloc_try_y();
         let l_end = bb.alloc_label();
         let mut ca = Vec::new();
         ca.push(EmitArg::Y(yc));
@@ -3135,7 +3147,7 @@ fn compile_expr(
     }
     // `try Body of OfClauses catch CatchClauses after AfterBody end`
     if es.len() == 6 && c_is_atom(atoms, es[0], b"try") {
-        let yc = fg.alloc_y();
+        let yc = fg.alloc_try_y();
         let yres = fg.alloc_y();
         let l_catch = bb.alloc_label();
         let l_done = bb.alloc_label();
@@ -3196,6 +3208,9 @@ fn compile_expr(
             }
             while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
             fg.next_y = saved_y;
+            if !after_body.is_empty() {
+                compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body.as_slice(), false)?;
+            }
             let mut tce = Vec::new();
             tce.push(EmitArg::Y(yres));
             fg.push(107, tce); // try_case_end
@@ -3261,6 +3276,10 @@ fn compile_expr(
         }
         while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
         fg.next_y = catch_saved_y;
+        // Run `after` block on unhandled exception before re-raising!
+        if !after_body.is_empty() {
+            compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body.as_slice(), false)?;
+        }
         // Unhandled exception: re-raise with `raise y(yrawstk), y(yrsn)` (op 108)
         let mut ra = Vec::new();
         ra.push(EmitArg::Y(yrawstk));
@@ -3592,7 +3611,7 @@ fn compile_expr(
             }
         }
     }
-    // Binary comprehension `<< Elem || Qual1, ... >>` -> `erlang:iolist_to_binary([Elem || Qual1, ...])`!
+    // Binary comprehension `<< Elem || Qual1, ... >>` -> `erlang:list_to_bitstring([Elem || Qual1, ...])`!
     if es.len() == 4 && c_is_atom(atoms, es[0], b"bc") {
         let quals = match list_to_vec(heap, es[3]) { Some(v) => v, None => Vec::new() };
         let list_expr = desugar_lc(heap, atoms, es[2], quals.as_slice(), 0);
@@ -3600,7 +3619,7 @@ fn compile_expr(
         rem_v.push(Term::Atom(atoms.intern(b"remote")));
         rem_v.push(Term::Small(1));
         rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"erlang"))));
-        rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"iolist_to_binary"))));
+        rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"list_to_bitstring"))));
         let rem = heap.alloc_tuple(rem_v);
         let mut call_v = Vec::new();
         call_v.push(Term::Atom(atoms.intern(b"call")));
@@ -4127,6 +4146,36 @@ fn desugar_lc(heap: &mut Heap, atoms: &mut AtomTable, body: Term, quals: &[Term]
 
 // ── Function Compilation & Finalization ─────────────────────────────────────
 
+fn max_try_depth_term(heap: &Heap, atoms: &AtomTable, t: Term) -> usize {
+    if let Some(es) = c_tuple(heap, t) {
+        if es.is_empty() { return 0; }
+        if c_is_atom(atoms, es[0], b"fun") || c_is_atom(atoms, es[0], b"named_fun") {
+            return 0;
+        }
+        let is_try_or_catch = (es.len() == 6 && c_is_atom(atoms, es[0], b"try"))
+            || (es.len() == 3 && c_is_atom(atoms, es[0], b"catch"));
+        let mut best: usize = 0;
+        let mut i: usize = 1;
+        while i < es.len() {
+            let d = max_try_depth_term(heap, atoms, es[i]);
+            if d > best { best = d; }
+            i += 1;
+        }
+        return if is_try_or_catch { best + 1 } else { best };
+    }
+    if let Some(items) = list_to_vec(heap, t) {
+        let mut best: usize = 0;
+        let mut i: usize = 0;
+        while i < items.len() {
+            let d = max_try_depth_term(heap, atoms, items[i]);
+            if d > best { best = d; }
+            i += 1;
+        }
+        return best;
+    }
+    0
+}
+
 fn emit_compiled_function(
     bb: &mut BeamBuilder,
     heap: &mut Heap,
@@ -4142,7 +4191,14 @@ fn emit_compiled_function(
     self_bind: Option<(AtomId, u32)>,
 ) -> Result<(), Vec<u8>> {
     let total_arity = user_arity + free_vars.len();
-    let mut fg = FuncGen::new(total_arity);
+    let mut max_try: usize = 0;
+    let mut ti_d: usize = 0;
+    while ti_d < clauses.len() {
+        let d = max_try_depth_term(heap, atoms, clauses[ti_d]);
+        if d > max_try { max_try = d; }
+        ti_d += 1;
+    }
+    let mut fg = FuncGen::new(total_arity, max_try);
     // Bind captured free vars to `y(user_arity .. total_arity-1)`
     let mut fi: usize = 0;
     while fi < free_vars.len() {
