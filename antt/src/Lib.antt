@@ -13,3 +13,4 @@ pub mod BeamTerm
 pub mod BeamHeap
 pub mod BeamSched
 pub mod BeamDist
+pub mod BeamCompiler

@@ -7,7 +7,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 ## Summary Counts
 
 ### A. VM Core Corners (16 / 16 in Rattle `.rt` + AnTT `.antt`)
-- **16 / 16** core BEAM VM subsystems are written in Rattle (`.rt`) with formal invariants proved in AnTT (`312 / 312` decls, `6,346` slow-kernel items, `0` holes/axioms). Only host Linux syscalls at the bottom (`std::fs`, `std::os::linux`, `std::io`, `std::env`) sit below Rattle.
+- **16 / 16** core BEAM VM subsystems are written in Rattle (`.rt`) with formal invariants proved in AnTT (**15 modules, 343 / 343 decls, 6,437 slow-kernel items, 0 holes/axioms** — including `BeamCompiler.antt` and split-visibility `EtsSplitState` in `BeamDist.antt`). Only vetted host Linux syscalls (`Theorem.antt` 7/7 admitted) sit below Rattle.
 
 ### B. BIF Families, Drivers/Ports, & NIF-Equivalents (16 / 16 Complete in Rattle `.rt`)
 - **16 / 16** complete in pure Rattle `.rt` (above the verified `std::os::linux` host syscall boundary enabled via `patches/rattle-stage0-syscalls.patch` with `Theorem.antt` 100% admitted) — **0 / 16 partial**! Includes pure-Rattle symmetric + asymmetric + AEAD `crypto` (MD5, SHA-1/224/256/384/512, HMAC, PBKDF2-HMAC, AES-128/192/256 ECB/CBC/CTR/GCM, ChaCha20-Poly1305 AEAD, BigInt `mod_pow`, X25519, Ed25519, RSA PKCS#1 v1.5, Jacobian `secp256r1`/`secp256k1` ECDH+ECDSA) and real host Linux IPv4 + IPv6 (`AF_INET6`) TCP, UDP, and live Linux kernel **SCTP (`IPPROTO_SCTP = 132`)** sockets with `{active, true | false | once | N}` delivery (`pump_active_sockets`) + multi-VM TCP distribution.
@@ -75,7 +75,7 @@ Zero-silent-exception inventory of **every** component in the system, distinguis
 |---|---|---|---|
 | `patches/rattle-stage0-syscalls.patch` | **BUILD PATCH** | AnTT diff | Exposes 55+ already-verified `RattleLinux.SystemCalls` (BSD sockets, `poll`, `ioctl`, `mkdir`/`rmdir`/`getcwd`/`chdir`/`chmod`/`symlink`/`readlink`, `clock_gettime`/`nanosleep`/`getrandom`/`getpid`) in `rattle/rattle/reference/src/Encoding/Lang.antt` (checked by `antt check`, 0 holes) |
 | `scripts/build_beam.sh` | **BUILD DRIVER** | Bash | Auto-applies `patches/rattle-stage0-syscalls.patch` and invokes native `antt` + `stage0.sh --unproved` to compile `crates/beam_vm` -> `build/beam_vm.x86_64` |
-| `scripts/test_multivm_waraft.sh` | **TEST HARNESS GLUE** | Bash + OTP `erl` | Launches 2-VM TCP dist test + 3 separate `beam_vm.x86_64` OS processes running unmodified `WhatsApp/waraft` with real `kill -9` and compares `=:=` against 3-VM real OTP 29.2 |
+| `scripts/test_multivm_waraft.sh` | **TEST HARNESS GLUE** | Bash + OTP `erl` | Launches 2-VM TCP dist test + 3 separate `beam_vm.x86_64` OS processes running unmodified `WhatsApp/waraft` with **ZERO OTP `stdlib`/`kernel` `.beam`** and real `kill -9`, comparing `=:=` against 3-VM real OTP 29.2 |
 | `scripts/compile_stage0.sh` | **BUILD DRIVER** | Bash | Invokes `stage0.sh` for baseline `crates/otp_{tests,example}` |
 | `scripts/check_antt.sh` | **PROOF DRIVER** | Bash | Cold-cache `antt check` + slow-kernel `antt-core` verification of all 14 `.antt` modules |
 | `scripts/diff_beam.sh` | **TEST HARNESS GLUE** | Bash + OTP `erl` | Differential `=:=` comparison harness (Rattle VM vs real OTP 29.2) |

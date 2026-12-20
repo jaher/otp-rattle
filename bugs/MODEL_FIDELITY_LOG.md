@@ -57,4 +57,43 @@
 
 ---
 
-*Summary: 0 upstream OTP 29.2 bugs claimed to date; 3 model-fidelity cross-checks executed against live Erlang/OTP 29.2.*
+## Audit Entry 004 — Strengthened ETS Split `(visible, mem_allocated)` Visibility vs Fixation Refcount (`BeamDist.antt` ↔ `erts/emulator/beam/erl_db.c`)
+
+- **Date**: 2026-12-20
+- **AnTT Model**: `antt/src/BeamDist.antt` (`EtsSplitState`: `ets_split_delete_hides_immediately`, `ets_split_delete_keeps_mem_while_fixed`, `ets_split_last_unfix_frees`, `ets_split_deleted_blocks_new_fix`)
+- **OTP C Source**: `erts/emulator/beam/erl_db.c` (`db_fixtable_hash`, `ets_delete_1`, `free_fixations`)
+- **Concretized Reproducer (run on Erlang/OTP 29.2)**:
+  ```erlang
+  T = ets:new(audit4, [set]),
+  ets:insert(T, [{a, 1}, {b, 2}]),
+  true = ets:safe_fixtable(T, true),
+  Before = is_tuple(ets:info(T, safe_fixed)),
+  true = ets:delete(T),
+  AfterInfo = ets:info(T, size),
+  RefixAfterDel = try ets:safe_fixtable(T, true) catch error:badarg -> badarg end,
+  {Before, AfterInfo, RefixAfterDel}.
+  ```
+- **Observed OTP 29.2 Result**: `{true, undefined, badarg}`.
+- **Classification**: **CONFIRMED MATCH (Resolves Audit Entry 001 Caveat)**.
+  - Splitting `EtsSplitState` into `(visible, mem_allocated, fix_refcount)` closes the missed-bug gap noted in Audit Entry 001: AnTT now proves BOTH that `ets:delete/1` revokes external visibility immediately (`ets:info/2 -> undefined`, subsequent `safe_fixtable -> badarg`) AND that internal table memory remains allocated until `fix_refcount == 0`.
+
+---
+
+## Audit Entry 005 — BEAM Compiler Signed Bit-Segment Polarity & Stack-Frame Tail-Call Depth (`BeamCompiler.antt` + `compiler.rt` ↔ `erts/emulator/beam/beam_emu.c`, `beam_load.c`)
+
+- **Date**: 2026-12-20
+- **AnTT Model & Compiler**: `antt/src/BeamCompiler.antt` (`compact_tag_roundtrip`, `compact_val_roundtrip`, `frame_alloc_dealloc_balance`, `tail_call_iter_constant`, `align4_divides_4`, `closure_arity_roundtrip`) + `crates/beam_vm/src/compiler.rt`
+- **OTP C Source**: `erts/emulator/beam/beam_emu.c` (`is_ge`, `call_last`), `beam_load.c`, `beam_validator.erl`
+- **Concretized Reproducer (run on Erlang/OTP 29.2 & cross-compiled via `beam_vm -compile`)**:
+  ```erlang
+  <<A:16/signed-big, B:16/signed-big, C:16/signed-big, D:16/signed-big>> =
+      <<16#8000:16/big, 16#FFFF:16/big, 16#0000:16/big, 16#7FFF:16/big>>,
+  {A, B, C, D}.
+  ```
+- **Observed OTP 29.2 Result**: `{-32768, -1, 0, 32767}` (and `scripts/test_phase_n_otp_app_compile.sh` cross-validated Rattle-compiled `Delta = -42` & `300` through OTP 29.2 `beam_validator` + JIT `=:=`).
+- **Classification**: **CONFIRMED MATCH (Model-guided codegen check)**.
+  - Checking BEAM branch polarity during Phase N caught a potential `is_lt(39)` vs `is_ge(40)` polarity inversion in `compiler.rt` before emission: BEAM test instructions jump to `Fail` when the predicate is *false*, so signed sign-extension uses `is_ge(l_keep, y_iv, 1 << (bits - 1))`.
+
+---
+
+*Summary: 0 upstream OTP 29.2 bugs claimed to date; 5 model-fidelity cross-checks executed against live Erlang/OTP 29.2 (kept strictly local in `bugs/`).*

@@ -41,13 +41,13 @@ ERL_LIBS="$TMP_RUN" erlc -o "$TEST_EBIN" "$ROOT/beam_tests/phase_j_multivm_waraf
 export OTP_RATTLE_EPMD_DIR="$TMP_RUN/epmd"
 mkdir -p "$OTP_RATTLE_EPMD_DIR"
 
-echo "=== [1/3] 2-VM Rattle BEAM TCP Distribution Test ==="
-"$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$OTP_STDLIB" -pa "$OTP_KERNEL" \
+echo "=== [1/3] 2-VM Rattle BEAM TCP Distribution Test (ZERO OTP stdlib/kernel .beam) ==="
+"$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" \
   -name srv@127.0.0.1 -setcookie dist_secret \
   -eval phase_j_host_dist dist_server > "$TMP_RUN/dist_srv.out" 2>&1 &
 SRV_PID=$!
 
-CLIENT_OUT=$("$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$OTP_STDLIB" -pa "$OTP_KERNEL" \
+CLIENT_OUT=$("$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" \
   -name cli@127.0.0.1 -setcookie dist_secret \
   -eval phase_j_host_dist dist_client)
 wait "$SRV_PID" || true
@@ -68,18 +68,18 @@ if [[ "$MATCH_DIST" != "true" ]]; then
 fi
 echo "  PASS: 2-VM Rattle TCP distribution (=:=)"
 
-echo "=== [2/3] 3-VM Rattle BEAM Unmodified WhatsApp/waraft Cluster (with real kill -9) ==="
+echo "=== [2/3] 3-VM Rattle BEAM Unmodified WhatsApp/waraft Cluster (ZERO OTP .beam, real kill -9) ==="
 export WARAFT_CLUSTER_DIR="$TMP_RUN/rattle_cluster"
 export WARAFT_KILL_FILE="$TMP_RUN/rattle_kill.pid"
 mkdir -p "$WARAFT_CLUSTER_DIR"
 rm -f "$OTP_RATTLE_EPMD_DIR"/*
 
-"$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$WARAFT_EBIN" -pa "$OTP_STDLIB" -pa "$OTP_KERNEL" \
+"$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$WARAFT_EBIN" \
   -name n2@127.0.0.1 -setcookie waraft_secret \
   -eval phase_j_multivm_waraft node_worker > "$TMP_RUN/n2.out" 2>&1 &
 N2_PID=$!
 
-"$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$WARAFT_EBIN" -pa "$OTP_STDLIB" -pa "$OTP_KERNEL" \
+"$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$WARAFT_EBIN" \
   -name n3@127.0.0.1 -setcookie waraft_secret \
   -eval phase_j_multivm_waraft node_worker > "$TMP_RUN/n3.out" 2>&1 &
 N3_PID=$!
@@ -98,7 +98,7 @@ N3_PID=$!
 ) &
 KILLER_PID=$!
 
-RATTLE_CLUSTER_OUT=$("$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$WARAFT_EBIN" -pa "$OTP_STDLIB" -pa "$OTP_KERNEL" \
+RATTLE_CLUSTER_OUT=$("$QEMU" "$BEAM_VM" -pa "$TEST_EBIN" -pa "$WARAFT_EBIN" \
   -name n1@127.0.0.1 -setcookie waraft_secret \
   -eval phase_j_multivm_waraft cluster_driver 2>&1) || RATTLE_RC=$?
 RATTLE_RC="${RATTLE_RC:-0}"

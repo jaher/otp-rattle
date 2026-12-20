@@ -117,3 +117,55 @@ gc_relocate_small_invariant _ _ = refl
 pub gc_relocate_atom_invariant : (p : ℕ) → (np : ℕ)
     → gc_relocate_word tag_atom p np ≡ encode_word tag_atom p
 gc_relocate_atom_invariant _ _ = refl
+
+-- ---------------------------------------------------------------------------
+-- 4. Strengthened ETS split visibility vs memory lifetime (resolves Audit 001:
+--    `ets:delete/1` revokes external visibility immediately while deferring
+--    physical `DbTable` deallocation until `fix_refcount == 0`).
+-- ---------------------------------------------------------------------------
+
+pub data EtsSplitState : Type 0 where
+  ets_split : Bool → Bool → ℕ → EtsSplitState -- (visible, mem_allocated, fix_refcount)
+
+abbrev pub ets_split_fix_inc : EtsSplitState → EtsSplitState
+ets_split_fix_inc (ets_split true true n) = ets_split true true (suc n)
+ets_split_fix_inc s = s
+
+abbrev pub ets_split_delete : EtsSplitState → EtsSplitState
+ets_split_delete (ets_split _ false _) = ets_split false false zero
+ets_split_delete (ets_split _ true zero) = ets_split false false zero
+ets_split_delete (ets_split _ true (suc n)) = ets_split false true (suc n)
+
+abbrev pub ets_split_fix_dec : EtsSplitState → EtsSplitState
+ets_split_fix_dec (ets_split v m zero) = ets_split v m zero
+ets_split_fix_dec (ets_split false true (suc zero)) = ets_split false false zero
+ets_split_fix_dec (ets_split v m (suc n)) = ets_split v m n
+
+abbrev pub ets_split_visible : EtsSplitState → Bool
+ets_split_visible (ets_split v _ _) = v
+
+abbrev pub ets_split_allocated : EtsSplitState → Bool
+ets_split_allocated (ets_split _ m _) = m
+
+-- Theorem 8: `ets:delete/1` immediately hides the table from external lookups (`ets:info/2 -> undefined`),
+-- even when `fix_refcount > 0` (matching live OTP 29.2 `erl_db.c` Audit Entry 001).
+pub ets_split_delete_hides_immediately : (n : ℕ)
+    → ets_split_visible (ets_split_delete (ets_split true true (suc n))) ≡ false
+ets_split_delete_hides_immediately _ = refl
+
+-- Theorem 9: Physical memory stays allocated while `fix_refcount > 0` (no UAF on active scans).
+pub ets_split_delete_keeps_mem_while_fixed : (n : ℕ)
+    → ets_split_allocated (ets_split_delete (ets_split true true (suc n))) ≡ true
+ets_split_delete_keeps_mem_while_fixed _ = refl
+
+-- Theorem 10: Unfixing the last reference on a hidden deleted table frees its physical memory.
+pub ets_split_last_unfix_frees
+    : ets_split_allocated (ets_split_fix_dec (ets_split_delete (ets_split_fix_inc (ets_split true true zero))))
+      ≡ false
+ets_split_last_unfix_frees = refl
+
+-- Theorem 11: Once hidden by `ets:delete/1`, no new fixation can re-acquire the table.
+pub ets_split_deleted_blocks_new_fix : (n : ℕ)
+    → ets_split_fix_inc (ets_split_delete (ets_split true true (suc n)))
+      ≡ ets_split false true (suc n)
+ets_split_deleted_blocks_new_fix _ = refl
