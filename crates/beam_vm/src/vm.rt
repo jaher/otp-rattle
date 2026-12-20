@@ -37,7 +37,8 @@ use crate::bs::slice_binary_bits;
 use crate::code_server::CodeServer;
 use crate::compiler::{dispatch_compiler_vm, push_native_exports_compiler};
 use crate::stdlib_final::{
-    DdllStore, HeartState, SctpStore, dispatch_final_vm, push_native_exports_final,
+    DdllStore, HeartState, SctpStore, ddll_on_process_exit, dispatch_final_vm,
+    push_native_exports_final,
 };
 use crate::crypto_asym::dispatch_crypto_asym;
 use crate::crypto_hash::{
@@ -1452,6 +1453,8 @@ impl BeamVm {
         self.ets.reclaim_owner(pid);
         // Clean up Wave 5b native `pg` memberships and `global` name registrations for exited `pid`.
         self.w5b_cleanup_exited_pid(pid);
+        // Release dynamic `erl_ddll` driver references held by `pid` (auto-unload + notify monitors).
+        ddll_on_process_exit(self, pid);
 
         // Fire all monitors watching `pid` once and remove them.
         let mut mi: usize = 0;
@@ -3097,6 +3100,32 @@ impl BeamVm {
                 if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut cmd_b) {
                     return BifResult::Err(ATOM_BADARG);
                 }
+                if args.len() == 2 {
+                    let opts_ok = match args[1] {
+                        Term::Boxed(mi) => match self.procs[pidx].heap.get(mi) {
+                            Some(HeapObj::Map(pairs)) => {
+                                let mut ok = true;
+                                let mut pi: usize = 0;
+                                while pi < pairs.len() {
+                                    if arch_term_is_atom_name(&self.atoms, pairs[pi].0, b"max_size") {
+                                        let v_ok = match pairs[pi].1 {
+                                            Term::Small(n) if n >= 0 => true,
+                                            t => arch_term_is_atom_name(&self.atoms, t, b"infinity"),
+                                        };
+                                        if !v_ok { ok = false; break; }
+                                    }
+                                    pi += 1;
+                                }
+                                ok
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !opts_ok {
+                        return BifResult::Err(ATOM_BADARG);
+                    }
+                }
                 // `os:cmd/1,2` requires Linux fork(57)/execve(59)/wait4(61), which are
                 // formally excluded by Rattle's single-process backend soundness theorem
                 // (`rattle/bootstrap/proof/src/Theorem.antt`, `Calls.antt:556-559`).
@@ -3146,7 +3175,9 @@ impl BeamVm {
                 }
                 let path_b = if args.len() == 2 {
                     let mut pb = Vec::new();
-                    let _ = crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[1], &mut pb);
+                    if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[1], &mut pb) {
+                        return BifResult::Err(ATOM_BADARG);
+                    }
                     pb
                 } else {
                     match std::env::var_bytes(b"PATH") {
@@ -3232,6 +3263,16 @@ impl BeamVm {
                 {
                     return BifResult::Err(ATOM_BADARG);
                 }
+                let mut ki: usize = 0;
+                while ki < key.len() {
+                    if key[ki] == b'=' || key[ki] == 0 { return BifResult::Err(ATOM_BADARG); }
+                    ki += 1;
+                }
+                let mut vi: usize = 0;
+                while vi < val.len() {
+                    if val[vi] == 0 { return BifResult::Err(ATOM_BADARG); }
+                    vi += 1;
+                }
                 let mut found = false;
                 let mut i: usize = 0;
                 while i < self.env_overlay.len() {
@@ -3251,6 +3292,11 @@ impl BeamVm {
                 let mut key = Vec::new();
                 if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut key) {
                     return BifResult::Err(ATOM_BADARG);
+                }
+                let mut ki: usize = 0;
+                while ki < key.len() {
+                    if key[ki] == b'=' || key[ki] == 0 { return BifResult::Err(ATOM_BADARG); }
+                    ki += 1;
                 }
                 let mut found = false;
                 let mut i: usize = 0;
@@ -3290,45 +3336,57 @@ impl BeamVm {
             }
             if args.len() == 1 && (bytes_eq(f, b"get_env_var") || bytes_eq(f, b"getenv")) {
                 let mut key = Vec::new();
-                if crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut key) {
-                    let mut i: usize = 0;
-                    while i < self.env_overlay.len() {
-                        if bytes_eq(self.env_overlay[i].0.as_slice(), key.as_slice()) {
-                            return match &self.env_overlay[i].1 {
-                                Some(v) => {
-                                    let cp = crate::atom::copy_bytes(v.as_slice());
-                                    BifResult::Ok(self.procs[pidx].heap.alloc_string(cp.as_slice()))
-                                }
-                                None => BifResult::Ok(Term::Atom(ATOM_FALSE)),
-                            };
-                        }
-                        i += 1;
+                if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut key) {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                let mut ki: usize = 0;
+                while ki < key.len() {
+                    if key[ki] == b'=' || key[ki] == 0 { return BifResult::Err(ATOM_BADARG); }
+                    ki += 1;
+                }
+                let mut i: usize = 0;
+                while i < self.env_overlay.len() {
+                    if bytes_eq(self.env_overlay[i].0.as_slice(), key.as_slice()) {
+                        return match &self.env_overlay[i].1 {
+                            Some(v) => {
+                                let cp = crate::atom::copy_bytes(v.as_slice());
+                                BifResult::Ok(self.procs[pidx].heap.alloc_string(cp.as_slice()))
+                            }
+                            None => BifResult::Ok(Term::Atom(ATOM_FALSE)),
+                        };
                     }
-                    if let Some(val_bs) = std::env::var_bytes(key.as_slice()) {
-                        return BifResult::Ok(self.procs[pidx].heap.alloc_string(val_bs));
-                    }
+                    i += 1;
+                }
+                if let Some(val_bs) = std::env::var_bytes(key.as_slice()) {
+                    return BifResult::Ok(self.procs[pidx].heap.alloc_string(val_bs));
                 }
                 return BifResult::Ok(Term::Atom(ATOM_FALSE));
             }
             if args.len() == 2 && bytes_eq(f, b"getenv") {
                 let mut key = Vec::new();
-                if crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut key) {
-                    let mut i: usize = 0;
-                    while i < self.env_overlay.len() {
-                        if bytes_eq(self.env_overlay[i].0.as_slice(), key.as_slice()) {
-                            return match &self.env_overlay[i].1 {
-                                Some(v) => {
-                                    let cp = crate::atom::copy_bytes(v.as_slice());
-                                    BifResult::Ok(self.procs[pidx].heap.alloc_string(cp.as_slice()))
-                                }
-                                None => BifResult::Ok(args[1]),
-                            };
-                        }
-                        i += 1;
+                if !crate::bifs_data::collect_iolist(&self.procs[pidx].heap, args[0], &mut key) {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                let mut ki: usize = 0;
+                while ki < key.len() {
+                    if key[ki] == b'=' || key[ki] == 0 { return BifResult::Err(ATOM_BADARG); }
+                    ki += 1;
+                }
+                let mut i: usize = 0;
+                while i < self.env_overlay.len() {
+                    if bytes_eq(self.env_overlay[i].0.as_slice(), key.as_slice()) {
+                        return match &self.env_overlay[i].1 {
+                            Some(v) => {
+                                let cp = crate::atom::copy_bytes(v.as_slice());
+                                BifResult::Ok(self.procs[pidx].heap.alloc_string(cp.as_slice()))
+                            }
+                            None => BifResult::Ok(args[1]),
+                        };
                     }
-                    if let Some(val_bs) = std::env::var_bytes(key.as_slice()) {
-                        return BifResult::Ok(self.procs[pidx].heap.alloc_string(val_bs));
-                    }
+                    i += 1;
+                }
+                if let Some(val_bs) = std::env::var_bytes(key.as_slice()) {
+                    return BifResult::Ok(self.procs[pidx].heap.alloc_string(val_bs));
                 }
                 return BifResult::Ok(args[1]);
             }
@@ -21025,6 +21083,19 @@ impl BeamVm {
         if pos.mod_id == usize::MAX - 1 {
             if pos.ip >= 10 {
                 step_native_beh(self, pidx, pos.ip);
+                return;
+            }
+            if pos.ip == 3 {
+                // Native `slave:relay/1` loop: forward every received message in FIFO order to `x_regs[0]`
+                let target = self.procs[pidx].x_regs[0];
+                while !self.procs[pidx].mailbox.messages.is_empty() {
+                    let msg = self.procs[pidx].mailbox.messages.remove(0);
+                    if let Term::Pid(dst_pid) = target {
+                        self.send_msg_from(pidx, dst_pid, msg);
+                    }
+                }
+                self.procs[pidx].status = ProcStatus::Waiting;
+                self.procs[pidx].wait_deadline = None;
                 return;
             }
             // Native resident servers:

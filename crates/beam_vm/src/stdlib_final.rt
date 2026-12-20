@@ -39,6 +39,7 @@ use crate::vm::BeamVm;
 #[derive(Drop)]
 pub struct HeartState {
     pub started: bool,
+    pub server_pid: u64,
     pub cmd: Vec<u8>,
     pub cb_mod: Option<AtomId>,
     pub cb_fun: Option<AtomId>,
@@ -50,10 +51,11 @@ impl HeartState {
     pub fn new() -> HeartState {
         HeartState {
             started: false,
+            server_pid: 0,
             cmd: Vec::new(),
             cb_mod: None,
             cb_fun: None,
-            check_schedulers: true,
+            check_schedulers: false,
             child_os_pid: 0,
         }
     }
@@ -65,6 +67,7 @@ pub struct DdllDriver {
     pub path: Vec<u8>,
     pub linked_in: bool,
     pub permanent: bool,
+    pub kill_ports: bool,
     pub driver_refs: i64,
     pub proc_refs: Vec<(u64, i64)>, // (pid, count)
     pub elf_validated: bool,
@@ -95,6 +98,7 @@ impl DdllStore {
                 path: Vec::new(),
                 linked_in: true,
                 permanent: false,
+                kill_ports: false,
                 driver_refs: 0,
                 proc_refs: Vec::new(),
                 elf_validated: false,
@@ -318,9 +322,18 @@ fn heart_is_running(vm: &mut BeamVm) -> bool {
 
 fn dispatch_heart(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
     if bytes_eq(f, b"start") && args.is_empty() {
+        if vm.heart.started && vm.heart.server_pid != 0 {
+            if let Some(hi) = vm.find_proc_idx(vm.heart.server_pid) {
+                let alive = match vm.procs[hi].status { ProcStatus::Exited => false, _ => true };
+                if alive {
+                    return BifResult::Ok(f_ok(&mut vm.procs[pidx].heap, Term::Pid(vm.heart.server_pid)));
+                }
+            }
+        }
         let ha = vm.atoms.intern(b"heart");
         let (_, pid) = vm.spawn_native_resident(pidx, Some(ha), false);
         vm.heart.started = true;
+        vm.heart.server_pid = pid;
         return BifResult::Ok(f_ok(&mut vm.procs[pidx].heap, Term::Pid(pid)));
     }
     if bytes_eq(f, b"init") && args.len() == 2 {
@@ -332,11 +345,15 @@ fn dispatch_heart(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifR
     }
     if bytes_eq(f, b"set_cmd") && args.len() == 1 {
         let mut cmd = Vec::new();
-        if !collect_iolist(&vm.procs[pidx].heap, args[0], &mut cmd) {
-            return BifResult::Ok(f_pair(&mut vm.procs[pidx].heap, Term::Atom(ATOM_ERROR),
-                f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"bad_cmd")), args[0])));
+        let mut bad = !collect_iolist(&vm.procs[pidx].heap, args[0], &mut cmd) || cmd.len() > 2047;
+        if !bad {
+            let mut ci: usize = 0;
+            while ci < cmd.len() {
+                if cmd[ci] == 0 { bad = true; break; }
+                ci += 1;
+            }
         }
-        if cmd.len() > 2047 {
+        if bad {
             return BifResult::Ok(f_pair(&mut vm.procs[pidx].heap, Term::Atom(ATOM_ERROR),
                 f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"bad_cmd")), args[0])));
         }
@@ -384,14 +401,22 @@ fn dispatch_heart(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifR
     }
     if bytes_eq(f, b"set_options") && args.len() == 1 {
         if let Some(opts) = list_to_vec(&vm.procs[pidx].heap, args[0]) {
+            let mut has_cs = false;
+            let mut ok_all = true;
             let mut i: usize = 0;
             while i < opts.len() {
                 if f_is_atom(&vm.atoms, opts[i], b"check_schedulers") {
-                    vm.heart.check_schedulers = true;
+                    has_cs = true;
+                } else {
+                    ok_all = false;
+                    break;
                 }
                 i += 1;
             }
-            return BifResult::Ok(Term::Atom(ATOM_OK));
+            if ok_all {
+                vm.heart.check_schedulers = has_cs;
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
         }
         let inner = f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"bad_options")), args[0]);
         return BifResult::Ok(f_pair(&mut vm.procs[pidx].heap, Term::Atom(ATOM_ERROR), inner));
@@ -436,9 +461,29 @@ fn dispatch_slave(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifR
         return BifResult::Ok(Term::Atom(ATOM_OK));
     }
     if bytes_eq(f, b"pseudo") && (args.len() == 1 || args.len() == 2) {
-        return BifResult::Ok(Term::Atom(ATOM_OK));
+        let srv_list = if args.len() == 2 { args[1] } else { args[0] };
+        match list_to_vec(&vm.procs[pidx].heap, srv_list) {
+            Some(items) => {
+                let mut i: usize = 0;
+                while i < items.len() {
+                    match items[i] {
+                        Term::Atom(_) => {}
+                        _ => return BifResult::Err(ATOM_BADARG),
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(Term::Atom(ATOM_OK));
+            }
+            None => return BifResult::Err(ATOM_BADARG),
+        }
     }
-    if (bytes_eq(f, b"relay") || bytes_eq(f, b"slave_start")) && args.len() == 1 {
+    if bytes_eq(f, b"relay") && args.len() == 1 {
+        // Real OTP `slave:relay/1`: loop forwarding all received messages in FIFO order to `Pid`
+        vm.procs[pidx].x_regs[0] = args[0];
+        vm.procs[pidx].pc = crate::process::CodePos { mod_id: usize::MAX - 1, ip: 3 };
+        return BifResult::Err(u32::MAX);
+    }
+    if bytes_eq(f, b"slave_start") && args.len() == 1 {
         return BifResult::Ok(Term::Atom(ATOM_OK));
     }
     if bytes_eq(f, b"wait_for_master_to_die") && args.len() == 2 {
@@ -1152,13 +1197,13 @@ fn ddll_notify_monitors(vm: &mut BeamVm, drv_name: &[u8], tag_b: &[u8]) {
                 if alive {
                     let down_a = vm.atoms.intern(b"DOWN");
                     let drv_a = vm.atoms.intern(b"driver");
-                    let nm_t = f_charlist(&mut vm.procs[di].heap, drv_name);
+                    let nm_a = vm.atoms.intern(drv_name);
                     let rsn_a = vm.atoms.intern(tag_b);
                     let mut tup = Vec::new();
                     tup.push(Term::Atom(down_a));
                     tup.push(Term::Ref(mref));
                     tup.push(Term::Atom(drv_a));
-                    tup.push(nm_t);
+                    tup.push(Term::Atom(nm_a));
                     tup.push(Term::Atom(rsn_a));
                     let msg = vm.procs[di].heap.alloc_tuple(tup);
                     vm.procs[di].mailbox.enqueue(msg);
@@ -1173,6 +1218,64 @@ fn ddll_notify_monitors(vm: &mut BeamVm, drv_name: &[u8], tag_b: &[u8]) {
             i += 1;
         }
     }
+}
+
+/// Releases all dynamic `erl_ddll` driver references held by `exited_pid`,
+/// automatically unloading drivers whose refcount reaches 0 and notifying monitors.
+pub fn ddll_on_process_exit(vm: &mut BeamVm, exited_pid: u64) {
+    let mut unloaded_names: Vec<Vec<u8>> = Vec::new();
+    let mut di: usize = 0;
+    while di < vm.ddll.drivers.len() {
+        if vm.ddll.drivers[di].linked_in || vm.ddll.drivers[di].permanent {
+            di += 1;
+            continue;
+        }
+        let mut removed = false;
+        let mut k: usize = 0;
+        while k < vm.ddll.drivers[di].proc_refs.len() {
+            if vm.ddll.drivers[di].proc_refs[k].0 == exited_pid {
+                let _ = vm.ddll.drivers[di].proc_refs.remove(k);
+                removed = true;
+            } else {
+                k += 1;
+            }
+        }
+        if removed && vm.ddll.drivers[di].proc_refs.is_empty() {
+            let nm = copy_bytes(vm.ddll.drivers[di].name.as_slice());
+            let _ = vm.ddll.drivers.remove(di);
+            unloaded_names.push(nm);
+        } else {
+            di += 1;
+        }
+    }
+    let mut ui: usize = 0;
+    while ui < unloaded_names.len() {
+        ddll_notify_monitors(vm, unloaded_names[ui].as_slice(), b"unloaded");
+        ui += 1;
+    }
+}
+
+fn ddll_parse_kill_ports_opt(heap: &Heap, atoms: &AtomTable, opts_t: Term) -> bool {
+    if let Some(opts) = list_to_vec(heap, opts_t) {
+        let mut i: usize = 0;
+        while i < opts.len() {
+            if let Term::Boxed(ti) = opts[i] {
+                if let Some(HeapObj::Tuple(es)) = heap.get(ti) {
+                    if es.len() == 2 && f_is_atom(atoms, es[0], b"driver_options") {
+                        if let Some(dopts) = list_to_vec(heap, es[1]) {
+                            let mut j: usize = 0;
+                            while j < dopts.len() {
+                                if f_is_atom(atoms, dopts[j], b"kill_ports") { return true; }
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
@@ -1226,9 +1329,16 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
                     }
                     let proc_v = vm.procs[pidx].heap.alloc_list_from_slice(pitems.as_slice());
                     let nm_t = f_charlist(&mut vm.procs[pidx].heap, nb.as_slice());
+                    let kp = vm.ddll.drivers[i].kill_ports;
+                    let dopts_v = if kp {
+                        let ka = Term::Atom(vm.atoms.intern(b"kill_ports"));
+                        vm.procs[pidx].heap.alloc_cons(ka, Term::Nil)
+                    } else {
+                        Term::Nil
+                    };
                     let mut props = Vec::new();
                     props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"processes")), proc_v));
-                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"driver_options")), Term::Nil));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"driver_options")), dopts_v));
                     props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"port_count")), Term::Small(drefs)));
                     props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"linked_in_driver")), Term::Atom(ATOM_FALSE)));
                     props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"permanent")), Term::Atom(if perm { ATOM_TRUE } else { ATOM_FALSE })));
@@ -1251,6 +1361,7 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
         };
         let linked = vm.ddll.drivers[di].linked_in;
         let perm = vm.ddll.drivers[di].permanent;
+        let kp = vm.ddll.drivers[di].kill_ports;
         let drefs = vm.ddll.drivers[di].driver_refs;
         let mut proc_items = Vec::new();
         let mut pi: usize = 0;
@@ -1261,7 +1372,14 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
         }
         let li_a = Term::Atom(vm.atoms.intern(b"linked_in_driver"));
         let proc_val = if linked { li_a } else { vm.procs[pidx].heap.alloc_list_from_slice(proc_items.as_slice()) };
-        let opts_val = if linked { li_a } else { Term::Nil };
+        let opts_val = if linked {
+            li_a
+        } else if kp {
+            let ka = Term::Atom(vm.atoms.intern(b"kill_ports"));
+            vm.procs[pidx].heap.alloc_cons(ka, Term::Nil)
+        } else {
+            Term::Nil
+        };
         let pcnt_val = if linked { li_a } else { Term::Small(drefs) };
         let await_val = if linked { li_a } else { Term::Nil };
         if args.len() == 2 {
@@ -1289,7 +1407,13 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
         && (args.len() == 2 || args.len() == 3)
     {
         let is_try = bytes_eq(f, b"try_load");
-        let is_perm = bytes_eq(f, b"load_driver") || bytes_eq(f, b"reload_driver");
+        let is_kill_ports = if bytes_eq(f, b"load_driver") || bytes_eq(f, b"reload_driver") {
+            true
+        } else if args.len() == 3 {
+            ddll_parse_kill_ports_opt(&vm.procs[pidx].heap, &vm.atoms, args[2])
+        } else {
+            false
+        };
         let path_b = match f_extract_name(&vm.procs[pidx].heap, &vm.atoms, args[0]) {
             Some(p) => p,
             None => return BifResult::Err(ATOM_BADARG),
@@ -1302,6 +1426,9 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
         if let Some(di) = vm.ddll.find_driver(name_b.as_slice()) {
             if vm.ddll.drivers[di].linked_in {
                 return BifResult::Ok(f_err(&mut vm.procs[pidx].heap, &mut vm.atoms, b"linked_in_driver"));
+            }
+            if vm.ddll.drivers[di].kill_ports != is_kill_ports || !bytes_eq(vm.ddll.drivers[di].path.as_slice(), path_b.as_slice()) {
+                return BifResult::Ok(f_err(&mut vm.procs[pidx].heap, &mut vm.atoms, b"inconsistent"));
             }
             // Increment refcount for caller
             let mut found = false;
@@ -1350,7 +1477,8 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
                     name: name_b,
                     path: path_b,
                     linked_in: false,
-                    permanent: is_perm,
+                    permanent: false,
+                    kill_ports: is_kill_ports,
                     driver_refs: 0,
                     proc_refs: prefs,
                     elf_validated: true,
