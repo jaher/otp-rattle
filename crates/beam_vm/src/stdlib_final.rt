@@ -94,7 +94,7 @@ impl DdllStore {
                 name: copy_bytes(builtins[i]),
                 path: Vec::new(),
                 linked_in: true,
-                permanent: true,
+                permanent: false,
                 driver_refs: 0,
                 proc_refs: Vec::new(),
                 elf_validated: false,
@@ -1127,17 +1127,15 @@ fn ddll_format_err_bytes(atoms: &AtomTable, t: Term) -> Option<&'static [u8]> {
     if let Term::Atom(a) = t {
         let s = atoms.get_bytes(a);
         if bytes_eq(s, b"not_loaded") { return Some(b"DDLL driver is not loaded"); }
-        if bytes_eq(s, b"not_loaded_by_this_process") { return Some(b"DDLL driver is not loaded by this process"); }
+        if bytes_eq(s, b"not_loaded_by_this_process") { return Some(b"DDLL driver was not loaded by this process"); }
         if bytes_eq(s, b"permanent") { return Some(b"DDLL driver is permanent an cannot be unloaded/loaded"); }
         if bytes_eq(s, b"linked_in_driver") { return Some(b"Driver is statically linked and cannot be loaded/unloaded"); }
-        if bytes_eq(s, b"already_loaded") { return Some(b"Driver is already loaded"); }
-        if bytes_eq(s, b"pending_driver") { return Some(b"Driver is pending unload"); }
-        if bytes_eq(s, b"pending_process") { return Some(b"Driver is still in use by processes"); }
-        if bytes_eq(s, b"load_cancelled") { return Some(b"Driver load was cancelled"); }
-        if bytes_eq(s, b"no_driver_init") { return Some(b"No driver_init symbol in shared library"); }
-        if bytes_eq(s, b"driver_incorrect_version") { return Some(b"Driver has incorrect version"); }
-        if bytes_eq(s, b"inconsistent") { return Some(b"Inconsistent driver state"); }
-        if bytes_eq(s, b"not_supported") { return Some(b"Dynamic driver loading not supported"); }
+        if bytes_eq(s, b"already_loaded") { return Some(b"DDLL driver is already loaded successfully"); }
+        if bytes_eq(s, b"pending_process") { return Some(b"Driver is loaded by others when attempting option {reload, pending_driver}"); }
+        if bytes_eq(s, b"load_cancelled") { return Some(b"Loading was cancelled from other process"); }
+        if bytes_eq(s, b"no_driver_init") { return Some(b"No driver init in dynamic library"); }
+        if bytes_eq(s, b"driver_incorrect_version") { return Some(b"Driver compiled with incorrect version of erl_driver.h"); }
+        if bytes_eq(s, b"inconsistent") { return Some(b"Driver name and/or driver options are inconsistent with currently loaded driver"); }
     }
     None
 }
@@ -1179,8 +1177,9 @@ fn ddll_notify_monitors(vm: &mut BeamVm, drv_name: &[u8], tag_b: &[u8]) {
 
 fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
     if bytes_eq(f, b"start") && args.is_empty() {
+        let undef = vm.atoms.intern(b"undefined");
         return BifResult::Ok(f_pair(&mut vm.procs[pidx].heap, Term::Atom(ATOM_ERROR),
-            f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"already_started")), Term::Pid(vm.procs[pidx].pid))));
+            f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"already_started")), Term::Atom(undef))));
     }
     if bytes_eq(f, b"stop") && args.is_empty() {
         return BifResult::Ok(Term::Atom(ATOM_OK));
@@ -1214,20 +1213,30 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
             let mut out = Vec::new();
             let mut i: usize = 0;
             while i < vm.ddll.drivers.len() {
-                let nb = copy_bytes(vm.ddll.drivers[i].name.as_slice());
-                let linked = vm.ddll.drivers[i].linked_in;
-                let perm = vm.ddll.drivers[i].permanent;
-                let drefs = vm.ddll.drivers[i].driver_refs;
-                let nm_t = f_charlist(&mut vm.procs[pidx].heap, nb.as_slice());
-                let mut props = Vec::new();
-                let proc_v = if linked { Term::Atom(vm.atoms.intern(b"linked_in_driver")) } else { Term::Nil };
-                props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"processes")), proc_v));
-                props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"driver_options")), Term::Nil));
-                props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"port_count")), Term::Small(drefs)));
-                props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"linked_in_driver")), Term::Atom(if linked { ATOM_TRUE } else { ATOM_FALSE })));
-                props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"permanent")), Term::Atom(if perm { ATOM_TRUE } else { ATOM_FALSE })));
-                let pl = vm.procs[pidx].heap.alloc_list_from_slice(props.as_slice());
-                out.push(f_pair(&mut vm.procs[pidx].heap, nm_t, pl));
+                if !vm.ddll.drivers[i].linked_in {
+                    let nb = copy_bytes(vm.ddll.drivers[i].name.as_slice());
+                    let perm = vm.ddll.drivers[i].permanent;
+                    let drefs = vm.ddll.drivers[i].driver_refs;
+                    let mut pitems = Vec::new();
+                    let mut pi: usize = 0;
+                    while pi < vm.ddll.drivers[i].proc_refs.len() {
+                        let (p, c) = vm.ddll.drivers[i].proc_refs[pi];
+                        pitems.push(f_pair(&mut vm.procs[pidx].heap, Term::Pid(p), Term::Small(c)));
+                        pi += 1;
+                    }
+                    let proc_v = vm.procs[pidx].heap.alloc_list_from_slice(pitems.as_slice());
+                    let nm_t = f_charlist(&mut vm.procs[pidx].heap, nb.as_slice());
+                    let mut props = Vec::new();
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"processes")), proc_v));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"driver_options")), Term::Nil));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"port_count")), Term::Small(drefs)));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"linked_in_driver")), Term::Atom(ATOM_FALSE)));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"permanent")), Term::Atom(if perm { ATOM_TRUE } else { ATOM_FALSE })));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"awaiting_load")), Term::Nil));
+                    props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"awaiting_unload")), Term::Nil));
+                    let pl = vm.procs[pidx].heap.alloc_list_from_slice(props.as_slice());
+                    out.push(f_pair(&mut vm.procs[pidx].heap, nm_t, pl));
+                }
                 i += 1;
             }
             return BifResult::Ok(vm.procs[pidx].heap.alloc_list_from_slice(out.as_slice()));
@@ -1250,28 +1259,30 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
             proc_items.push(f_pair(&mut vm.procs[pidx].heap, Term::Pid(p), Term::Small(c)));
             pi += 1;
         }
-        let proc_val = if linked {
-            Term::Atom(vm.atoms.intern(b"linked_in_driver"))
-        } else {
-            vm.procs[pidx].heap.alloc_list_from_slice(proc_items.as_slice())
-        };
+        let li_a = Term::Atom(vm.atoms.intern(b"linked_in_driver"));
+        let proc_val = if linked { li_a } else { vm.procs[pidx].heap.alloc_list_from_slice(proc_items.as_slice()) };
+        let opts_val = if linked { li_a } else { Term::Nil };
+        let pcnt_val = if linked { li_a } else { Term::Small(drefs) };
+        let await_val = if linked { li_a } else { Term::Nil };
         if args.len() == 2 {
             if f_is_atom(&vm.atoms, args[1], b"processes") { return BifResult::Ok(proc_val); }
             if f_is_atom(&vm.atoms, args[1], b"linked_in_driver") { return BifResult::Ok(Term::Atom(if linked { ATOM_TRUE } else { ATOM_FALSE })); }
             if f_is_atom(&vm.atoms, args[1], b"permanent") { return BifResult::Ok(Term::Atom(if perm { ATOM_TRUE } else { ATOM_FALSE })); }
-            if f_is_atom(&vm.atoms, args[1], b"port_count") { return BifResult::Ok(Term::Small(drefs)); }
-            if f_is_atom(&vm.atoms, args[1], b"driver_options") { return BifResult::Ok(Term::Nil); }
+            if f_is_atom(&vm.atoms, args[1], b"port_count") { return BifResult::Ok(pcnt_val); }
+            if f_is_atom(&vm.atoms, args[1], b"driver_options") { return BifResult::Ok(opts_val); }
             if f_is_atom(&vm.atoms, args[1], b"awaiting_load") || f_is_atom(&vm.atoms, args[1], b"awaiting_unload") {
-                return BifResult::Ok(Term::Nil);
+                return BifResult::Ok(await_val);
             }
             return BifResult::Err(ATOM_BADARG);
         }
         let mut props = Vec::new();
         props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"processes")), proc_val));
-        props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"driver_options")), Term::Nil));
-        props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"port_count")), Term::Small(drefs)));
+        props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"driver_options")), opts_val));
+        props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"port_count")), pcnt_val));
         props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"linked_in_driver")), Term::Atom(if linked { ATOM_TRUE } else { ATOM_FALSE })));
         props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"permanent")), Term::Atom(if perm { ATOM_TRUE } else { ATOM_FALSE })));
+        props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"awaiting_load")), await_val));
+        props.push(f_pair(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"awaiting_unload")), await_val));
         return BifResult::Ok(vm.procs[pidx].heap.alloc_list_from_slice(props.as_slice()));
     }
     if (bytes_eq(f, b"load") || bytes_eq(f, b"load_driver") || bytes_eq(f, b"try_load") || bytes_eq(f, b"reload") || bytes_eq(f, b"reload_driver"))
@@ -1290,10 +1301,7 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
         let caller = vm.procs[pidx].pid;
         if let Some(di) = vm.ddll.find_driver(name_b.as_slice()) {
             if vm.ddll.drivers[di].linked_in {
-                if is_try {
-                    return BifResult::Ok(f_ok(&mut vm.procs[pidx].heap, Term::Atom(vm.atoms.intern(b"already_loaded"))));
-                }
-                return BifResult::Ok(Term::Atom(ATOM_OK));
+                return BifResult::Ok(f_err(&mut vm.procs[pidx].heap, &mut vm.atoms, b"linked_in_driver"));
             }
             // Increment refcount for caller
             let mut found = false;
@@ -1413,11 +1421,46 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
             };
             if let Some(dt) = drv_opt {
                 if let Some(dn) = f_extract_name(&vm.procs[pidx].heap, &vm.atoms, dt) {
-                    vm.ddll.monitors.push(DdllMonitor {
-                        mref,
-                        watcher_pid: vm.procs[pidx].pid,
-                        driver_name: dn,
-                    });
+                    match vm.ddll.find_driver(dn.as_slice()) {
+                        None => {
+                            // Not loaded: immediately send {'DOWN', Ref, driver, Name, unloaded}
+                            let down_a = vm.atoms.intern(b"DOWN");
+                            let drv_a = vm.atoms.intern(b"driver");
+                            let nm_t = f_charlist(&mut vm.procs[pidx].heap, dn.as_slice());
+                            let rsn_a = vm.atoms.intern(b"unloaded");
+                            let mut tup = Vec::new();
+                            tup.push(Term::Atom(down_a));
+                            tup.push(Term::Ref(mref));
+                            tup.push(Term::Atom(drv_a));
+                            tup.push(nm_t);
+                            tup.push(Term::Atom(rsn_a));
+                            let msg = vm.procs[pidx].heap.alloc_tuple(tup);
+                            vm.procs[pidx].mailbox.enqueue(msg);
+                        }
+                        Some(di) => {
+                            if vm.ddll.drivers[di].linked_in || vm.ddll.drivers[di].permanent {
+                                // Statically linked or permanent: immediately send {'UP', Ref, driver, Name, permanent}
+                                let up_a = vm.atoms.intern(b"UP");
+                                let drv_a = vm.atoms.intern(b"driver");
+                                let nm_t = f_charlist(&mut vm.procs[pidx].heap, dn.as_slice());
+                                let rsn_a = vm.atoms.intern(b"permanent");
+                                let mut tup = Vec::new();
+                                tup.push(Term::Atom(up_a));
+                                tup.push(Term::Ref(mref));
+                                tup.push(Term::Atom(drv_a));
+                                tup.push(nm_t);
+                                tup.push(Term::Atom(rsn_a));
+                                let msg = vm.procs[pidx].heap.alloc_tuple(tup);
+                                vm.procs[pidx].mailbox.enqueue(msg);
+                            } else {
+                                vm.ddll.monitors.push(DdllMonitor {
+                                    mref,
+                                    watcher_pid: vm.procs[pidx].pid,
+                                    driver_name: dn,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1430,7 +1473,7 @@ fn dispatch_erl_ddll(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> B
                 if vm.ddll.monitors[i].mref == r { let _ = vm.ddll.monitors.remove(i); } else { i += 1; }
             }
         }
-        return BifResult::Ok(Term::Atom(ATOM_OK));
+        return BifResult::Ok(Term::Atom(ATOM_TRUE));
     }
     BifResult::NotFound
 }

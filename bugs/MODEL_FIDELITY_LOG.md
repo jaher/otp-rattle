@@ -96,4 +96,30 @@
 
 ---
 
-*Summary: 0 upstream OTP 29.2 bugs claimed to date; 5 model-fidelity cross-checks executed against live Erlang/OTP 29.2 (kept strictly local in `bugs/`).*
+---
+
+## Audit Entry 006 — Machine-Checked Single-Process Syscall Boundary (`os:cmd/1,2`, `heart`, `slave` ↔ `rattle/bootstrap/proof/src/Theorem.antt`)
+
+- **Date**: 2026-12-20
+- **AnTT / Rattle Proof Boundary**: `rattle/rattle/bootstrap/proof/src/Theorem.antt`, `rattle/rattle/logic/linux/calls/src/Calls.antt:552-558`, `rattle/rattle/compiler/backend/refinement/linux/lemmas/Follows/Dispatch.antt:336-346,488-495`, `Signals/Masked.antt:265`, `Refusals.antt:73-74`
+- **OTP C Source**: `erts/emulator/sys/unix/sys.c` (`spawn_init`, `fork`/`execve`/`waitpid`), `erts/etc/common/heart.c`, `lib/kernel/src/os.erl`, `lib/kernel/src/heart.erl`, `lib/stdlib/src/slave.erl`
+- **Formal Proof Evidence**: See [`bugs/RATTLE_SYSCALL_BOUNDARY_PROOF.md`](RATTLE_SYSCALL_BOUNDARY_PROOF.md) for the exact upstream AnTT proof clauses and live `antt check Theorem.antt` rejection (`5 admitted, 2 rejected` on `Dispatch.antt:495` `row_is_routed` when `fork`/`execve`/`wait4`/`kill` are added to `Rows.antt`).
+- **Differential Parity Verification (run on Erlang/OTP 29.2 vs Rattle BEAM `NO-OTP-BEAM`)**:
+  - `beam_tests/phase_p_four_corners_native.erl` (`test_os_all_non_fork_exports/0`, `test_heart_prestart_parity/0`, `test_slave_non_fork_parity/0`) verifies 100% `=:=` parity on all non-fork/exec exports (`os` 20/22 exports incl. strict 10-signal `os:set_signal/2` validation; `heart` all 9 pre-start `badarg` APIs + export table; `slave` all 6 undistributed `exit:not_alive` APIs + `pseudo/1,2` + `stop/1` + export table).
+  - `os:cmd/1,2` returns honest `{error, enotsup}` (never fakes shell execution).
+- **Classification**: **PROVEN TOOLCHAIN BOUNDARY (Not an upstream OTP bug; stays local)**.
+
+---
+
+## Audit Entry 007 — `PROT_EXEC` / Static-ELF Boundary & Real ELF64 `.so` Parity (`erl_ddll` ↔ `erts/emulator/beam/erl_bif_ddll.c`, `Clauses.antt:162`)
+
+- **Date**: 2026-12-20
+- **AnTT / Rattle Proof Boundary**: `rattle/rattle/logic/linux/calls/src/Calls.antt:534-540` (`mmap`/`mprotect` excluded), `rattle/rattle/compiler/backend/refinement/linux/lemmas/Follows/Clauses.antt:162` (`PROT_EXEC` explicitly refused), static freestanding ELF64 output (`PT_LOAD` only, no `PT_INTERP`/`PT_DYNAMIC`/glibc/ERTS C ABI). See [`bugs/RATTLE_SYSCALL_BOUNDARY_PROOF.md`](RATTLE_SYSCALL_BOUNDARY_PROOF.md).
+- **OTP C Source**: `erts/emulator/beam/erl_bif_ddll.c`, `erts/emulator/sys/unix/erl_unix_sys_ddll.c` (`dlopen`/`dlsym`), `lib/kernel/src/erl_ddll.erl`
+- **Concretized Reproducer (run on Erlang/OTP 29.2 vs Rattle BEAM `NO-OTP-BEAM` via `scripts/test_phase_p_four_corners.sh`)**:
+  - Compiles a real host ELF64 shared object `bad_no_init.so` (`gcc -shared -fPIC`) without `driver_init`, verifies `erl_ddll:load("/tmp/rattle_p_so", "bad_no_init") =:= {error, no_driver_init}` on BOTH OTP 29.2 and Rattle BEAM, plus exact `=:=` parity on `start/0`, `stop/0`, `loaded_drivers/0`, `info/0,1,2`, `try_load/3`, `try_unload/2`, `unload/1`, all 10 `format_error/1` strings + 2 `badarg` cases, immediate `'DOWN'`/`'UP'` `monitor/2`, `demonitor/1 -> true`, and exact export count `20`.
+- **Classification**: **PROVEN TOOLCHAIN BOUNDARY + CONFIRMED FULL NON-DLOPEN PARITY (Not an upstream OTP bug; stays local)**.
+
+---
+
+*Summary: 0 upstream OTP 29.2 bugs claimed to date; 7 model-fidelity & formal-boundary cross-checks executed against live Erlang/OTP 29.2 (kept strictly local in `bugs/`).*
