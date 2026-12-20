@@ -798,10 +798,19 @@ pub fn dispatch_unicode_util(
         };
     }
     if args.len() == 1 && (bytes_eq(f, b"uppercase") || bytes_eq(f, b"lowercase") || bytes_eq(f, b"titlecase") || bytes_eq(f, b"casefold")) {
-        let is_up = bytes_eq(f, b"uppercase") || bytes_eq(f, b"titlecase");
+        let is_up = bytes_eq(f, b"uppercase");
+        let is_title = bytes_eq(f, b"titlecase");
+        let is_fold = bytes_eq(f, b"casefold");
         return match peel_next_cp(heap, args[0]) {
             Some((cp, rest)) => {
-                let mapped = if is_up { cp_to_upper(cp) } else { cp_to_lower(cp) };
+                // Unicode SpecialCasing: U+00DF 'ß' -> "SS" (upper), "Ss" (title), "ss" (casefold)
+                if cp == 0xDF && (is_up || is_title || is_fold) {
+                    let c1: i64 = if is_fold { b's' as i64 } else { b'S' as i64 };
+                    let c2: i64 = if is_up { b'S' as i64 } else { b's' as i64 };
+                    let pair_str = heap.alloc_cons(Term::Small(c1), heap.alloc_cons(Term::Small(c2), Term::Nil));
+                    return BifResult::Ok(heap.alloc_cons(pair_str, rest));
+                }
+                let mapped = if is_up || is_title { cp_to_upper(cp) } else { cp_to_lower(cp) };
                 BifResult::Ok(heap.alloc_cons(Term::Small(mapped as i64), rest))
             }
             None => BifResult::Ok(Term::Nil),

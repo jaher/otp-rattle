@@ -159,20 +159,59 @@ pub fn bif_bitwise(heap: &mut Heap, op: u8, a: Term, b: Term) -> BifResult {
             BifResult::Ok(Term::Small(v))
         }
         _ => {
-            // BigInt bitwise fallback via 2's complement limb expansion
+            // Exact two's-complement BigInt bitwise `band`/`bor`/`bxor` (`erl_arith.c` `big_band`/`big_bor`/`big_bxor`).
             let ba = match term_to_bigint(heap, a) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
             let bb = match term_to_bigint(heap, b) { Some(v) => v, None => return BifResult::Err(ATOM_BADARITH) };
             let n = if ba.limbs.len() > bb.limbs.len() { ba.limbs.len() } else { bb.limbs.len() };
-            let mut out: Vec<u32> = Vec::new();
+            let mut ta: Vec<u32> = Vec::new();
+            let mut tb: Vec<u32> = Vec::new();
+            let mut ca: u64 = if ba.neg { 1 } else { 0 };
+            let mut cb: u64 = if bb.neg { 1 } else { 0 };
             let mut i: usize = 0;
             while i < n {
                 let la = if i < ba.limbs.len() { ba.limbs[i] } else { 0 };
                 let lb = if i < bb.limbs.len() { bb.limbs[i] } else { 0 };
-                let w = if op == 0 { la & lb } else if op == 1 { la | lb } else { la ^ lb };
-                out.push(w);
+                if ba.neg {
+                    let s = ((!la) as u64) + ca;
+                    ta.push((s & 0xFFFF_FFFF) as u32);
+                    ca = s >> 32;
+                } else {
+                    ta.push(la);
+                }
+                if bb.neg {
+                    let s = ((!lb) as u64) + cb;
+                    tb.push((s & 0xFFFF_FFFF) as u32);
+                    cb = s >> 32;
+                } else {
+                    tb.push(lb);
+                }
                 i += 1;
             }
-            BifResult::Ok(bigint_to_term(heap, crate::heap::BigIntObj { neg: false, limbs: out }))
+            let sa: u32 = if ba.neg { 0xFFFF_FFFF } else { 0 };
+            let sb: u32 = if bb.neg { 0xFFFF_FFFF } else { 0 };
+            let sr: u32 = if op == 0 { sa & sb } else if op == 1 { sa | sb } else { sa ^ sb };
+            let res_neg = sr != 0;
+            let mut out: Vec<u32> = Vec::new();
+            let mut j: usize = 0;
+            while j < n {
+                let w = if op == 0 { ta[j] & tb[j] } else if op == 1 { ta[j] | tb[j] } else { ta[j] ^ tb[j] };
+                out.push(w);
+                j += 1;
+            }
+            if res_neg {
+                let mut cr: u64 = 1;
+                let mut k: usize = 0;
+                while k < n {
+                    let s = ((!out[k]) as u64) + cr;
+                    out[k] = (s & 0xFFFF_FFFF) as u32;
+                    cr = s >> 32;
+                    k += 1;
+                }
+                if cr > 0 {
+                    out.push(cr as u32);
+                }
+            }
+            BifResult::Ok(bigint_to_term(heap, crate::heap::BigIntObj { neg: res_neg, limbs: out }))
         }
     }
 }
@@ -197,6 +236,12 @@ pub fn bif_unary(heap: &mut Heap, name: &[u8], a: Term) -> BifResult {
     if bytes_eq(name, b"bnot") {
         if let Term::Small(x) = a {
             return BifResult::Ok(Term::Small(!x));
+        }
+        if is_integer(heap, a) {
+            return match int_sub_terms(heap, Term::Small(-1), a) {
+                Some(t) => BifResult::Ok(t),
+                None => BifResult::Err(ATOM_BADARITH),
+            };
         }
         return BifResult::Err(ATOM_BADARITH);
     }

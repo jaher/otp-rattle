@@ -209,22 +209,22 @@ fn default_seed_triple() -> (u64, u64, u64) {
 }
 
 fn exsp_jump_pair(mut s1: u64, mut s0: u64) -> (u64, u64) {
-    // Jump constant from OTP 29.2 rand.erl: 16#5286240f3b1f3b260000000000001 (116-bit)
-    let j_lo: u64 = 0x3b26000000000001u64 & MASK58;
-    let j_hi: u64 = 0x14a18903cec7cecu64 & MASK58;
+    // Exact OTP 29.2 rand.erl constants: JUMPCONST1 = 16#02f8ea6bc32c797, JUMPCONST2 = 16#345d2a0f85f788c (58 bits each)
+    let j_lo: u64 = 0x02f8ea6bc32c797u64 & MASK58;
+    let j_hi: u64 = 0x345d2a0f85f788cu64 & MASK58;
     let mut t1: u64 = 0;
     let mut t0: u64 = 0;
-    let mut words: [u64; 2] = [j_lo, j_hi];
+    let words: [u64; 2] = [j_lo, j_hi];
     let mut wi: usize = 0;
     while wi < 2 {
         let mut w = words[wi];
         let mut b: u32 = 0;
         while b < 58 {
+            let (_, ns1, ns0) = exsp_next_pair(s1, s0);
             if (w & 1) != 0 {
                 t1 ^= s1;
                 t0 ^= s0;
             }
-            let (_, ns1, ns0) = exsp_next_pair(s1, s0);
             s1 = ns1;
             s0 = ns0;
             w >>= 1;

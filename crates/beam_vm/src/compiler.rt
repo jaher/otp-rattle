@@ -1517,6 +1517,7 @@ struct BinSegSpec {
     is_float: bool,
     is_little: bool,
     is_signed: bool,
+    is_native: bool,
     unit: i64,
     const_sz: Option<i64>,
     has_sz_expr: bool,
@@ -1533,6 +1534,7 @@ fn parse_bin_seg_spec(
     let mut is_float = false;
     let mut is_little = false;
     let mut is_signed = false;
+    let mut is_native = false;
     let mut explicit_unit: Option<i64> = None;
     if let Some(ts) = list_to_vec(heap, types_t) {
         let mut ti: usize = 0;
@@ -1548,6 +1550,8 @@ fn parse_bin_seg_spec(
                 is_float = true;
             } else if c_is_atom(atoms, ts[ti], b"little") {
                 is_little = true;
+            } else if c_is_atom(atoms, ts[ti], b"native") {
+                is_native = true;
             } else if c_is_atom(atoms, ts[ti], b"signed") {
                 is_signed = true;
             } else if let Some(ut) = c_tuple(heap, ts[ti]) {
@@ -1572,7 +1576,7 @@ fn parse_bin_seg_spec(
             _ => {}
         }
     }
-    BinSegSpec { is_bin, is_utf8, is_float, is_little, is_signed, unit, const_sz, has_sz_expr }
+    BinSegSpec { is_bin, is_utf8, is_float, is_little, is_signed, is_native, unit, const_sz, has_sz_expr }
 }
 
 fn compile_pattern(
@@ -1764,35 +1768,20 @@ fn compile_pattern(
             fg.push(43, a);
             return Ok(());
         }
-        // General binary/bitstring pattern matching (arbitrary 1..64-bit ints, expression sizes, `/utf8`, `/binary`)
+        // General binary/bitstring pattern matching via native BEAM match instructions:
+        // `bs_start_match3` (166), `bs_get_integer2` (117), `bs_get_float2` (118),
+        // `bs_get_binary2` (119), `bs_get_utf8` (138), `bs_match` (182), `bs_get_tail` (165),
+        // and `bs_test_tail2` (121). Handles arbitrary 1..64+ bit widths, non-byte-aligned
+        // bitstrings, signed/unsigned, big/little/native endianness, floats, UTF-8, and
+        // dynamic expression sizes identically to stock OTP 29.2!
         let elems = match list_to_vec(heap, es[2]) { Some(v) => v, None => Vec::new() };
         let mut tb = Vec::new();
         tb.push(EmitArg::Label(fail_lbl));
         tb.push(EmitArg::Y(val_y));
         fg.push(129, tb); // is_bitstr
 
-        let y_bit_len = fg.alloc_y();
-        let imp_bitsz = bb.intern_import(b"erlang", b"bit_size", 1);
-        let mut bs_a = Vec::new();
-        bs_a.push(EmitArg::Label(fail_lbl));
-        bs_a.push(EmitArg::U(0));
-        bs_a.push(EmitArg::U(imp_bitsz as u64));
-        bs_a.push(EmitArg::Y(val_y));
-        bs_a.push(EmitArg::Y(y_bit_len));
-        fg.push(124, bs_a); // gc_bif1 bit_size
-
-        let y_bit_off = fg.alloc_y();
-        fg.emit_move(EmitArg::I(0), EmitArg::Y(y_bit_off));
-        let imp_add = bb.intern_import(b"erlang", b"+", 2);
-        let imp_sub = bb.intern_import(b"erlang", b"-", 2);
-        let imp_mul = bb.intern_import(b"erlang", b"*", 2);
-        let imp_div = bb.intern_import(b"erlang", b"div", 2);
-        let imp_rem = bb.intern_import(b"erlang", b"rem", 2);
-        let imp_bsr = bb.intern_import(b"erlang", b"bsr", 2);
-        let imp_band = bb.intern_import(b"erlang", b"band", 2);
-        let imp_part = bb.intern_import(b"binary", b"part", 3);
-        let imp_dec = bb.intern_import(b"binary", b"decode_unsigned", 2);
-        let imp_bsz = bb.intern_import(b"erlang", b"byte_size", 1);
+        let y_rem_bin = fg.alloc_y();
+        fg.emit_move(EmitArg::Y(val_y), EmitArg::Y(y_rem_bin));
 
         let mut consumed_all = false;
         let mut i: usize = 0;
@@ -1802,69 +1791,54 @@ fn compile_pattern(
                 _ => return Err(copy_bytes(b"bad_bin_pat_elem")),
             };
             let is_last = (i + 1) == elems.len();
-            // String literal segment `<<"HEAD", Rest/binary>>`
+            // String literal segment `<<"HEAD", Rest/binary>>` (works at any bit offset)
             if let Some(pe) = c_tuple(heap, be[2]) {
                 if pe.len() == 3 && c_is_atom(atoms, pe[0], b"string") {
                     let mut lit_bs = Vec::new();
                     let _ = collect_iolist(heap, pe[2], &mut lit_bs);
                     let slen = lit_bs.len() as i64;
-                    let sbits = slen * 8;
-                    let y_boff = fg.alloc_y();
-                    let mut dv = Vec::new();
-                    dv.push(EmitArg::Label(fail_lbl)); dv.push(EmitArg::U(0)); dv.push(EmitArg::U(imp_div as u64));
-                    dv.push(EmitArg::Y(y_bit_off)); dv.push(EmitArg::I(8)); dv.push(EmitArg::Y(y_boff));
-                    fg.push(125, dv);
-                    let y_end = fg.alloc_y();
-                    let mut ad = Vec::new();
-                    ad.push(EmitArg::Label(fail_lbl)); ad.push(EmitArg::U(0)); ad.push(EmitArg::U(imp_add as u64));
-                    ad.push(EmitArg::Y(y_bit_off)); ad.push(EmitArg::I(sbits)); ad.push(EmitArg::Y(y_end));
-                    fg.push(125, ad);
-                    let mut ge = Vec::new();
-                    ge.push(EmitArg::Label(fail_lbl)); ge.push(EmitArg::Y(y_bit_len)); ge.push(EmitArg::Y(y_end));
-                    fg.push(40, ge);
-                    fg.emit_move(EmitArg::Y(val_y), EmitArg::X(0));
-                    fg.emit_move(EmitArg::Y(y_boff), EmitArg::X(1));
-                    fg.emit_move(EmitArg::I(slen), EmitArg::X(2));
-                    let mut cp = Vec::new(); cp.push(EmitArg::U(3)); cp.push(EmitArg::U(imp_part as u64));
-                    fg.push(7, cp);
+                    fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
+                    let mut sm = Vec::new();
+                    sm.push(EmitArg::Label(fail_lbl));
+                    sm.push(EmitArg::X(0));
+                    sm.push(EmitArg::U(1));
+                    sm.push(EmitArg::X(1));
+                    fg.push(166, sm); // bs_start_match3
+                    let mut gb = Vec::new();
+                    gb.push(EmitArg::Label(fail_lbl));
+                    gb.push(EmitArg::X(1));
+                    gb.push(EmitArg::U(2));
+                    gb.push(EmitArg::I(slen));
+                    gb.push(EmitArg::U(8));
+                    gb.push(EmitArg::U(0));
+                    gb.push(EmitArg::X(2));
+                    fg.push(119, gb); // bs_get_binary2
+                    let mut gt = Vec::new();
+                    gt.push(EmitArg::X(1));
+                    gt.push(EmitArg::X(0));
+                    gt.push(EmitArg::U(3));
+                    fg.push(165, gt); // bs_get_tail
+                    fg.emit_move(EmitArg::X(0), EmitArg::Y(y_rem_bin));
                     let lit_bin = heap.alloc_binary(lit_bs);
                     let lit_arg = emit_const_term(bb, heap, atoms, lit_bin);
                     let mut eq = Vec::new();
-                    eq.push(EmitArg::Label(fail_lbl)); eq.push(EmitArg::X(0)); eq.push(lit_arg);
-                    fg.push(43, eq);
-                    fg.emit_move(EmitArg::Y(y_end), EmitArg::Y(y_bit_off));
+                    eq.push(EmitArg::Label(fail_lbl));
+                    eq.push(EmitArg::X(2));
+                    eq.push(lit_arg);
+                    fg.push(43, eq); // is_eq_exact
                     i += 1;
                     continue;
                 }
             }
             let spec = parse_bin_seg_spec(heap, atoms, be[3], be[4]);
+            let unit_u: u64 = if spec.unit > 0 { spec.unit as u64 } else { 1 };
+            let mut flags_u: u64 = 0;
+            if spec.is_little { flags_u |= 2; }
+            if spec.is_signed { flags_u |= 4; }
+            if spec.is_native { flags_u |= 16; }
+
             if spec.is_utf8 {
-                // Native BEAM `bs_start_match3` (166) + `bs_get_utf8` (138) + `bs_get_tail` (165)
-                // (avoids calling `unicode_util:cp/1` so `unicode_util.erl` itself self-hosts cleanly!)
-                if i == 0 {
-                    fg.emit_move(EmitArg::Y(val_y), EmitArg::X(0));
-                } else {
-                    let y_boff = fg.alloc_y();
-                    let mut dv = Vec::new();
-                    dv.push(EmitArg::Label(fail_lbl)); dv.push(EmitArg::U(0)); dv.push(EmitArg::U(imp_div as u64));
-                    dv.push(EmitArg::Y(y_bit_off)); dv.push(EmitArg::I(8)); dv.push(EmitArg::Y(y_boff));
-                    fg.push(125, dv);
-                    let y_blen = fg.alloc_y();
-                    let mut dv2 = Vec::new();
-                    dv2.push(EmitArg::Label(fail_lbl)); dv2.push(EmitArg::U(0)); dv2.push(EmitArg::U(imp_div as u64));
-                    dv2.push(EmitArg::Y(y_bit_len)); dv2.push(EmitArg::I(8)); dv2.push(EmitArg::Y(y_blen));
-                    fg.push(125, dv2);
-                    let y_rem = fg.alloc_y();
-                    let mut sb = Vec::new();
-                    sb.push(EmitArg::Label(fail_lbl)); sb.push(EmitArg::U(0)); sb.push(EmitArg::U(imp_sub as u64));
-                    sb.push(EmitArg::Y(y_blen)); sb.push(EmitArg::Y(y_boff)); sb.push(EmitArg::Y(y_rem));
-                    fg.push(125, sb);
-                    fg.emit_move(EmitArg::Y(val_y), EmitArg::X(0));
-                    fg.emit_move(EmitArg::Y(y_boff), EmitArg::X(1));
-                    fg.emit_move(EmitArg::Y(y_rem), EmitArg::X(2));
-                    let mut cp = Vec::new(); cp.push(EmitArg::U(3)); cp.push(EmitArg::U(imp_part as u64));
-                    fg.push(7, cp);
-                }
+                fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
                 let mut sm = Vec::new();
                 sm.push(EmitArg::Label(fail_lbl));
                 sm.push(EmitArg::X(0));
@@ -1875,7 +1849,7 @@ fn compile_pattern(
                 gu.push(EmitArg::Label(fail_lbl));
                 gu.push(EmitArg::X(1));
                 gu.push(EmitArg::U(2));
-                gu.push(EmitArg::U(0)); // field_flags = []
+                gu.push(EmitArg::U(0));
                 gu.push(EmitArg::X(2));
                 fg.push(138, gu); // bs_get_utf8
                 let mut gt = Vec::new();
@@ -1883,213 +1857,155 @@ fn compile_pattern(
                 gt.push(EmitArg::X(0));
                 gt.push(EmitArg::U(3));
                 fg.push(165, gt); // bs_get_tail
+                fg.emit_move(EmitArg::X(0), EmitArg::Y(y_rem_bin));
                 let y_cp = fg.alloc_y();
-                let y_tail = fg.alloc_y();
                 fg.emit_move(EmitArg::X(2), EmitArg::Y(y_cp));
-                fg.emit_move(EmitArg::X(0), EmitArg::Y(y_tail));
-                let y_tbits = fg.alloc_y();
-                let mut tsz = Vec::new();
-                tsz.push(EmitArg::Label(fail_lbl)); tsz.push(EmitArg::U(0)); tsz.push(EmitArg::U(imp_bitsz as u64));
-                tsz.push(EmitArg::Y(y_tail)); tsz.push(EmitArg::Y(y_tbits));
-                fg.push(124, tsz); // bit_size(TailBin)
-                let mut nb = Vec::new();
-                nb.push(EmitArg::Label(fail_lbl)); nb.push(EmitArg::U(0)); nb.push(EmitArg::U(imp_sub as u64));
-                nb.push(EmitArg::Y(y_bit_len)); nb.push(EmitArg::Y(y_tbits)); nb.push(EmitArg::Y(y_bit_off));
-                fg.push(125, nb);
                 compile_pattern(bb, fg, heap, atoms, be[2], y_cp, fail_lbl)?;
+            } else if spec.is_bin && is_last && !spec.has_sz_expr {
+                // Tail `Rest/binary` (unit 8) or `Rest/bitstring` (unit 1) via OTP 29 `bs_match`
+                fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
+                let mut sm = Vec::new();
+                sm.push(EmitArg::Label(fail_lbl));
+                sm.push(EmitArg::X(0));
+                sm.push(EmitArg::U(1));
+                sm.push(EmitArg::X(1));
+                fg.push(166, sm); // bs_start_match3
+                let a_ensure = bb.intern_atom(b"ensure_at_least");
+                let a_get_tail = bb.intern_atom(b"get_tail");
+                let mut cmds = Vec::new();
+                cmds.push(EmitArg::Atom(a_ensure));
+                cmds.push(EmitArg::U(0));
+                cmds.push(EmitArg::U(unit_u));
+                cmds.push(EmitArg::Atom(a_get_tail));
+                cmds.push(EmitArg::U(2));
+                cmds.push(EmitArg::U(unit_u));
+                cmds.push(EmitArg::X(0));
+                let mut bm = Vec::new();
+                bm.push(EmitArg::Label(fail_lbl));
+                bm.push(EmitArg::X(1));
+                bm.push(EmitArg::List(cmds));
+                fg.push(182, bm); // bs_match
+                let y_seg = fg.alloc_y();
+                fg.emit_move(EmitArg::X(0), EmitArg::Y(y_seg));
+                compile_pattern(bb, fg, heap, atoms, be[2], y_seg, fail_lbl)?;
+                consumed_all = true;
             } else if spec.is_bin {
-                if is_last && !spec.has_sz_expr {
-                    // Tail `Rest/binary` or `Rest/bits`
-                    let y_boff = fg.alloc_y();
-                    let mut dv = Vec::new();
-                    dv.push(EmitArg::Label(fail_lbl)); dv.push(EmitArg::U(0)); dv.push(EmitArg::U(imp_div as u64));
-                    dv.push(EmitArg::Y(y_bit_off)); dv.push(EmitArg::I(8)); dv.push(EmitArg::Y(y_boff));
-                    fg.push(125, dv);
-                    let y_rem_bits = fg.alloc_y();
-                    let mut sb = Vec::new();
-                    sb.push(EmitArg::Label(fail_lbl)); sb.push(EmitArg::U(0)); sb.push(EmitArg::U(imp_sub as u64));
-                    sb.push(EmitArg::Y(y_bit_len)); sb.push(EmitArg::Y(y_bit_off)); sb.push(EmitArg::Y(y_rem_bits));
-                    fg.push(125, sb);
-                    if spec.unit == 8 {
-                        let y_mod = fg.alloc_y();
-                        let mut rm = Vec::new();
-                        rm.push(EmitArg::Label(fail_lbl)); rm.push(EmitArg::U(0)); rm.push(EmitArg::U(imp_rem as u64));
-                        rm.push(EmitArg::Y(y_rem_bits)); rm.push(EmitArg::I(8)); rm.push(EmitArg::Y(y_mod));
-                        fg.push(125, rm);
-                        let mut eq0 = Vec::new(); eq0.push(EmitArg::Label(fail_lbl)); eq0.push(EmitArg::Y(y_mod)); eq0.push(EmitArg::I(0));
-                        fg.push(43, eq0);
-                    }
-                    let y_rem_bytes = fg.alloc_y();
-                    let mut dv2 = Vec::new();
-                    dv2.push(EmitArg::Label(fail_lbl)); dv2.push(EmitArg::U(0)); dv2.push(EmitArg::U(imp_div as u64));
-                    dv2.push(EmitArg::Y(y_rem_bits)); dv2.push(EmitArg::I(8)); dv2.push(EmitArg::Y(y_rem_bytes));
-                    fg.push(125, dv2);
-                    fg.emit_move(EmitArg::Y(val_y), EmitArg::X(0));
-                    fg.emit_move(EmitArg::Y(y_boff), EmitArg::X(1));
-                    fg.emit_move(EmitArg::Y(y_rem_bytes), EmitArg::X(2));
-                    let mut cp = Vec::new(); cp.push(EmitArg::U(3)); cp.push(EmitArg::U(imp_part as u64));
-                    fg.push(7, cp);
-                    let y_seg = fg.alloc_y();
-                    fg.emit_move(EmitArg::X(0), EmitArg::Y(y_seg));
-                    compile_pattern(bb, fg, heap, atoms, be[2], y_seg, fail_lbl)?;
-                    consumed_all = true;
+                // Sized binary/bitstring segment (constant or dynamic guard expression size)
+                let mut dyn_sz_y: Option<usize> = None;
+                let const_n: Option<i64> = if let Some(n) = spec.const_sz {
+                    Some(n)
+                } else if spec.has_sz_expr {
+                    let y_sz = fg.alloc_y();
+                    compile_guard_val(bb, fg, heap, atoms, be[3], y_sz, fail_lbl)?;
+                    dyn_sz_y = Some(y_sz);
+                    None
                 } else {
-                    // Sized binary/bitstring segment (constant OR arbitrary guard expression size!)
-                    let y_sz_units = fg.alloc_y();
-                    if let Some(n) = spec.const_sz {
-                        fg.emit_move(EmitArg::I(n), EmitArg::Y(y_sz_units));
-                    } else if spec.has_sz_expr {
-                        compile_guard_val(bb, fg, heap, atoms, be[3], y_sz_units, fail_lbl)?;
-                    } else {
-                        return Err(copy_bytes(b"unsupported_bin_pat_size"));
+                    return Err(copy_bytes(b"unsupported_bin_pat_size"));
+                };
+                if let Some(n) = const_n {
+                    if n < 0 {
+                        fg.emit_jump(fail_lbl);
+                        i += 1;
+                        continue;
                     }
-                    let mut ge0 = Vec::new();
-                    ge0.push(EmitArg::Label(fail_lbl)); ge0.push(EmitArg::Y(y_sz_units)); ge0.push(EmitArg::I(0));
-                    fg.push(40, ge0);
-                    let y_sz_bits = fg.alloc_y();
-                    let mut mb = Vec::new();
-                    mb.push(EmitArg::Label(fail_lbl)); mb.push(EmitArg::U(0)); mb.push(EmitArg::U(imp_mul as u64));
-                    mb.push(EmitArg::Y(y_sz_units)); mb.push(EmitArg::I(spec.unit)); mb.push(EmitArg::Y(y_sz_bits));
-                    fg.push(125, mb);
-                    let y_end = fg.alloc_y();
-                    let mut ad = Vec::new();
-                    ad.push(EmitArg::Label(fail_lbl)); ad.push(EmitArg::U(0)); ad.push(EmitArg::U(imp_add as u64));
-                    ad.push(EmitArg::Y(y_bit_off)); ad.push(EmitArg::Y(y_sz_bits)); ad.push(EmitArg::Y(y_end));
-                    fg.push(125, ad);
-                    let mut ge = Vec::new();
-                    ge.push(EmitArg::Label(fail_lbl)); ge.push(EmitArg::Y(y_bit_len)); ge.push(EmitArg::Y(y_end));
-                    fg.push(40, ge);
-                    let y_boff = fg.alloc_y();
-                    let mut dv1 = Vec::new();
-                    dv1.push(EmitArg::Label(fail_lbl)); dv1.push(EmitArg::U(0)); dv1.push(EmitArg::U(imp_div as u64));
-                    dv1.push(EmitArg::Y(y_bit_off)); dv1.push(EmitArg::I(8)); dv1.push(EmitArg::Y(y_boff));
-                    fg.push(125, dv1);
-                    let y_bbytes = fg.alloc_y();
-                    let mut dv2 = Vec::new();
-                    dv2.push(EmitArg::Label(fail_lbl)); dv2.push(EmitArg::U(0)); dv2.push(EmitArg::U(imp_div as u64));
-                    dv2.push(EmitArg::Y(y_sz_bits)); dv2.push(EmitArg::I(8)); dv2.push(EmitArg::Y(y_bbytes));
-                    fg.push(125, dv2);
-                    fg.emit_move(EmitArg::Y(val_y), EmitArg::X(0));
-                    fg.emit_move(EmitArg::Y(y_boff), EmitArg::X(1));
-                    fg.emit_move(EmitArg::Y(y_bbytes), EmitArg::X(2));
-                    let mut cp = Vec::new(); cp.push(EmitArg::U(3)); cp.push(EmitArg::U(imp_part as u64));
-                    fg.push(7, cp);
-                    let y_seg = fg.alloc_y();
-                    fg.emit_move(EmitArg::X(0), EmitArg::Y(y_seg));
-                    fg.emit_move(EmitArg::Y(y_end), EmitArg::Y(y_bit_off));
-                    compile_pattern(bb, fg, heap, atoms, be[2], y_seg, fail_lbl)?;
                 }
+                fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
+                let mut sm = Vec::new();
+                sm.push(EmitArg::Label(fail_lbl));
+                sm.push(EmitArg::X(0));
+                sm.push(EmitArg::U(1));
+                sm.push(EmitArg::X(1));
+                fg.push(166, sm); // bs_start_match3
+                let sz_op = match dyn_sz_y {
+                    Some(ys) => { fg.emit_move(EmitArg::Y(ys), EmitArg::X(0)); EmitArg::X(0) }
+                    None => EmitArg::I(const_n.unwrap_or(0)),
+                };
+                let mut gb = Vec::new();
+                gb.push(EmitArg::Label(fail_lbl));
+                gb.push(EmitArg::X(1));
+                gb.push(EmitArg::U(2));
+                gb.push(sz_op);
+                gb.push(EmitArg::U(unit_u));
+                gb.push(EmitArg::U(0));
+                gb.push(EmitArg::X(2));
+                fg.push(119, gb); // bs_get_binary2
+                let mut gt = Vec::new();
+                gt.push(EmitArg::X(1));
+                gt.push(EmitArg::X(0));
+                gt.push(EmitArg::U(3));
+                fg.push(165, gt); // bs_get_tail
+                fg.emit_move(EmitArg::X(0), EmitArg::Y(y_rem_bin));
+                let y_seg = fg.alloc_y();
+                fg.emit_move(EmitArg::X(2), EmitArg::Y(y_seg));
+                compile_pattern(bb, fg, heap, atoms, be[2], y_seg, fail_lbl)?;
             } else {
-                // Integer segment: ANY width 1..64 bits (including non-byte-aligned e.g. `:6`, `:4`, `:1`) or dynamic expression width!
-                let y_bits = fg.alloc_y();
-                let mut fixed_bits: Option<i64> = None;
-                if let Some(n) = spec.const_sz {
-                    let b = n * spec.unit;
-                    fixed_bits = Some(b);
-                    fg.emit_move(EmitArg::I(b), EmitArg::Y(y_bits));
+                // Integer (117) or Float (118) segment: arbitrary widths, signed/little/native, const or dynamic size
+                let default_sz: i64 = if spec.is_float { 64 } else { 8 };
+                let mut dyn_sz_y: Option<usize> = None;
+                let const_n: Option<i64> = if let Some(n) = spec.const_sz {
+                    Some(n)
                 } else if !spec.has_sz_expr {
-                    let b = 8 * spec.unit;
-                    fixed_bits = Some(b);
-                    fg.emit_move(EmitArg::I(b), EmitArg::Y(y_bits));
+                    Some(default_sz)
                 } else {
-                    let y_u = fg.alloc_y();
-                    compile_guard_val(bb, fg, heap, atoms, be[3], y_u, fail_lbl)?;
-                    let mut mb = Vec::new();
-                    mb.push(EmitArg::Label(fail_lbl)); mb.push(EmitArg::U(0)); mb.push(EmitArg::U(imp_mul as u64));
-                    mb.push(EmitArg::Y(y_u)); mb.push(EmitArg::I(spec.unit)); mb.push(EmitArg::Y(y_bits));
-                    fg.push(125, mb);
+                    let y_sz = fg.alloc_y();
+                    compile_guard_val(bb, fg, heap, atoms, be[3], y_sz, fail_lbl)?;
+                    dyn_sz_y = Some(y_sz);
+                    None
+                };
+                if let Some(n) = const_n {
+                    if n < 0 {
+                        fg.emit_jump(fail_lbl);
+                        i += 1;
+                        continue;
+                    }
                 }
-                let mut ge0 = Vec::new();
-                ge0.push(EmitArg::Label(fail_lbl)); ge0.push(EmitArg::Y(y_bits)); ge0.push(EmitArg::I(0));
-                fg.push(40, ge0);
-                let y_end = fg.alloc_y();
-                let mut ad = Vec::new();
-                ad.push(EmitArg::Label(fail_lbl)); ad.push(EmitArg::U(0)); ad.push(EmitArg::U(imp_add as u64));
-                ad.push(EmitArg::Y(y_bit_off)); ad.push(EmitArg::Y(y_bits)); ad.push(EmitArg::Y(y_end));
-                fg.push(125, ad);
-                let mut ge = Vec::new();
-                ge.push(EmitArg::Label(fail_lbl)); ge.push(EmitArg::Y(y_bit_len)); ge.push(EmitArg::Y(y_end));
-                fg.push(40, ge);
-                // Byte span covering `[y_bit_off .. y_end)`: `start_byte = y_bit_off div 8`, `end_byte = (y_end + 7) div 8`
-                let y_sbyte = fg.alloc_y();
-                let mut d1 = Vec::new();
-                d1.push(EmitArg::Label(fail_lbl)); d1.push(EmitArg::U(0)); d1.push(EmitArg::U(imp_div as u64));
-                d1.push(EmitArg::Y(y_bit_off)); d1.push(EmitArg::I(8)); d1.push(EmitArg::Y(y_sbyte));
-                fg.push(125, d1);
-                let y_e7 = fg.alloc_y();
-                let mut a7 = Vec::new();
-                a7.push(EmitArg::Label(fail_lbl)); a7.push(EmitArg::U(0)); a7.push(EmitArg::U(imp_add as u64));
-                a7.push(EmitArg::Y(y_end)); a7.push(EmitArg::I(7)); a7.push(EmitArg::Y(y_e7));
-                fg.push(125, a7);
-                let y_ebyte = fg.alloc_y();
-                let mut d2 = Vec::new();
-                d2.push(EmitArg::Label(fail_lbl)); d2.push(EmitArg::U(0)); d2.push(EmitArg::U(imp_div as u64));
-                d2.push(EmitArg::Y(y_e7)); d2.push(EmitArg::I(8)); d2.push(EmitArg::Y(y_ebyte));
-                fg.push(125, d2);
-                let y_nbytes = fg.alloc_y();
-                let mut sb = Vec::new();
-                sb.push(EmitArg::Label(fail_lbl)); sb.push(EmitArg::U(0)); sb.push(EmitArg::U(imp_sub as u64));
-                sb.push(EmitArg::Y(y_ebyte)); sb.push(EmitArg::Y(y_sbyte)); sb.push(EmitArg::Y(y_nbytes));
-                fg.push(125, sb);
-                fg.emit_move(EmitArg::Y(val_y), EmitArg::X(0));
-                fg.emit_move(EmitArg::Y(y_sbyte), EmitArg::X(1));
-                fg.emit_move(EmitArg::Y(y_nbytes), EmitArg::X(2));
-                let mut cp = Vec::new(); cp.push(EmitArg::U(3)); cp.push(EmitArg::U(imp_part as u64));
-                fg.push(7, cp);
-                let end_atom = bb.intern_atom(if spec.is_little { b"little" } else { b"big" });
-                fg.emit_move(EmitArg::Atom(end_atom), EmitArg::X(1));
-                let mut dc = Vec::new(); dc.push(EmitArg::U(2)); dc.push(EmitArg::U(imp_dec as u64));
-                fg.push(7, dc);
+                fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
+                let mut sm = Vec::new();
+                sm.push(EmitArg::Label(fail_lbl));
+                sm.push(EmitArg::X(0));
+                sm.push(EmitArg::U(1));
+                sm.push(EmitArg::X(1));
+                fg.push(166, sm); // bs_start_match3
+                let sz_op = match dyn_sz_y {
+                    Some(ys) => { fg.emit_move(EmitArg::Y(ys), EmitArg::X(0)); EmitArg::X(0) }
+                    None => EmitArg::I(const_n.unwrap_or(default_sz)),
+                };
+                let get_op: u8 = if spec.is_float { 118 } else { 117 };
+                let seg_flags: u64 = if spec.is_float { flags_u & !4u64 } else { flags_u };
+                let mut gi = Vec::new();
+                gi.push(EmitArg::Label(fail_lbl));
+                gi.push(EmitArg::X(1));
+                gi.push(EmitArg::U(2));
+                gi.push(sz_op);
+                gi.push(EmitArg::U(unit_u));
+                gi.push(EmitArg::U(seg_flags));
+                gi.push(EmitArg::X(2));
+                fg.push(get_op, gi); // bs_get_integer2 / bs_get_float2
+                let mut gt = Vec::new();
+                gt.push(EmitArg::X(1));
+                gt.push(EmitArg::X(0));
+                gt.push(EmitArg::U(3));
+                fg.push(165, gt); // bs_get_tail
+                fg.emit_move(EmitArg::X(0), EmitArg::Y(y_rem_bin));
                 let y_iv = fg.alloc_y();
-                fg.emit_move(EmitArg::X(0), EmitArg::Y(y_iv));
-                // Right-shift & mask if not byte-aligned (`rshift = y_ebyte * 8 - y_end`, `mask = (1 bsl y_bits) - 1`)
-                let y_ebits = fg.alloc_y();
-                let mut m8 = Vec::new();
-                m8.push(EmitArg::Label(fail_lbl)); m8.push(EmitArg::U(0)); m8.push(EmitArg::U(imp_mul as u64));
-                m8.push(EmitArg::Y(y_ebyte)); m8.push(EmitArg::I(8)); m8.push(EmitArg::Y(y_ebits));
-                fg.push(125, m8);
-                let y_rsh = fg.alloc_y();
-                let mut srs = Vec::new();
-                srs.push(EmitArg::Label(fail_lbl)); srs.push(EmitArg::U(0)); srs.push(EmitArg::U(imp_sub as u64));
-                srs.push(EmitArg::Y(y_ebits)); srs.push(EmitArg::Y(y_end)); srs.push(EmitArg::Y(y_rsh));
-                fg.push(125, srs);
-                let mut sh = Vec::new();
-                sh.push(EmitArg::Label(fail_lbl)); sh.push(EmitArg::U(0)); sh.push(EmitArg::U(imp_bsr as u64));
-                sh.push(EmitArg::Y(y_iv)); sh.push(EmitArg::Y(y_rsh)); sh.push(EmitArg::Y(y_iv));
-                fg.push(125, sh);
-                if let Some(bits) = fixed_bits {
-                    if bits > 0 && bits < 60 {
-                        let mask: i64 = (1i64 << (bits as u32)) - 1;
-                        let mut mk = Vec::new();
-                        mk.push(EmitArg::Label(fail_lbl)); mk.push(EmitArg::U(0)); mk.push(EmitArg::U(imp_band as u64));
-                        mk.push(EmitArg::Y(y_iv)); mk.push(EmitArg::I(mask)); mk.push(EmitArg::Y(y_iv));
-                        fg.push(125, mk);
-                    }
-                    if spec.is_signed && bits > 0 && bits < 60 {
-                        let half: i64 = 1i64 << ((bits - 1) as u32);
-                        let full: i64 = 1i64 << (bits as u32);
-                        let l_keep = bb.alloc_label();
-                        let mut ge_s = Vec::new();
-                        ge_s.push(EmitArg::Label(l_keep)); ge_s.push(EmitArg::Y(y_iv)); ge_s.push(EmitArg::I(half));
-                        fg.push(40, ge_s);
-                        let mut sb2 = Vec::new();
-                        sb2.push(EmitArg::Label(fail_lbl)); sb2.push(EmitArg::U(0)); sb2.push(EmitArg::U(imp_sub as u64));
-                        sb2.push(EmitArg::Y(y_iv)); sb2.push(EmitArg::I(full)); sb2.push(EmitArg::Y(y_iv));
-                        fg.push(125, sb2);
-                        fg.emit_label(l_keep);
-                    }
-                }
-                fg.emit_move(EmitArg::Y(y_end), EmitArg::Y(y_bit_off));
+                fg.emit_move(EmitArg::X(2), EmitArg::Y(y_iv));
                 compile_pattern(bb, fg, heap, atoms, be[2], y_iv, fail_lbl)?;
             }
             i += 1;
         }
         if !consumed_all {
-            let mut eq = Vec::new();
-            eq.push(EmitArg::Label(fail_lbl));
-            eq.push(EmitArg::Y(y_bit_off));
-            eq.push(EmitArg::Y(y_bit_len));
-            fg.push(43, eq); // exact bit-length match
+            fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
+            let mut sm = Vec::new();
+            sm.push(EmitArg::Label(fail_lbl));
+            sm.push(EmitArg::X(0));
+            sm.push(EmitArg::U(1));
+            sm.push(EmitArg::X(1));
+            fg.push(166, sm); // bs_start_match3
+            let mut tt = Vec::new();
+            tt.push(EmitArg::Label(fail_lbl));
+            tt.push(EmitArg::X(1));
+            tt.push(EmitArg::U(0));
+            fg.push(121, tt); // bs_test_tail2(fail_lbl, x(1), 0)
         }
         return Ok(());
     }
@@ -2711,6 +2627,34 @@ fn compile_expr(
         } else {
             compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, es[2], false)?;
             fg.emit_move(EmitArg::X(0), EmitArg::Y(base_y));
+            // Guard `base_y` with `is_map` before `put_map_assoc`/`put_map_exact` (and empty `M#{}`):
+            // matches `erlc` `{badmap, Base}` semantics and avoids OTP 29.2 JIT `bad primary tag` crash.
+            let l_is_map = bb.alloc_label();
+            let l_badmap = bb.alloc_label();
+            let mut tm = Vec::new();
+            tm.push(EmitArg::Label(l_badmap));
+            tm.push(EmitArg::Y(base_y));
+            fg.push(156, tm); // is_map
+            fg.emit_jump(l_is_map);
+            fg.emit_label(l_badmap);
+            let mut th = Vec::new();
+            th.push(EmitArg::U(3));
+            th.push(EmitArg::U(0));
+            fg.push(16, th); // test_heap(3, 0)
+            let a_badmap = bb.intern_atom(b"badmap");
+            let mut tup_es = Vec::new();
+            tup_es.push(EmitArg::Atom(a_badmap));
+            tup_es.push(EmitArg::Y(base_y));
+            let mut pt = Vec::new();
+            pt.push(EmitArg::X(0));
+            pt.push(EmitArg::List(tup_es));
+            fg.push(164, pt); // put_tuple2
+            let imp_err = bb.intern_import(b"erlang", b"error", 1);
+            let mut ce = Vec::new();
+            ce.push(EmitArg::U(1));
+            ce.push(EmitArg::U(imp_err as u64));
+            fg.push(7, ce); // call_ext(1, erlang:error/1)
+            fg.emit_label(l_is_map);
             es[3]
         };
         let fields = match list_to_vec(heap, fields_t) { Some(v) => v, None => Vec::new() };

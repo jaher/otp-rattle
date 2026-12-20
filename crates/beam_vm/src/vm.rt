@@ -1519,17 +1519,19 @@ impl BeamVm {
         self.procs[pidx].links.clear();
         let mut pi: usize = 0;
         while pi < peers.len() {
-            self.deliver_exit_signal(pidx, pid, peers[pi], prop_reason);
+            self.deliver_exit_signal(pidx, pid, peers[pi], prop_reason, true);
             pi += 1;
         }
     }
 
-    fn deliver_exit_signal(&mut self, src_idx: usize, from_pid: u64, target_pid: u64, reason: Term) {
+    fn deliver_exit_signal(&mut self, src_idx: usize, from_pid: u64, target_pid: u64, reason: Term, unlink_from: bool) {
         let tidx = match self.find_proc_idx(target_pid) {
             Some(i) => i,
             None => return,
         };
-        self.procs[tidx].remove_link(from_pid);
+        if unlink_from {
+            self.procs[tidx].remove_link(from_pid);
+        }
         match self.procs[tidx].status {
             ProcStatus::Exited => return,
             _ => {}
@@ -1621,6 +1623,36 @@ impl BeamVm {
             }
         }
         false
+    }
+
+    fn raise_bif_err(&mut self, pidx: usize, _mod_atom: AtomId, fun_atom: AtomId, args: &[Term], err_atom: AtomId) {
+        let reason = if err_atom == ATOM_BADKEY && !args.is_empty() {
+            let mut v = Vec::new();
+            v.push(Term::Atom(ATOM_BADKEY));
+            v.push(args[0]);
+            self.procs[pidx].heap.alloc_tuple(v)
+        } else if err_atom == ATOM_BADMAP && !args.is_empty() {
+            let f = self.atoms.get_bytes(fun_atom);
+            let bad_t = if (bytes_eq(f, b"update") || bytes_eq(f, b"put")) && args.len() >= 3 {
+                args[2]
+            } else if (bytes_eq(f, b"get") || bytes_eq(f, b"map_get") || bytes_eq(f, b"find")
+                || bytes_eq(f, b"is_key") || bytes_eq(f, b"remove") || bytes_eq(f, b"take")
+                || bytes_eq(f, b"with") || bytes_eq(f, b"without")) && args.len() >= 2
+            {
+                args[1]
+            } else if (bytes_eq(f, b"merge") || bytes_eq(f, b"intersect")) && args.len() >= 2 {
+                if is_map(&self.procs[pidx].heap, args[0]) { args[1] } else { args[0] }
+            } else {
+                args[0]
+            };
+            let mut v = Vec::new();
+            v.push(Term::Atom(ATOM_BADMAP));
+            v.push(bad_t);
+            self.procs[pidx].heap.alloc_tuple(v)
+        } else {
+            Term::Atom(err_atom)
+        };
+        self.raise_exception(pidx, ATOM_ERROR, reason);
     }
 
     pub fn call_mfa(&mut self, pidx: usize, mod_atom: AtomId, fun_atom: AtomId, arity: usize, is_tail: bool) {
@@ -1761,7 +1793,7 @@ impl BeamVm {
             }
             BifResult::Err(err_atom) => {
                 if err_atom != u32::MAX {
-                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(err_atom));
+                    self.raise_bif_err(pidx, mod_atom, fun_atom, args.as_slice(), err_atom);
                 }
                 return;
             }
@@ -3835,7 +3867,7 @@ impl BeamVm {
                     if let Some(ti) = self.find_proc_idx(target) {
                         match self.procs[ti].status {
                             ProcStatus::Exited => {
-                                self.deliver_exit_signal(ti, target, me, Term::Atom(ATOM_NOPROC));
+                                self.deliver_exit_signal(ti, target, me, Term::Atom(ATOM_NOPROC), true);
                             }
                             _ => {
                                 self.procs[pidx].add_link(target);
@@ -3843,7 +3875,7 @@ impl BeamVm {
                             }
                         }
                     } else {
-                        self.deliver_exit_signal(pidx, target, me, Term::Atom(ATOM_NOPROC));
+                        self.deliver_exit_signal(pidx, target, me, Term::Atom(ATOM_NOPROC), true);
                     }
                 }
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
@@ -4427,7 +4459,7 @@ impl BeamVm {
         if bytes_eq(f, b"exit") {
             let target = match a { Term::Pid(p) => p, _ => return BifResult::Err(ATOM_BADARG) };
             let from_pid = self.procs[pidx].pid;
-            self.deliver_exit_signal(pidx, from_pid, target, b);
+            self.deliver_exit_signal(pidx, from_pid, target, b, false);
             return BifResult::Ok(Term::Atom(ATOM_TRUE));
         }
         if bytes_eq(f, b"cancel_timer") {
@@ -21590,7 +21622,7 @@ impl BeamVm {
                     }
                 }
                 if err_atom != u32::MAX {
-                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(err_atom));
+                    self.raise_bif_err(pidx, m_atom, f_atom, args.as_slice(), err_atom);
                 }
             }
             BifResult::NotFound => {
@@ -21905,12 +21937,20 @@ impl BeamVm {
                         v
                     }
                     _ => {
-                        self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADMAP));
+                        let mut tv = Vec::new();
+                        tv.push(Term::Atom(ATOM_BADMAP));
+                        tv.push(src);
+                        let tup = self.procs[pidx].heap.alloc_tuple(tv);
+                        self.raise_exception(pidx, ATOM_ERROR, tup);
                         return;
                     }
                 },
                 _ => {
-                    self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADMAP));
+                    let mut tv = Vec::new();
+                    tv.push(Term::Atom(ATOM_BADMAP));
+                    tv.push(src);
+                    let tup = self.procs[pidx].heap.alloc_tuple(tv);
+                    self.raise_exception(pidx, ATOM_ERROR, tup);
                     return;
                 }
             };
@@ -21927,7 +21967,11 @@ impl BeamVm {
                                 return;
                             }
                         }
-                        self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADKEY));
+                        let mut tv = Vec::new();
+                        tv.push(Term::Atom(ATOM_BADKEY));
+                        tv.push(k);
+                        let tup = self.procs[pidx].heap.alloc_tuple(tv);
+                        self.raise_exception(pidx, ATOM_ERROR, tup);
                         return;
                     }
                     map_put_sorted(&self.procs[pidx].heap, &self.atoms, &mut pairs, k, v);

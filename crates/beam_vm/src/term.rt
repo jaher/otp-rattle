@@ -251,6 +251,19 @@ pub fn term_cmp(heap: &Heap, atoms: &AtomTable, a: Term, b: Term, exact: bool) -
             if af != bf {
                 return if af { 1 } else { -1 };
             }
+            if af && bf {
+                // OTP 27-29 exact float semantics: `-0.0 =/= +0.0` (IEEE-754 sign bit distinguishes keys & =:=).
+                let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => F64_ZERO };
+                let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => F64_ZERO };
+                let c = f64_cmp(fa, fb);
+                if c != 0 {
+                    return c;
+                }
+                if fa != fb {
+                    return if (fa >> 63) != 0 { -1 } else { 1 };
+                }
+                return 0;
+            }
         }
         return cmp_numbers(heap, a, b);
     }
