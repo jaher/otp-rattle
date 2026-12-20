@@ -976,12 +976,201 @@ fn collect_pat_vars(heap: &Heap, atoms: &AtomTable, pat: Term, out: &mut Vec<Ato
     while i < es.len() { collect_pat_vars(heap, atoms, es[i], out); i += 1; }
 }
 
+fn atom_vec_contains(v: &[AtomId], a: AtomId) -> bool {
+    let mut i: usize = 0;
+    while i < v.len() {
+        if v[i] == a { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn atom_vec_push_uniq(v: &mut Vec<AtomId>, a: AtomId) {
+    if !atom_vec_contains(v.as_slice(), a) { v.push(a); }
+}
+
+fn expr_is_diverging_throw(heap: &Heap, atoms: &AtomTable, expr: Term) -> bool {
+    let es = match c_tuple(heap, expr) { Some(v) => v, None => return false };
+    if es.len() == 4 && c_is_atom(atoms, es[0], b"call") {
+        let fn_b = match c_tuple(heap, es[2]) {
+            Some(fe) if fe.len() == 3 && c_is_atom(atoms, fe[0], b"atom") => c_atom_bytes(atoms, fe[2]),
+            Some(fe) if fe.len() == 4 && c_is_atom(atoms, fe[0], b"remote") => {
+                let is_e = match c_tuple(heap, fe[2]) {
+                    Some(me) if me.len() == 3 && c_is_atom(atoms, me[0], b"atom") => c_is_atom(atoms, me[2], b"erlang"),
+                    _ => false,
+                };
+                if is_e {
+                    match c_tuple(heap, fe[3]) {
+                        Some(fne) if fne.len() == 3 && c_is_atom(atoms, fne[0], b"atom") => c_atom_bytes(atoms, fne[2]),
+                        _ => None,
+                    }
+                } else { None }
+            }
+            _ => None,
+        };
+        if let Some(fb) = fn_b {
+            return bytes_eq(fb.as_slice(), b"error") || bytes_eq(fb.as_slice(), b"exit")
+                || bytes_eq(fb.as_slice(), b"throw") || bytes_eq(fb.as_slice(), b"raise");
+        }
+    }
+    false
+}
+
+fn body_is_diverging(heap: &Heap, atoms: &AtomTable, body: &[Term]) -> bool {
+    if body.is_empty() { return false; }
+    expr_is_diverging_throw(heap, atoms, body[body.len() - 1])
+}
+
+fn collect_bound_vars_expr(heap: &Heap, atoms: &AtomTable, expr: Term, out: &mut Vec<AtomId>) {
+    let es = match c_tuple(heap, expr) { Some(v) if !v.is_empty() => v, _ => return };
+    if es.len() == 4 && c_is_atom(atoms, es[0], b"match") {
+        let mut pvs: Vec<AtomId> = Vec::new();
+        collect_pat_vars(heap, atoms, es[2], &mut pvs);
+        let mut i: usize = 0; while i < pvs.len() { atom_vec_push_uniq(out, pvs[i]); i += 1; }
+        collect_bound_vars_expr(heap, atoms, es[3], out);
+        return;
+    }
+    if es.len() == 3 && c_is_atom(atoms, es[0], b"block") {
+        if let Some(bs) = list_to_vec(heap, es[2]) {
+            let mut i: usize = 0; while i < bs.len() { collect_bound_vars_expr(heap, atoms, bs[i], out); i += 1; }
+        }
+        return;
+    }
+    if es.len() == 4 && c_is_atom(atoms, es[0], b"case") {
+        collect_bound_vars_expr(heap, atoms, es[2], out);
+        if let Some(cls) = list_to_vec(heap, es[3]) {
+            let inter = collect_clauses_exported_vars(heap, atoms, cls.as_slice(), None);
+            let mut i: usize = 0; while i < inter.len() { atom_vec_push_uniq(out, inter[i]); i += 1; }
+        }
+        return;
+    }
+    if es.len() == 3 && c_is_atom(atoms, es[0], b"if") {
+        if let Some(cls) = list_to_vec(heap, es[2]) {
+            let inter = collect_clauses_exported_vars(heap, atoms, cls.as_slice(), None);
+            let mut i: usize = 0; while i < inter.len() { atom_vec_push_uniq(out, inter[i]); i += 1; }
+        }
+        return;
+    }
+    if (es.len() == 3 || es.len() == 5) && c_is_atom(atoms, es[0], b"receive") {
+        let cls = match list_to_vec(heap, es[2]) { Some(v) => v, None => Vec::new() };
+        let after_opt = if es.len() == 5 { list_to_vec(heap, es[4]) } else { None };
+        let after_sl = match &after_opt { Some(v) => Some(v.as_slice()), None => None };
+        let inter = collect_clauses_exported_vars(heap, atoms, cls.as_slice(), after_sl);
+        let mut i: usize = 0; while i < inter.len() { atom_vec_push_uniq(out, inter[i]); i += 1; }
+        return;
+    }
+    if es.len() == 6 && c_is_atom(atoms, es[0], b"try") {
+        if let Some(bs) = list_to_vec(heap, es[2]) {
+            let mut i: usize = 0; while i < bs.len() { collect_bound_vars_expr(heap, atoms, bs[i], out); i += 1; }
+        }
+        return;
+    }
+    // Lexical scopes do NOT export bindings
+    if c_is_atom(atoms, es[0], b"fun") || c_is_atom(atoms, es[0], b"named_fun")
+        || c_is_atom(atoms, es[0], b"lc") || c_is_atom(atoms, es[0], b"mc")
+        || c_is_atom(atoms, es[0], b"bc") || c_is_atom(atoms, es[0], b"maybe")
+    {
+        return;
+    }
+    // Compound expressions (tuple, cons, call, op, map, bin) can contain nested matches `(X = 1) + Y`
+    let mut i: usize = 1;
+    while i < es.len() {
+        if let Some(items) = list_to_vec(heap, es[i]) {
+            let mut k: usize = 0; while k < items.len() { collect_bound_vars_expr(heap, atoms, items[k], out); k += 1; }
+        } else {
+            collect_bound_vars_expr(heap, atoms, es[i], out);
+        }
+        i += 1;
+    }
+}
+
+fn collect_clauses_exported_vars(
+    heap: &Heap,
+    atoms: &AtomTable,
+    clauses: &[Term],
+    extra_body: Option<&[Term]>,
+) -> Vec<AtomId> {
+    let mut branch_sets: Vec<Vec<AtomId>> = Vec::new();
+    let mut ci: usize = 0;
+    while ci < clauses.len() {
+        if let Some(ce) = c_tuple(heap, clauses[ci]) {
+            if ce.len() == 5 && c_is_atom(atoms, ce[0], b"clause") {
+                let body = match list_to_vec(heap, ce[4]) { Some(v) => v, None => Vec::new() };
+                if !body_is_diverging(heap, atoms, body.as_slice()) {
+                    let mut bvs: Vec<AtomId> = Vec::new();
+                    let mut pvs: Vec<AtomId> = Vec::new();
+                    collect_pat_vars(heap, atoms, ce[2], &mut pvs);
+                    let mut pi: usize = 0; while pi < pvs.len() { atom_vec_push_uniq(&mut bvs, pvs[pi]); pi += 1; }
+                    let mut bi: usize = 0; while bi < body.len() { collect_bound_vars_expr(heap, atoms, body[bi], &mut bvs); bi += 1; }
+                    branch_sets.push(bvs);
+                }
+            }
+        }
+        ci += 1;
+    }
+    if let Some(eb) = extra_body {
+        if !body_is_diverging(heap, atoms, eb) {
+            let mut bvs: Vec<AtomId> = Vec::new();
+            let mut bi: usize = 0; while bi < eb.len() { collect_bound_vars_expr(heap, atoms, eb[bi], &mut bvs); bi += 1; }
+            branch_sets.push(bvs);
+        }
+    }
+    if branch_sets.is_empty() { return Vec::new(); }
+    let mut res: Vec<AtomId> = Vec::new();
+    let mut i: usize = 0;
+    while i < branch_sets[0].len() {
+        let va = branch_sets[0][i];
+        let mut in_all = true;
+        let mut bi: usize = 1;
+        while bi < branch_sets.len() {
+            if !atom_vec_contains(branch_sets[bi].as_slice(), va) { in_all = false; break; }
+            bi += 1;
+        }
+        if in_all { res.push(va); }
+        i += 1;
+    }
+    res
+}
+
+fn alloc_exported_slots(fg: &mut FuncGen, cand_vars: &[AtomId]) -> Vec<(AtomId, usize)> {
+    let mut out: Vec<(AtomId, usize)> = Vec::new();
+    let mut i: usize = 0;
+    while i < cand_vars.len() {
+        let va = cand_vars[i];
+        if fg.lookup_var(va).is_none() {
+            let ys = fg.alloc_y();
+            out.push((va, ys));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn emit_copy_exported_vars(fg: &mut FuncGen, exp_slots: &[(AtomId, usize)]) {
+    let mut i: usize = 0;
+    while i < exp_slots.len() {
+        if let Some(ly) = fg.lookup_var(exp_slots[i].0) {
+            fg.emit_move(EmitArg::Y(ly), EmitArg::Y(exp_slots[i].1));
+        }
+        i += 1;
+    }
+}
+
+fn bind_exported_vars(fg: &mut FuncGen, exp_slots: &[(AtomId, usize)]) {
+    let mut i: usize = 0;
+    while i < exp_slots.len() {
+        fg.vars.push(exp_slots[i]);
+        i += 1;
+    }
+}
+
 // ── Pattern Compilation ─────────────────────────────────────────────────────
 // Matches value in `val_y` against `pat`; jumps to `fail_lbl` on mismatch.
 
 struct BinSegSpec {
     is_bin: bool,
     is_utf8: bool,
+    is_float: bool,
     is_little: bool,
     is_signed: bool,
     unit: i64,
@@ -997,6 +1186,7 @@ fn parse_bin_seg_spec(
 ) -> BinSegSpec {
     let mut is_bin = false;
     let mut is_utf8 = false;
+    let mut is_float = false;
     let mut is_little = false;
     let mut is_signed = false;
     let mut explicit_unit: Option<i64> = None;
@@ -1010,6 +1200,8 @@ fn parse_bin_seg_spec(
                 if explicit_unit.is_none() { explicit_unit = Some(1); }
             } else if c_is_atom(atoms, ts[ti], b"utf8") {
                 is_utf8 = true;
+            } else if c_is_atom(atoms, ts[ti], b"float") {
+                is_float = true;
             } else if c_is_atom(atoms, ts[ti], b"little") {
                 is_little = true;
             } else if c_is_atom(atoms, ts[ti], b"signed") {
@@ -1036,7 +1228,7 @@ fn parse_bin_seg_spec(
             _ => {}
         }
     }
-    BinSegSpec { is_bin, is_utf8, is_little, is_signed, unit, const_sz, has_sz_expr }
+    BinSegSpec { is_bin, is_utf8, is_float, is_little, is_signed, unit, const_sz, has_sz_expr }
 }
 
 fn compile_pattern(
@@ -1099,7 +1291,7 @@ fn compile_pattern(
             fg.push(43, a);
             return Ok(());
         }
-        // String prefix pattern `"abc" ++ Rest` -> nested `cons` pattern
+        // String or literal list prefix pattern `"abc" ++ Rest`, `[A, B] ++ Rest`, `[] ++ Rest` -> nested `cons`
         if es.len() == 5 && c_is_atom(atoms, es[2], b"++") {
             if let Some(se) = c_tuple(heap, es[3]) {
                 if se.len() == 3 && c_is_atom(atoms, se[0], b"string") {
@@ -1118,6 +1310,23 @@ fn compile_pattern(
                         }
                         return compile_pattern(bb, fg, heap, atoms, expanded, val_y, fail_lbl);
                     }
+                } else if se.len() == 2 && c_is_atom(atoms, se[0], b"nil") {
+                    return compile_pattern(bb, fg, heap, atoms, es[4], val_y, fail_lbl);
+                } else if se.len() == 4 && c_is_atom(atoms, se[0], b"cons") {
+                    let mut rest_op = Vec::new();
+                    rest_op.push(Term::Atom(atoms.intern(b"op")));
+                    rest_op.push(es[1]);
+                    rest_op.push(Term::Atom(atoms.intern(b"++")));
+                    rest_op.push(se[3]);
+                    rest_op.push(es[4]);
+                    let rest_node = heap.alloc_tuple(rest_op);
+                    let mut cv = Vec::new();
+                    cv.push(Term::Atom(atoms.intern(b"cons")));
+                    cv.push(es[1]);
+                    cv.push(se[2]);
+                    cv.push(rest_node);
+                    let expanded = heap.alloc_tuple(cv);
+                    return compile_pattern(bb, fg, heap, atoms, expanded, val_y, fail_lbl);
                 }
             }
         }
@@ -2130,199 +2339,122 @@ fn compile_expr(
             if tail_ok { fg.emit_return_dealloc(); }
             return Ok(());
         }
-        // Dynamic byte-aligned binary: build list of bytes/binaries -> `erlang:iolist_to_binary/1`
+        // General OTP 25-29 `bs_create_bin` (opcode 177): arbitrary bitstrings, non-byte widths, endianness, `/utf8`, `/float`, dynamic sizes!
         let elems = match list_to_vec(heap, es[2]) { Some(v) => v, None => Vec::new() };
-        let y_acc = fg.alloc_y();
-        fg.emit_move(EmitArg::Nil, EmitArg::Y(y_acc));
-        let imp_bsr = bb.intern_import(b"erlang", b"bsr", 2);
-        let imp_bsl = bb.intern_import(b"erlang", b"bsl", 2);
-        let imp_bor = bb.intern_import(b"erlang", b"bor", 2);
-        let imp_band = bb.intern_import(b"erlang", b"band", 2);
-        let mut i = elems.len();
-        while i > 0 {
-            i -= 1;
+        let a_int = bb.intern_atom(b"integer");
+        let a_bin = bb.intern_atom(b"binary");
+        let a_utf8 = bb.intern_atom(b"utf8");
+        let a_flt = bb.intern_atom(b"float");
+        let a_all = bb.intern_atom(b"all");
+        let a_undef = bb.intern_atom(b"undefined");
+        let mut seg_args: Vec<EmitArg> = Vec::new();
+        let mut i: usize = 0;
+        while i < elems.len() {
             if let Some(be) = c_tuple(heap, elems[i]) {
                 if be.len() == 5 && c_is_atom(atoms, be[0], b"bin_element") {
-                    let is_str = match c_tuple(heap, be[2]) {
-                        Some(pe) if pe.len() == 3 && c_is_atom(atoms, pe[0], b"string") => true,
-                        _ => false,
+                    let seg_idx = (i + 1) as u64;
+                    let str_bytes_opt: Option<Vec<u8>> = match c_tuple(heap, be[2]) {
+                        Some(pe) if pe.len() == 3 && c_is_atom(atoms, pe[0], b"string") => {
+                            let mut sb = Vec::new();
+                            let _ = collect_iolist(heap, pe[2], &mut sb);
+                            Some(sb)
+                        }
+                        _ => None,
                     };
-                    let spec = parse_bin_seg_spec(heap, atoms, be[3], be[4]);
-                    // Non-byte-aligned integer bit-packing (e.g. `<<A:6, B:6, C:6, D:6>>`, `<<A:4, B:4>>`)
-                    let raw_bits_opt = if !spec.is_utf8 && !spec.is_bin && !is_str {
-                        match spec.const_sz {
-                            Some(b) if b > 0 && ((b * spec.unit) % 8) != 0 => Some(b * spec.unit),
-                            _ => None,
-                        }
-                    } else { None };
-                    if let Some(last_w) = raw_bits_opt {
-                        let mut grp_exprs: Vec<Term> = Vec::new();
-                        let mut grp_bits: Vec<i64> = Vec::new();
-                        grp_exprs.push(be[2]);
-                        grp_bits.push(last_w);
-                        let mut total_bits = last_w;
-                        let mut j = i;
-                        while (total_bits % 8) != 0 && j > 0 {
-                            j -= 1;
-                            let mut pushed = false;
-                            if let Some(be2) = c_tuple(heap, elems[j]) {
-                                if be2.len() == 5 && c_is_atom(atoms, be2[0], b"bin_element") {
-                                    let is_str2 = match c_tuple(heap, be2[2]) {
-                                        Some(pe) if pe.len() == 3 && c_is_atom(atoms, pe[0], b"string") => true,
-                                        _ => false,
-                                    };
-                                    let sp2 = parse_bin_seg_spec(heap, atoms, be2[3], be2[4]);
-                                    if !sp2.is_utf8 && !sp2.is_bin && !is_str2 {
-                                        let w2 = match sp2.const_sz { Some(b) if b > 0 => b * sp2.unit, _ => 8 * sp2.unit };
-                                        grp_exprs.push(be2[2]);
-                                        grp_bits.push(w2);
-                                        total_bits += w2;
-                                        pushed = true;
-                                    }
-                                }
-                            }
-                            if !pushed { j += 1; break; }
-                        }
-                        if (total_bits % 8) == 0 && total_bits > 0 {
-                            let y_pack = fg.alloc_y();
-                            fg.emit_move(EmitArg::I(0), EmitArg::Y(y_pack));
-                            // `grp_exprs` is right-to-left; evaluate left-to-right!
-                            let mut gi = grp_exprs.len();
-                            while gi > 0 {
-                                gi -= 1;
-                                let w = grp_bits[gi];
-                                compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, grp_exprs[gi], false)?;
-                                let yv_g = fg.alloc_y();
-                                fg.emit_move(EmitArg::X(0), EmitArg::Y(yv_g));
-                                let y_masked = fg.alloc_y();
-                                if w < 60 {
-                                    let mask: i64 = (1i64 << (w as u32)) - 1;
-                                    let mut bm = Vec::new();
-                                    bm.push(EmitArg::Label(0)); bm.push(EmitArg::U(0)); bm.push(EmitArg::U(imp_band as u64));
-                                    bm.push(EmitArg::Y(yv_g)); bm.push(EmitArg::I(mask)); bm.push(EmitArg::Y(y_masked));
-                                    fg.push(125, bm);
-                                } else {
-                                    fg.emit_move(EmitArg::Y(yv_g), EmitArg::Y(y_masked));
-                                }
-                                let y_shl = fg.alloc_y();
-                                let mut sl = Vec::new();
-                                sl.push(EmitArg::Label(0)); sl.push(EmitArg::U(0)); sl.push(EmitArg::U(imp_bsl as u64));
-                                sl.push(EmitArg::Y(y_pack)); sl.push(EmitArg::I(w)); sl.push(EmitArg::Y(y_shl));
-                                fg.push(125, sl);
-                                let mut bo = Vec::new();
-                                bo.push(EmitArg::Label(0)); bo.push(EmitArg::U(0)); bo.push(EmitArg::U(imp_bor as u64));
-                                bo.push(EmitArg::Y(y_shl)); bo.push(EmitArg::Y(y_masked)); bo.push(EmitArg::Y(y_pack));
-                                fg.push(125, bo);
-                            }
-                            let nbytes = (total_bits / 8) as usize;
-                            let mut bi = nbytes;
-                            while bi > 0 {
-                                bi -= 1;
-                                let shift = ((nbytes - 1 - bi) * 8) as i64;
-                                let y_byte = fg.alloc_y();
-                                if shift > 0 {
-                                    let y_sh = fg.alloc_y();
-                                    let mut s_a = Vec::new();
-                                    s_a.push(EmitArg::Label(0)); s_a.push(EmitArg::U(0)); s_a.push(EmitArg::U(imp_bsr as u64));
-                                    s_a.push(EmitArg::Y(y_pack)); s_a.push(EmitArg::I(shift)); s_a.push(EmitArg::Y(y_sh));
-                                    fg.push(125, s_a);
-                                    let mut b_a = Vec::new();
-                                    b_a.push(EmitArg::Label(0)); b_a.push(EmitArg::U(0)); b_a.push(EmitArg::U(imp_band as u64));
-                                    b_a.push(EmitArg::Y(y_sh)); b_a.push(EmitArg::I(255)); b_a.push(EmitArg::Y(y_byte));
-                                    fg.push(125, b_a);
-                                } else {
-                                    let mut b_a = Vec::new();
-                                    b_a.push(EmitArg::Label(0)); b_a.push(EmitArg::U(0)); b_a.push(EmitArg::U(imp_band as u64));
-                                    b_a.push(EmitArg::Y(y_pack)); b_a.push(EmitArg::I(255)); b_a.push(EmitArg::Y(y_byte));
-                                    fg.push(125, b_a);
-                                }
-                                fg.emit_test_heap(2, 0);
-                                let mut pl = Vec::new();
-                                pl.push(EmitArg::Y(y_byte));
-                                pl.push(EmitArg::Y(y_acc));
-                                pl.push(EmitArg::Y(y_acc));
-                                fg.push(69, pl);
-                            }
-                            i = j;
-                            continue;
-                        }
+                    if let Some(sb) = str_bytes_opt {
+                        let bterm = heap.alloc_binary(sb);
+                        let lit = emit_const_term(bb, heap, atoms, bterm);
+                        seg_args.push(EmitArg::Atom(a_bin));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(8));
+                        seg_args.push(EmitArg::Nil);
+                        seg_args.push(lit);
+                        seg_args.push(EmitArg::Atom(a_all));
+                        i += 1;
+                        continue;
                     }
+                    let spec = parse_bin_seg_spec(heap, atoms, be[3], be[4]);
                     compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, be[2], false)?;
                     let yv = fg.alloc_y();
                     fg.emit_move(EmitArg::X(0), EmitArg::Y(yv));
-                    if spec.is_utf8 {
-                        // Encode Unicode codepoint to UTF-8 binary via `unicode:characters_to_binary([CP])`
-                        let y_nil = fg.alloc_y();
-                        fg.emit_move(EmitArg::Nil, EmitArg::Y(y_nil));
-                        fg.emit_test_heap(2, 0);
-                        let mut pl0 = Vec::new();
-                        pl0.push(EmitArg::Y(yv));
-                        pl0.push(EmitArg::Y(y_nil));
-                        pl0.push(EmitArg::X(0));
-                        fg.push(69, pl0);
-                        let imp_c2b = bb.intern_import(b"unicode", b"characters_to_binary", 1);
-                        let mut c2b = Vec::new(); c2b.push(EmitArg::U(1)); c2b.push(EmitArg::U(imp_c2b as u64));
-                        fg.push(7, c2b);
-                        let y_u8 = fg.alloc_y();
-                        fg.emit_move(EmitArg::X(0), EmitArg::Y(y_u8));
-                        fg.emit_test_heap(2, 0);
-                        let mut pl = Vec::new();
-                        pl.push(EmitArg::Y(y_u8));
-                        pl.push(EmitArg::Y(y_acc));
-                        pl.push(EmitArg::Y(y_acc));
-                        fg.push(69, pl);
-                    } else if spec.is_bin || is_str {
-                        fg.emit_test_heap(2, 0);
-                        let mut pl = Vec::new();
-                        pl.push(EmitArg::Y(yv));
-                        pl.push(EmitArg::Y(y_acc));
-                        pl.push(EmitArg::Y(y_acc));
-                        fg.push(69, pl);
+                    let flags_arg = if spec.is_little {
+                        let little_list = heap.alloc_cons(Term::Atom(atoms.intern(b"little")), Term::Nil);
+                        emit_const_term(bb, heap, atoms, little_list)
                     } else {
-                        let bits = match spec.const_sz { Some(b) if b > 0 && ((b * spec.unit) % 8) == 0 && (b * spec.unit) <= 64 => b * spec.unit, _ => 8 };
-                        let nbytes = (bits / 8) as usize;
-                        // Push bytes in reverse order (since we cons onto `y_acc` from right to left!)
-                        let mut bi = nbytes;
-                        while bi > 0 {
-                            bi -= 1;
-                            let shift = if spec.is_little { (bi * 8) as i64 } else { ((nbytes - 1 - bi) * 8) as i64 };
-                            let y_byte = fg.alloc_y();
-                            if shift > 0 {
-                                let y_sh = fg.alloc_y();
-                                let mut s_a = Vec::new();
-                                s_a.push(EmitArg::Label(0)); s_a.push(EmitArg::U(0)); s_a.push(EmitArg::U(imp_bsr as u64));
-                                s_a.push(EmitArg::Y(yv)); s_a.push(EmitArg::I(shift)); s_a.push(EmitArg::Y(y_sh));
-                                fg.push(125, s_a);
-                                let mut b_a = Vec::new();
-                                b_a.push(EmitArg::Label(0)); b_a.push(EmitArg::U(0)); b_a.push(EmitArg::U(imp_band as u64));
-                                b_a.push(EmitArg::Y(y_sh)); b_a.push(EmitArg::I(255)); b_a.push(EmitArg::Y(y_byte));
-                                fg.push(125, b_a);
-                            } else {
-                                let mut b_a = Vec::new();
-                                b_a.push(EmitArg::Label(0)); b_a.push(EmitArg::U(0)); b_a.push(EmitArg::U(imp_band as u64));
-                                b_a.push(EmitArg::Y(yv)); b_a.push(EmitArg::I(255)); b_a.push(EmitArg::Y(y_byte));
-                                fg.push(125, b_a);
-                            }
-                            fg.emit_test_heap(2, 0);
-                            let mut pl = Vec::new();
-                            pl.push(EmitArg::Y(y_byte));
-                            pl.push(EmitArg::Y(y_acc));
-                            pl.push(EmitArg::Y(y_acc));
-                            fg.push(69, pl);
-                        }
+                        EmitArg::Nil
+                    };
+                    if spec.is_utf8 {
+                        seg_args.push(EmitArg::Atom(a_utf8));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(0));
+                        seg_args.push(EmitArg::Nil);
+                        seg_args.push(EmitArg::Y(yv));
+                        seg_args.push(EmitArg::Atom(a_undef));
+                    } else if spec.is_bin {
+                        let sz_arg = if let Some(n) = spec.const_sz {
+                            EmitArg::I(n)
+                        } else if spec.has_sz_expr {
+                            compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, be[3], false)?;
+                            let ysz = fg.alloc_y();
+                            fg.emit_move(EmitArg::X(0), EmitArg::Y(ysz));
+                            EmitArg::Y(ysz)
+                        } else {
+                            EmitArg::Atom(a_all)
+                        };
+                        seg_args.push(EmitArg::Atom(a_bin));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(spec.unit as u64));
+                        seg_args.push(EmitArg::Nil);
+                        seg_args.push(EmitArg::Y(yv));
+                        seg_args.push(sz_arg);
+                    } else if spec.is_float {
+                        let sz_arg = if let Some(n) = spec.const_sz {
+                            EmitArg::I(n)
+                        } else if spec.has_sz_expr {
+                            compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, be[3], false)?;
+                            let ysz = fg.alloc_y();
+                            fg.emit_move(EmitArg::X(0), EmitArg::Y(ysz));
+                            EmitArg::Y(ysz)
+                        } else {
+                            EmitArg::I(64)
+                        };
+                        seg_args.push(EmitArg::Atom(a_flt));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(spec.unit as u64));
+                        seg_args.push(flags_arg);
+                        seg_args.push(EmitArg::Y(yv));
+                        seg_args.push(sz_arg);
+                    } else {
+                        let sz_arg = if let Some(n) = spec.const_sz {
+                            EmitArg::I(n)
+                        } else if spec.has_sz_expr {
+                            compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, be[3], false)?;
+                            let ysz = fg.alloc_y();
+                            fg.emit_move(EmitArg::X(0), EmitArg::Y(ysz));
+                            EmitArg::Y(ysz)
+                        } else {
+                            EmitArg::I(8)
+                        };
+                        seg_args.push(EmitArg::Atom(a_int));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(spec.unit as u64));
+                        seg_args.push(flags_arg);
+                        seg_args.push(EmitArg::Y(yv));
+                        seg_args.push(sz_arg);
                     }
                 }
             }
+            i += 1;
         }
-        fg.emit_move(EmitArg::Y(y_acc), EmitArg::X(0));
-        let imp = bb.intern_import(b"erlang", b"iolist_to_binary", 1);
-        if tail_ok {
-            let mut a = Vec::new(); a.push(EmitArg::U(1)); a.push(EmitArg::U(imp as u64));
-            fg.push(OP_PATCH_CALL_EXT_LAST, a);
-        } else {
-            let mut a = Vec::new(); a.push(EmitArg::U(1)); a.push(EmitArg::U(imp as u64));
-            fg.push(7, a);
-        }
+        let mut bcb = Vec::new();
+        bcb.push(EmitArg::Label(0)); // Fail
+        bcb.push(EmitArg::U(0));     // Alloc
+        bcb.push(EmitArg::U(0));     // Live=0 (all operands in Y regs)
+        bcb.push(EmitArg::U(1));     // Unit=1
+        bcb.push(EmitArg::X(0));     // Dst=x(0)
+        bcb.push(EmitArg::List(seg_args));
+        fg.push(177, bcb); // bs_create_bin
+        if tail_ok { fg.emit_return_dealloc(); }
         return Ok(());
     }
     // Match `P = E`
@@ -2548,6 +2680,10 @@ fn compile_expr(
         fg.emit_move(EmitArg::X(0), EmitArg::Y(yv));
         let clauses = match list_to_vec(heap, es[3]) { Some(v) => v, None => Vec::new() };
         let l_done = bb.alloc_label();
+        let exp_slots = if !tail_ok {
+            let cands = collect_clauses_exported_vars(heap, atoms, clauses.as_slice(), None);
+            alloc_exported_slots(fg, cands.as_slice())
+        } else { Vec::new() };
         let saved_vars_len = fg.vars.len();
         let saved_y = fg.next_y;
         let mut ci: usize = 0;
@@ -2564,7 +2700,10 @@ fn compile_expr(
                     compile_guard_seq(bb, fg, heap, atoms, ce[3], l_next)?;
                     let body = match list_to_vec(heap, ce[4]) { Some(v) => v, None => Vec::new() };
                     compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, body.as_slice(), is_tail)?;
-                    if !tail_ok { fg.emit_jump(l_done); }
+                    if !tail_ok {
+                        emit_copy_exported_vars(fg, exp_slots.as_slice());
+                        fg.emit_jump(l_done);
+                    }
                 }
             }
             fg.emit_label(l_next);
@@ -2575,13 +2714,20 @@ fn compile_expr(
         let mut ce_a = Vec::new();
         ce_a.push(EmitArg::Y(yv));
         fg.push(74, ce_a); // case_end
-        if !tail_ok { fg.emit_label(l_done); }
+        if !tail_ok {
+            fg.emit_label(l_done);
+            bind_exported_vars(fg, exp_slots.as_slice());
+        }
         return Ok(());
     }
     // `if Clauses end`
     if es.len() == 3 && c_is_atom(atoms, es[0], b"if") {
         let clauses = match list_to_vec(heap, es[2]) { Some(v) => v, None => Vec::new() };
         let l_done = bb.alloc_label();
+        let exp_slots = if !tail_ok {
+            let cands = collect_clauses_exported_vars(heap, atoms, clauses.as_slice(), None);
+            alloc_exported_slots(fg, cands.as_slice())
+        } else { Vec::new() };
         let saved_vars_len = fg.vars.len();
         let saved_y = fg.next_y;
         let mut ci: usize = 0;
@@ -2594,7 +2740,10 @@ fn compile_expr(
                     compile_guard_seq(bb, fg, heap, atoms, ce[3], l_next)?;
                     let body = match list_to_vec(heap, ce[4]) { Some(v) => v, None => Vec::new() };
                     compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, body.as_slice(), is_tail)?;
-                    if !tail_ok { fg.emit_jump(l_done); }
+                    if !tail_ok {
+                        emit_copy_exported_vars(fg, exp_slots.as_slice());
+                        fg.emit_jump(l_done);
+                    }
                 }
             }
             fg.emit_label(l_next);
@@ -2603,7 +2752,10 @@ fn compile_expr(
         while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
         fg.next_y = saved_y;
         fg.push(73, Vec::new()); // if_end
-        if !tail_ok { fg.emit_label(l_done); }
+        if !tail_ok {
+            fg.emit_label(l_done);
+            bind_exported_vars(fg, exp_slots.as_slice());
+        }
         return Ok(());
     }
     // Legacy `catch E`
@@ -2647,9 +2799,20 @@ fn compile_expr(
         te.push(EmitArg::Y(yc));
         fg.push(105, te); // try_end
 
+        let mut all_try_cls: Vec<Term> = Vec::new();
+        let mut ti_c: usize = 0;
+        while ti_c < of_clauses.len() { all_try_cls.push(of_clauses[ti_c]); ti_c += 1; }
+        ti_c = 0;
+        while ti_c < catch_clauses.len() { all_try_cls.push(catch_clauses[ti_c]); ti_c += 1; }
+        let exp_slots = if !all_try_cls.is_empty() {
+            let cands = collect_clauses_exported_vars(heap, atoms, all_try_cls.as_slice(), None);
+            alloc_exported_slots(fg, cands.as_slice())
+        } else { Vec::new() };
+
         let saved_vars_len = fg.vars.len();
         let saved_y = fg.next_y;
         if of_clauses.is_empty() {
+            emit_copy_exported_vars(fg, exp_slots.as_slice());
             fg.emit_move(EmitArg::Y(yres), EmitArg::X(0));
             fg.emit_jump(l_done);
         } else {
@@ -2667,6 +2830,7 @@ fn compile_expr(
                         compile_guard_seq(bb, fg, heap, atoms, ce[3], l_next)?;
                         let cb = match list_to_vec(heap, ce[4]) { Some(v) => v, None => Vec::new() };
                         compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, cb.as_slice(), false)?;
+                        emit_copy_exported_vars(fg, exp_slots.as_slice());
                         fg.emit_jump(l_done);
                     }
                 }
@@ -2731,6 +2895,7 @@ fn compile_expr(
                     compile_guard_seq(bb, fg, heap, atoms, ce[3], l_next)?;
                     let cb = match list_to_vec(heap, ce[4]) { Some(v) => v, None => Vec::new() };
                     compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, cb.as_slice(), false)?;
+                    emit_copy_exported_vars(fg, exp_slots.as_slice());
                     fg.emit_jump(l_done);
                 }
             }
@@ -2746,7 +2911,9 @@ fn compile_expr(
         fg.push(108, ra);
 
         fg.emit_label(l_done);
+        while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
         fg.next_y = saved_y;
+        bind_exported_vars(fg, exp_slots.as_slice());
         if !after_body.is_empty() {
             let yfin = fg.alloc_y();
             fg.emit_move(EmitArg::X(0), EmitArg::Y(yfin));
@@ -2770,6 +2937,14 @@ fn compile_expr(
         let l_wait = bb.alloc_label();
         let l_done = bb.alloc_label();
         let ymsg = fg.alloc_y();
+        let after_body_vec = if has_after {
+            match list_to_vec(heap, es[4]) { Some(v) => v, None => Vec::new() }
+        } else { Vec::new() };
+        let exp_slots = if !tail_ok {
+            let ab_opt = if has_after { Some(after_body_vec.as_slice()) } else { None };
+            let cands = collect_clauses_exported_vars(heap, atoms, clauses.as_slice(), ab_opt);
+            alloc_exported_slots(fg, cands.as_slice())
+        } else { Vec::new() };
         fg.emit_label(l_loop);
         let mut lr = Vec::new();
         lr.push(EmitArg::Label(l_wait));
@@ -2793,7 +2968,10 @@ fn compile_expr(
                     fg.push(21, Vec::new()); // remove_message
                     let cb = match list_to_vec(heap, ce[4]) { Some(v) => v, None => Vec::new() };
                     compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, cb.as_slice(), is_tail)?;
-                    if !tail_ok { fg.emit_jump(l_done); }
+                    if !tail_ok {
+                        emit_copy_exported_vars(fg, exp_slots.as_slice());
+                        fg.emit_jump(l_done);
+                    }
                 }
             }
             fg.emit_label(l_next);
@@ -2811,14 +2989,24 @@ fn compile_expr(
             wt.push(EmitArg::Y(y_to));
             fg.push(26, wt); // wait_timeout
             fg.push(22, Vec::new()); // timeout
-            let ab = match list_to_vec(heap, es[4]) { Some(v) => v, None => Vec::new() };
-            compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, ab.as_slice(), is_tail)?;
-            if !tail_ok { fg.emit_label(l_done); }
+            compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body_vec.as_slice(), is_tail)?;
+            if !tail_ok {
+                emit_copy_exported_vars(fg, exp_slots.as_slice());
+                fg.emit_label(l_done);
+                while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
+                fg.next_y = saved_y;
+                bind_exported_vars(fg, exp_slots.as_slice());
+            }
         } else {
             let mut w = Vec::new();
             w.push(EmitArg::Label(l_loop));
             fg.push(25, w); // wait
-            if !tail_ok { fg.emit_label(l_done); }
+            if !tail_ok {
+                fg.emit_label(l_done);
+                while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
+                fg.next_y = saved_y;
+                bind_exported_vars(fg, exp_slots.as_slice());
+            }
         }
         return Ok(());
     }
@@ -3179,6 +3367,104 @@ fn desugar_lc(heap: &mut Heap, atoms: &mut AtomTable, body: Term, quals: &[Term]
     let inner = desugar_lc(heap, atoms, body, quals, idx + 1);
     let empty_list = c_pair(heap, Term::Atom(atoms.intern(b"nil")), Term::Small(1));
     if let Some(qe) = c_tuple(heap, q) {
+        if qe.len() == 4 && (c_is_atom(atoms, qe[0], b"b_generate") || c_is_atom(atoms, qe[0], b"b_generate_strict")) {
+            let is_strict = c_is_atom(atoms, qe[0], b"b_generate_strict");
+            // `<<PatElems>> <= BinExpr` -> recursive named_fun loop over binary segments!
+            if let Some(be) = c_tuple(heap, qe[2]) {
+                if be.len() == 3 && c_is_atom(atoms, be[0], b"bin") {
+                    let mut pelems = match list_to_vec(heap, be[2]) { Some(v) => v, None => Vec::new() };
+                    let rest_var_a = atoms.intern(b"__BgRest");
+                    let bin_var_a = atoms.intern(b"__BgBin");
+                    let loop_var_a = atoms.intern(b"__BgLoop");
+                    let rest_var = c_triple(heap, Term::Atom(atoms.intern(b"var")), Term::Small(1), Term::Atom(rest_var_a));
+                    let bin_var = c_triple(heap, Term::Atom(atoms.intern(b"var")), Term::Small(1), Term::Atom(bin_var_a));
+                    let loop_var = c_triple(heap, Term::Atom(atoms.intern(b"var")), Term::Small(1), Term::Atom(loop_var_a));
+                    // Append `__BgRest/bitstring` tail segment to `pelems`
+                    let mut tail_seg = Vec::new();
+                    tail_seg.push(Term::Atom(atoms.intern(b"bin_element")));
+                    tail_seg.push(Term::Small(1));
+                    tail_seg.push(rest_var);
+                    tail_seg.push(Term::Atom(atoms.intern(b"default")));
+                    tail_seg.push(heap.alloc_cons(Term::Atom(atoms.intern(b"bitstring")), Term::Nil));
+                    pelems.push(heap.alloc_tuple(tail_seg));
+                    let full_bin_pat = c_triple(
+                        heap,
+                        Term::Atom(atoms.intern(b"bin")),
+                        Term::Small(1),
+                        heap.alloc_list_from_slice(pelems.as_slice()),
+                    );
+                    // Recursive call `__BgLoop(__BgRest)`
+                    let mut rcall_v = Vec::new();
+                    rcall_v.push(Term::Atom(atoms.intern(b"call")));
+                    rcall_v.push(Term::Small(1));
+                    rcall_v.push(loop_var);
+                    rcall_v.push(heap.alloc_cons(rest_var, Term::Nil));
+                    let rcall = heap.alloc_tuple(rcall_v);
+                    // `Inner ++ __BgLoop(__BgRest)`
+                    let mut app_v = Vec::new();
+                    app_v.push(Term::Atom(atoms.intern(b"op")));
+                    app_v.push(Term::Small(1));
+                    app_v.push(Term::Atom(atoms.intern(b"++")));
+                    app_v.push(inner);
+                    app_v.push(rcall);
+                    let app_expr = heap.alloc_tuple(app_v);
+                    let mut c1_v = Vec::new();
+                    c1_v.push(Term::Atom(atoms.intern(b"clause")));
+                    c1_v.push(Term::Small(1));
+                    c1_v.push(heap.alloc_cons(full_bin_pat, Term::Nil));
+                    c1_v.push(Term::Nil);
+                    c1_v.push(heap.alloc_cons(app_expr, Term::Nil));
+                    let c1 = heap.alloc_tuple(c1_v);
+
+                    let cl_list = if is_strict {
+                        let empty_bin_pat = c_triple(heap, Term::Atom(atoms.intern(b"bin")), Term::Small(1), Term::Nil);
+                        let mut c2_v = Vec::new();
+                        c2_v.push(Term::Atom(atoms.intern(b"clause")));
+                        c2_v.push(Term::Small(1));
+                        c2_v.push(heap.alloc_cons(empty_bin_pat, Term::Nil));
+                        c2_v.push(Term::Nil);
+                        c2_v.push(heap.alloc_cons(empty_list, Term::Nil));
+                        let c2 = heap.alloc_tuple(c2_v);
+                        heap.alloc_cons(c1, heap.alloc_cons(c2, Term::Nil))
+                    } else {
+                        let wild = c_triple(heap, Term::Atom(atoms.intern(b"var")), Term::Small(1), Term::Atom(atoms.intern(b"_")));
+                        let mut c2_v = Vec::new();
+                        c2_v.push(Term::Atom(atoms.intern(b"clause")));
+                        c2_v.push(Term::Small(1));
+                        c2_v.push(heap.alloc_cons(wild, Term::Nil));
+                        c2_v.push(Term::Nil);
+                        c2_v.push(heap.alloc_cons(empty_list, Term::Nil));
+                        let c2 = heap.alloc_tuple(c2_v);
+                        heap.alloc_cons(c1, heap.alloc_cons(c2, Term::Nil))
+                    };
+                    let mut case_v = Vec::new();
+                    case_v.push(Term::Atom(atoms.intern(b"case")));
+                    case_v.push(Term::Small(1));
+                    case_v.push(bin_var);
+                    case_v.push(cl_list);
+                    let case_expr = heap.alloc_tuple(case_v);
+                    let mut fcl_v = Vec::new();
+                    fcl_v.push(Term::Atom(atoms.intern(b"clause")));
+                    fcl_v.push(Term::Small(1));
+                    fcl_v.push(heap.alloc_cons(bin_var, Term::Nil));
+                    fcl_v.push(Term::Nil);
+                    fcl_v.push(heap.alloc_cons(case_expr, Term::Nil));
+                    let fcl = heap.alloc_tuple(fcl_v);
+                    let mut nf_v = Vec::new();
+                    nf_v.push(Term::Atom(atoms.intern(b"named_fun")));
+                    nf_v.push(Term::Small(1));
+                    nf_v.push(Term::Atom(loop_var_a));
+                    nf_v.push(heap.alloc_cons(fcl, Term::Nil));
+                    let nf = heap.alloc_tuple(nf_v);
+                    let mut top_call = Vec::new();
+                    top_call.push(Term::Atom(atoms.intern(b"call")));
+                    top_call.push(Term::Small(1));
+                    top_call.push(nf);
+                    top_call.push(heap.alloc_cons(qe[3], Term::Nil));
+                    return heap.alloc_tuple(top_call);
+                }
+            }
+        }
         if qe.len() == 4 && (c_is_atom(atoms, qe[0], b"m_generate") || c_is_atom(atoms, qe[0], b"m_generate_strict")) {
             let is_strict = c_is_atom(atoms, qe[0], b"m_generate_strict");
             // `K := V <- MapExpr` -> `lists:flatmap(fun({K, V}) -> Inner [; (_) -> []] end, maps:to_list(MapExpr))`
