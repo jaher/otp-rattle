@@ -247,6 +247,120 @@ pub fn scan_erlang_tokens(
             while i < n && src[i] != b'\n' { i += 1; }
             continue;
         }
+        // OTP 27+ Sigils (`~"..."`, `~b"..."`, `~B"..."`, `~s"..."`, `~S"..."`, plus `~"""..."""`, `~/.../`)
+        if b == b'~' && i + 1 < n {
+            let sline = line;
+            let mut si = i + 1;
+            let mut is_str_sigil = false;
+            let mut is_verbatim = false;
+            let mut explicit_mod = false;
+            if src[si] == b'b' { explicit_mod = true; si += 1; }
+            else if src[si] == b'B' { explicit_mod = true; is_verbatim = true; si += 1; }
+            else if src[si] == b's' { explicit_mod = true; is_str_sigil = true; si += 1; }
+            else if src[si] == b'S' { explicit_mod = true; is_str_sigil = true; is_verbatim = true; si += 1; }
+            if si < n {
+                let dch = src[si];
+                let close_ch_opt: Option<u8> = if dch == b'"' { Some(b'"') }
+                    else if dch == b'/' { Some(b'/') }
+                    else if dch == b'(' { Some(b')') }
+                    else if dch == b'[' { Some(b']') }
+                    else if dch == b'{' { Some(b'}') }
+                    else if dch == b'<' { Some(b'>') }
+                    else if dch == b'|' { Some(b'|') }
+                    else if dch == b'\'' { Some(b'\'') }
+                    else if dch == b'`' { Some(b'`') }
+                    else if dch == b'#' { Some(b'#') }
+                    else { None };
+                if let Some(close_ch) = close_ch_opt {
+                    let mut sbytes: Vec<u8> = Vec::new();
+                    if dch == b'"' && si + 2 < n && src[si + 1] == b'"' && src[si + 2] == b'"' {
+                        // Triple-quoted sigil (default verbatim unless lowercase `b`/`s`)
+                        let verb = if explicit_mod { is_verbatim } else { true };
+                        let mut qcount: usize = 0;
+                        while si < n && src[si] == b'"' { qcount += 1; si += 1; }
+                        while si < n && (src[si] == b' ' || src[si] == b'\t' || src[si] == b'\r') { si += 1; }
+                        if si < n && src[si] == b'\n' { line += 1; si += 1; }
+                        let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+                        let mut cur_line: Vec<u8> = Vec::new();
+                        let mut found_end = false;
+                        let mut indent_len: usize = 0;
+                        while si < n {
+                            if src[si] == b'\n' {
+                                raw_lines.push(cur_line);
+                                cur_line = Vec::new();
+                                line += 1;
+                                si += 1;
+                                continue;
+                            }
+                            let mut only_ws = true;
+                            let mut wi: usize = 0;
+                            while wi < cur_line.len() {
+                                if cur_line[wi] != b' ' && cur_line[wi] != b'\t' { only_ws = false; break; }
+                                wi += 1;
+                            }
+                            if only_ws && src[si] == b'"' {
+                                let mut qc: usize = 0;
+                                while si + qc < n && src[si + qc] == b'"' { qc += 1; }
+                                if qc >= qcount {
+                                    indent_len = cur_line.len();
+                                    si += qcount;
+                                    found_end = true;
+                                    break;
+                                }
+                            }
+                            cur_line.push(src[si]);
+                            si += 1;
+                        }
+                        if !found_end { return Err((sline, copy_bytes(b"unterminated triple-quoted sigil"))); }
+                        let mut li: usize = 0;
+                        while li < raw_lines.len() {
+                            if li > 0 { sbytes.push(b'\n'); }
+                            let rl = raw_lines[li].as_slice();
+                            let mut st: usize = 0;
+                            while st < indent_len && st < rl.len() && (rl[st] == b' ' || rl[st] == b'\t') { st += 1; }
+                            let mut k = st;
+                            while k < rl.len() {
+                                if !verb && rl[k] == b'\\' && k + 1 < rl.len() {
+                                    k += 1;
+                                    sbytes.push(scan_escape(rl, &mut k));
+                                } else {
+                                    if rl[k] != b'\r' { sbytes.push(rl[k]); }
+                                    k += 1;
+                                }
+                            }
+                            li += 1;
+                        }
+                        i = si;
+                    } else {
+                        si += 1;
+                        while si < n && src[si] != close_ch {
+                            if !is_verbatim && src[si] == b'\\' {
+                                si += 1;
+                                sbytes.push(scan_escape(src, &mut si));
+                            } else {
+                                if src[si] == b'\n' { line += 1; }
+                                sbytes.push(src[si]);
+                                si += 1;
+                            }
+                        }
+                        if si >= n { return Err((sline, copy_bytes(b"unterminated sigil"))); }
+                        i = si + 1;
+                    }
+                    if is_str_sigil {
+                        let cl = w6_charlist(heap, sbytes.as_slice());
+                        toks.push(w6_triple(heap, w6_atom(atoms, b"string"), Term::Small(sline), cl));
+                    } else {
+                        toks.push(w6_pair(heap, w6_atom(atoms, b"<<"), Term::Small(sline)));
+                        if !sbytes.is_empty() {
+                            let cl = w6_charlist(heap, sbytes.as_slice());
+                            toks.push(w6_triple(heap, w6_atom(atoms, b"string"), Term::Small(sline), cl));
+                        }
+                        toks.push(w6_pair(heap, w6_atom(atoms, b">>"), Term::Small(sline)));
+                    }
+                    continue;
+                }
+            }
+        }
         // Triple-quoted string literal `"""..."""` (OTP 27+ EEP 64)
         if b == b'"' && i + 2 < n && src[i + 1] == b'"' && src[i + 2] == b'"' {
             let sline = line;
@@ -1234,27 +1348,55 @@ fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> 
         if ts.eat(heap, atoms, b"catch") {
             loop {
                 let cl = ts.peek_line(heap);
-                let p1 = parse_expr_prec(heap, atoms, ts, 0)?;
-                // `Class:Reason` or `Class:Reason:Stack` was parsed as nested `{remote, ...}`; unpack!
                 let mut cls_p = w6_triple(heap, w6_atom(atoms, b"atom"), cl, w6_atom(atoms, b"throw"));
-                let mut rsn_p = p1;
                 let mut stk_p = w6_triple(heap, w6_atom(atoms, b"var"), cl, w6_atom(atoms, b"_"));
-                let u1: Option<(Term, Term)> = match w6_tuple(heap, p1) {
-                    Some(es) if es.len() == 4 && w6_is_atom(atoms, es[0], b"remote") => Some((es[2], es[3])),
-                    _ => None,
+                let has_class = match ts.peek() {
+                    Some(t0) => {
+                        let is_cls_tok = match w6_tuple(heap, t0) {
+                            Some(es) if es.len() == 3 => w6_is_atom(atoms, es[0], b"atom") || w6_is_atom(atoms, es[0], b"var"),
+                            _ => false,
+                        };
+                        if is_cls_tok && ts.pos + 1 < ts.toks.len() {
+                            match w6_tuple(heap, ts.toks[ts.pos + 1]) {
+                                Some(es) if !es.is_empty() && w6_is_atom(atoms, es[0], b":") => true,
+                                _ => false,
+                            }
+                        } else { false }
+                    }
+                    None => false,
                 };
-                if let Some((a, b)) = u1 {
-                    let u2: Option<(Term, Term)> = match w6_tuple(heap, a) {
+                if has_class {
+                    if let Some(ct) = ts.next_tok() { cls_p = ct; }
+                    let _ = ts.next_tok(); // eat ':'
+                }
+                let mut rsn_p = parse_expr_prec(heap, atoms, ts, 0)?;
+                if ts.eat(heap, atoms, b":") {
+                    stk_p = parse_expr_prec(heap, atoms, ts, 0)?;
+                } else {
+                    // Unwrap trailing `Reason:Stack` or `Pat = Var:Stack` parsed as `{remote, ...}`
+                    let rem_opt: Option<(Term, Term)> = match w6_tuple(heap, rsn_p) {
                         Some(es) if es.len() == 4 && w6_is_atom(atoms, es[0], b"remote") => Some((es[2], es[3])),
                         _ => None,
                     };
-                    if let Some((c, r)) = u2 {
-                        cls_p = c;
+                    if let Some((r, s)) = rem_opt {
                         rsn_p = r;
-                        stk_p = b;
+                        stk_p = s;
                     } else {
-                        cls_p = a;
-                        rsn_p = b;
+                        let match_rem: Option<(Term, Term, Term, Term)> = match w6_tuple(heap, rsn_p) {
+                            Some(es) if es.len() == 4 && w6_is_atom(atoms, es[0], b"match") => {
+                                match w6_tuple(heap, es[3]) {
+                                    Some(re) if re.len() == 4 && w6_is_atom(atoms, re[0], b"remote") => {
+                                        Some((es[1], es[2], re[2], re[3]))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((ml, lhs, r, s)) = match_rem {
+                            rsn_p = w6_quad(heap, w6_atom(atoms, b"match"), ml, lhs, r);
+                            stk_p = s;
+                        }
                     }
                 }
                 let pat = w6_triple(heap, w6_atom(atoms, b"tuple"), cl, w6_vec_list(heap, &[cls_p, rsn_p, stk_p]));
@@ -1560,11 +1702,34 @@ pub fn parse_one_form(heap: &mut Heap, atoms: &mut AtomTable, toks: Vec<Term>) -
             || w6_is_atom(atoms, aname, b"callback") || w6_is_atom(atoms, aname, b"optional_callbacks")
             || w6_is_atom(atoms, aname, b"moduledoc") || w6_is_atom(atoms, aname, b"doc")
             || w6_is_atom(atoms, aname, b"dialyzer") || w6_is_atom(atoms, aname, b"feature")
-            || w6_is_atom(atoms, aname, b"on_load") || w6_is_atom(atoms, aname, b"import")
+            || w6_is_atom(atoms, aname, b"on_load")
         {
             return Ok(w6_quad(heap, w6_atom(atoms, b"attribute"), l, aname, Term::Nil));
         }
         if !ts.eat(heap, atoms, b"(") { return Err(w6_charlist(heap, b"expected (")); }
+        if w6_is_atom(atoms, aname, b"import") {
+            let mt = match ts.next_tok() { Some(t) => t, None => return Err(w6_charlist(heap, b"expected mod")) };
+            let ma = match w6_tuple(heap, mt) { Some(es) if es.len() == 3 => es[2], _ => mt };
+            let _ = ts.eat(heap, atoms, b",");
+            let mut fas: Vec<Term> = Vec::new();
+            if ts.eat(heap, atoms, b"[") && !ts.eat(heap, atoms, b"]") {
+                loop {
+                    let ft = match ts.next_tok() { Some(t) => t, None => return Err(w6_charlist(heap, b"expected fun")) };
+                    if !ts.eat(heap, atoms, b"/") { return Err(w6_charlist(heap, b"expected /")); }
+                    let at = match ts.next_tok() { Some(t) => t, None => return Err(w6_charlist(heap, b"expected arity")) };
+                    let fa = match w6_tuple(heap, ft) { Some(es) if es.len() == 3 => es[2], _ => ft };
+                    let av = match w6_tuple(heap, at) { Some(es) if es.len() == 3 => es[2], _ => at };
+                    fas.push(w6_pair(heap, fa, av));
+                    if !ts.eat(heap, atoms, b",") { break; }
+                }
+                let _ = ts.eat(heap, atoms, b"]");
+            }
+            let _ = ts.eat(heap, atoms, b")");
+            let _ = ts.eat(heap, atoms, b"dot");
+            let fl = w6_vec_list(heap, fas.as_slice());
+            let val = w6_pair(heap, ma, fl);
+            return Ok(w6_quad(heap, w6_atom(atoms, b"attribute"), l, aname, val));
+        }
         if w6_is_atom(atoms, aname, b"export") || w6_is_atom(atoms, aname, b"export_type") {
             if !ts.eat(heap, atoms, b"[") { return Err(w6_charlist(heap, b"expected [")); }
             let mut fas: Vec<Term> = Vec::new();
