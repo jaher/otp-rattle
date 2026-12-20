@@ -10,7 +10,9 @@
 --   ↔ `erts/emulator/beam/beam_file.c`
 -- - Closure free-variable capture arity conservation: `crates/beam_vm/src/compiler.rt` (`PendingLambda`)
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use Bool, cond, true
 from std.Path use refl, ◌≡◌
 
 -- ---------------------------------------------------------------------------
@@ -142,3 +144,65 @@ closure_total_arity user_ar num_free = user_ar + num_free
 pub closure_arity_roundtrip : (u : ℕ) → (f : ℕ)
     → (closure_total_arity u f) - f ≡ u
 closure_arity_roundtrip _ _ = grind
+
+-- ---------------------------------------------------------------------------
+-- 5. `put_tuple2` Non-Empty Arity Safety (`compiler.rt` ↔ Audit Entry 008)
+--    Empty tuples `{}` MUST lower to `{move, {literal, {}}, Dst}`, never
+--    `{put_tuple2, Dst, {list, []}}` (which crashes OTP 29.2 JIT!).
+-- ---------------------------------------------------------------------------
+
+pub data TupleEmitKind : Type 0 where
+  emit_empty_lit : TupleEmitKind
+  emit_put_tuple2 : ℕ → TupleEmitKind  -- `emit_put_tuple2 k` encodes arity `suc k >= 1`
+
+abbrev pub lower_tuple : ℕ → TupleEmitKind
+lower_tuple zero = emit_empty_lit
+lower_tuple (suc k) = emit_put_tuple2 k
+
+abbrev pub emitted_tuple_arity : TupleEmitKind → ℕ
+emitted_tuple_arity emit_empty_lit = 0
+emitted_tuple_arity (emit_put_tuple2 k) = suc k
+
+abbrev pub tuple_emit_is_safe : TupleEmitKind → Bool
+tuple_emit_is_safe emit_empty_lit = true
+tuple_emit_is_safe (emit_put_tuple2 _) = true
+
+-- Theorem 9: Tuple lowering preserves exact arity for all `n : ℕ`.
+pub lower_tuple_preserves_arity : (n : ℕ) → emitted_tuple_arity (lower_tuple n) ≡ n
+lower_tuple_preserves_arity zero = refl
+lower_tuple_preserves_arity (suc _) = refl
+
+-- Theorem 10: Every `emit_put_tuple2 k` has arity strictly >= 1 (1 <= suc k).
+pub put_tuple2_nonzero_arity : (k : ℕ) → 1 ≤ emitted_tuple_arity (emit_put_tuple2 k)
+put_tuple2_nonzero_arity _ = grind
+
+-- Theorem 11: `test_heap` words `(suc k) + 1` for `put_tuple2` is always >= 2.
+pub put_tuple2_heap_words_ge_2 : (k : ℕ) → 2 ≤ (emitted_tuple_arity (emit_put_tuple2 k)) + 1
+put_tuple2_heap_words_ge_2 _ = grind
+
+-- ---------------------------------------------------------------------------
+-- 6. Y-Register Frame High-Water Mark & Branch Reuse (`FuncGen.max_y`)
+--    Reusing `next_y` across disjoint branches keeps `frame_size = max_y`
+--    valid for every branch (`branch_y <= max_y`) while staying < MAX_REG.
+-- ---------------------------------------------------------------------------
+
+abbrev pub max_y_update : ℕ → ℕ → ℕ
+max_y_update cur_max next_y = cond (leb cur_max next_y) next_y cur_max
+
+-- Theorem 12: High-water mark never decreases (`cur_max <= max_y_update cur_max next_y`).
+pub max_y_monotone_left : (m : ℕ) → (n : ℕ) → m ≤ max_y_update m n
+max_y_monotone_left _ _ = grind
+
+-- Theorem 13: High-water mark always covers the newly allocated slot (`next_y <= max_y_update cur_max next_y`).
+pub max_y_covers_alloc : (m : ℕ) → (n : ℕ) → n ≤ max_y_update m n
+max_y_covers_alloc _ _ = grind
+
+-- Theorem 14: Two disjoint branches using `b1` and `b2` slots both fit inside
+-- `frame_size = max_y_update (max_y_update base b1) b2`, saving `b1 + b2 - max(b1, b2)` Y regs.
+pub branch_reuse_fits_b1 : (base : ℕ) → (b1 : ℕ) → (b2 : ℕ)
+    → b1 ≤ max_y_update (max_y_update base b1) b2
+branch_reuse_fits_b1 _ _ _ = grind
+
+pub branch_reuse_fits_b2 : (base : ℕ) → (b1 : ℕ) → (b2 : ℕ)
+    → b2 ≤ max_y_update (max_y_update base b1) b2
+branch_reuse_fits_b2 _ _ _ = grind

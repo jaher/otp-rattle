@@ -122,4 +122,20 @@
 
 ---
 
-*Summary: 0 upstream OTP 29.2 bugs claimed to date; 7 model-fidelity & formal-boundary cross-checks executed against live Erlang/OTP 29.2 (kept strictly local in `bugs/`).*
+## Audit Entry 008 — Real Upstream OTP 29.2 VM Crash: `beam_validator` & `beam_load` Accept `{put_tuple2, Dst, {list, []}}` (JIT Heap Corruption + OOM/SIGSEGV)
+
+- **Date**: 2026-12-20
+- **Discovery Source**: Rattle BEAM compiler (`crates/beam_vm/src/compiler.rt`) compiling unmodified `WhatsApp/waraft/src/wa_raft_server.erl` (`?NOTIFY_TERM` empty tuple `{}`), cross-tested on real Erlang/OTP 29.2 (`erts-17.1.3`)
+- **OTP C / Erlang Sources**: `lib/compiler/src/beam_validator.erl`, `erts/emulator/beam/beam_load.c`, `erts/emulator/beam/jit/*/instr_common.cpp` (`emit_put_tuple2`)
+- **Full Local Report & Minimal Reproducer**: [`bugs/OTP_29_2_PUT_TUPLE2_EMPTY_LIST_CRASH.md`](OTP_29_2_PUT_TUPLE2_EMPTY_LIST_CRASH.md) (**STRICTLY LOCAL — NOT REPORTED UPSTREAM**)
+- **Observed OTP 29.2 Result (Pure OTP `from_asm`, Zero Rattle)**:
+  - `beam_validator:validate(Asm, strong)` -> `ok`
+  - `compile:forms(Asm, [from_asm, binary])` -> `{ok, put_tuple2_zero_repro, <<372 bytes>>}`
+  - `code:load_binary/3` -> `{module, put_tuple2_zero_repro}` (JIT-compiled with zero error)
+  - Calling `put_tuple2_zero_repro:mk()` -> **`eheap_alloc: Cannot allocate 30816610217768 bytes of memory (of type "heap_frag")`** (exit 1; `SIGSEGV` / exit 139 when sent across processes).
+- **Classification**: **CONFIRMED UPSTREAM ERLANG/OTP 29.2 BUG (Validator/Loader Soundness + JIT Memory Corruption — Kept Strictly Local Per User Order)**.
+  - Also fixed in `crates/beam_vm/src/compiler.rt` (`compile_expr` + `compile_guard_val`) to emit `{move, {literal, {}}, Dst}` matching `erlc`.
+
+---
+
+*Summary: 1 confirmed upstream Erlang/OTP 29.2 bug reproduced locally (Audit Entry 008 — NOT reported upstream, awaiting user review); 8 model-fidelity & formal-boundary cross-checks executed against live Erlang/OTP 29.2 (kept strictly local in `bugs/`).*

@@ -20,8 +20,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEAM_VM="${BEAM_VM_BIN:-$ROOT/build/beam_vm.x86_64}"
 QEMU="${QEMU_X86_64:-qemu-x86_64}"
-TEST_EBIN="$ROOT/beam_tests/ebin"
-WARAFT_EBIN="$ROOT/waraft/ebin"
+TEST_EBIN="${TEST_EBIN:-$ROOT/beam_tests/ebin}"
+WARAFT_EBIN="${WARAFT_EBIN:-$ROOT/waraft/ebin}"
 
 OTP_STDLIB="${OTP_STDLIB_EBIN:-$(erl -noshell -eval 'io:format("~s", [code:lib_dir(stdlib, ebin)]), halt().')}"
 OTP_KERNEL="${OTP_KERNEL_EBIN:-$(erl -noshell -eval 'io:format("~s", [code:lib_dir(kernel, ebin)]), halt().')}"

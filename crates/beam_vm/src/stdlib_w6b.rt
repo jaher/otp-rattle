@@ -16,6 +16,7 @@ use crate::atom::{
 use crate::bifs_data::{collect_iolist, list_to_vec};
 use crate::bifs_math::{BifResult, bool_term};
 use crate::bs::BitWriter;
+use crate::compiler::ms_parse_transform_forms;
 use crate::heap::{FunObj, HeapObj, Term};
 use crate::stdlib_w6a::{
     dispatch_erl_expand_records, dispatch_erl_lint, dispatch_erl_parse, dispatch_erl_pp,
@@ -1182,7 +1183,8 @@ fn dispatch_ms_transform_vm(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term
         return BifResult::Ok(e6_charlist(vm, pidx, b"ms_transform error"));
     }
     if bytes_eq(f, b"parse_transform") && args.len() == 2 {
-        return BifResult::Ok(args[0]);
+        let out = ms_parse_transform_forms(&mut vm.procs[pidx].heap, &mut vm.atoms, args[0]);
+        return BifResult::Ok(out);
     }
     if bytes_eq(f, b"transform_from_shell") && args.len() == 3 {
         let clauses = e6_list(vm, pidx, args[1]);

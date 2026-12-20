@@ -8,9 +8,10 @@ use crate::atom::{
 };
 use crate::bifs_data::{collect_iolist, list_to_vec};
 use crate::bifs_math::{BifResult, bool_term};
+use crate::bigint::{bigint_add, bigint_mul, bigint_neg, term_to_bigint};
 use crate::heap::{Heap, HeapObj, Term};
 use crate::softfloat::{f64_div, f64_from_i64, f64_mul, f64_neg};
-use crate::term::term_cmp;
+use crate::term::{bigint_to_term, i64_to_bigint, term_cmp};
 
 // ── Shared helpers ──────────────────────────────────────────────────────────
 
@@ -103,11 +104,11 @@ fn w6_push_i64(out: &mut Vec<u8>, n: i64) {
 // ── Native `erl_scan` (16/16) ───────────────────────────────────────────────
 
 pub fn is_erl_reserved_word(s: &[u8]) -> bool {
-    let words: [&[u8]; 27] = [
+    let words: [&[u8]; 29] = [
         b"after", b"and", b"andalso", b"band", b"begin", b"bnot", b"bor",
-        b"bsl", b"bsr", b"bxor", b"case", b"catch", b"cond", b"div", b"end",
-        b"fun", b"if", b"let", b"not", b"of", b"or", b"orelse", b"receive",
-        b"rem", b"try", b"when", b"xor",
+        b"bsl", b"bsr", b"bxor", b"case", b"catch", b"cond", b"div", b"else",
+        b"end", b"fun", b"if", b"let", b"maybe", b"not", b"of", b"or", b"orelse",
+        b"receive", b"rem", b"try", b"when", b"xor",
     ];
     let mut i: usize = 0;
     while i < words.len() {
@@ -361,7 +362,7 @@ pub fn scan_erlang_tokens(
             let start = i;
             while i < n && (is_digit(src[i]) || src[i] == b'_') { i += 1; }
             if i < n && src[i] == b'#' {
-                // Base#Digits
+                // Base#Digits (supports BigInt literals like `16#8000000000000000`)
                 let mut base: i64 = 0;
                 let mut k = start;
                 while k < i {
@@ -369,17 +370,21 @@ pub fn scan_erlang_tokens(
                     k += 1;
                 }
                 i += 1;
-                let mut val: i64 = 0;
+                let base_bi = i64_to_bigint(base);
+                let mut bi = i64_to_bigint(0);
                 while i < n && (is_ident_cont(src[i]) || src[i] == b'_') {
                     if src[i] == b'_' { i += 1; continue; }
                     let d = if src[i] >= b'0' && src[i] <= b'9' { (src[i] - b'0') as i64 }
                         else if src[i] >= b'a' && src[i] <= b'z' { 10 + ((src[i] - b'a') as i64) }
                         else if src[i] >= b'A' && src[i] <= b'Z' { 10 + ((src[i] - b'A') as i64) }
                         else { break };
-                    val = val * base + d;
+                    let prod = bigint_mul(&bi, &base_bi);
+                    let d_bi = i64_to_bigint(d);
+                    bi = bigint_add(&prod, &d_bi);
                     i += 1;
                 }
-                toks.push(w6_triple(heap, w6_atom(atoms, b"integer"), Term::Small(nline), Term::Small(val)));
+                let val_t = bigint_to_term(heap, bi);
+                toks.push(w6_triple(heap, w6_atom(atoms, b"integer"), Term::Small(nline), val_t));
                 continue;
             }
             if i + 1 < n && src[i] == b'.' && is_digit(src[i + 1]) {
@@ -398,13 +403,32 @@ pub fn scan_erlang_tokens(
                 toks.push(w6_triple(heap, w6_atom(atoms, b"float"), Term::Small(nline), ft));
                 continue;
             }
-            let mut val: i64 = 0;
+            let mut ndigs: usize = 0;
             let mut k = start;
-            while k < i {
-                if src[k] != b'_' { val = val * 10 + ((src[k] - b'0') as i64); }
-                k += 1;
-            }
-            toks.push(w6_triple(heap, w6_atom(atoms, b"integer"), Term::Small(nline), Term::Small(val)));
+            while k < i { if src[k] != b'_' { ndigs += 1; } k += 1; }
+            let val_t = if ndigs <= 18 {
+                let mut val: i64 = 0;
+                k = start;
+                while k < i {
+                    if src[k] != b'_' { val = val * 10 + ((src[k] - b'0') as i64); }
+                    k += 1;
+                }
+                Term::Small(val)
+            } else {
+                let ten_bi = i64_to_bigint(10);
+                let mut bi = i64_to_bigint(0);
+                k = start;
+                while k < i {
+                    if src[k] != b'_' {
+                        let prod = bigint_mul(&bi, &ten_bi);
+                        let d_bi = i64_to_bigint((src[k] - b'0') as i64);
+                        bi = bigint_add(&prod, &d_bi);
+                    }
+                    k += 1;
+                }
+                bigint_to_term(heap, bi)
+            };
+            toks.push(w6_triple(heap, w6_atom(atoms, b"integer"), Term::Small(nline), val_t));
             continue;
         }
         // Unquoted atom or reserved word
@@ -662,6 +686,14 @@ fn parse_expr_prec(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream, m
             ts.pos += 1;
             let rhs = parse_expr_prec(heap, atoms, ts, 100)?;
             lhs = w6_quad(heap, w6_atom(atoms, b"match"), l, lhs, rhs);
+            continue;
+        }
+        if bytes_eq(tag.as_slice(), b"?=") {
+            if 100 < min_prec { break; }
+            let l = ts.peek_line(heap);
+            ts.pos += 1;
+            let rhs = parse_expr_prec(heap, atoms, ts, 100)?;
+            lhs = w6_quad(heap, w6_atom(atoms, b"maybe_match"), l, lhs, rhs);
             continue;
         }
         if bytes_eq(tag.as_slice(), b"!") {
@@ -926,18 +958,30 @@ fn parse_comp_quals(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) 
         let ql = ts.peek_line(heap);
         let q1 = parse_expr_prec(heap, atoms, ts, 0)?;
         if ts.eat(heap, atoms, b":=") {
-            // Map generator `K := V <- MapExpr`
+            // Map generator `K := V <- MapExpr` or strict `K := V <:- MapExpr`
             let vpat = parse_expr_prec(heap, atoms, ts, 0)?;
-            if !ts.eat(heap, atoms, b"<-") { return Err(w6_charlist(heap, b"expected <- after :=")); }
+            let gtag = if ts.eat(heap, atoms, b"<-") {
+                b"m_generate".as_slice()
+            } else if ts.eat(heap, atoms, b"<:-") {
+                b"m_generate_strict".as_slice()
+            } else {
+                return Err(w6_charlist(heap, b"expected <- or <:- after :="));
+            };
             let mexpr = parse_expr_prec(heap, atoms, ts, 0)?;
             let mf = w6_quad(heap, w6_atom(atoms, b"map_field_exact"), ql, q1, vpat);
-            quals.push(w6_quad(heap, w6_atom(atoms, b"m_generate"), ql, mf, mexpr));
+            quals.push(w6_quad(heap, w6_atom(atoms, gtag), ql, mf, mexpr));
         } else if ts.eat(heap, atoms, b"<-") {
             let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
             quals.push(w6_quad(heap, w6_atom(atoms, b"generate"), ql, q1, q2));
+        } else if ts.eat(heap, atoms, b"<:-") {
+            let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
+            quals.push(w6_quad(heap, w6_atom(atoms, b"generate_strict"), ql, q1, q2));
         } else if ts.eat(heap, atoms, b"<=") {
             let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
             quals.push(w6_quad(heap, w6_atom(atoms, b"b_generate"), ql, q1, q2));
+        } else if ts.eat(heap, atoms, b"<:=") {
+            let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
+            quals.push(w6_quad(heap, w6_atom(atoms, b"b_generate_strict"), ql, q1, q2));
         } else {
             quals.push(q1);
         }
@@ -1073,6 +1117,24 @@ fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> 
         let body = parse_expr_seq(heap, atoms, ts)?;
         if !ts.eat(heap, atoms, b"end") { return Err(w6_charlist(heap, b"expected end")); }
         return Ok(w6_triple(heap, w6_atom(atoms, b"block"), l, body));
+    }
+    // `maybe Exprs [else Clauses] end` (EEP 49)
+    if ts.eat(heap, atoms, b"maybe") {
+        let body = parse_expr_seq(heap, atoms, ts)?;
+        if ts.eat(heap, atoms, b"else") {
+            let el = ts.peek_line(heap);
+            let mut clauses: Vec<Term> = Vec::new();
+            loop {
+                clauses.push(parse_clause(heap, atoms, ts, false)?);
+                if !ts.eat(heap, atoms, b";") { break; }
+            }
+            if !ts.eat(heap, atoms, b"end") { return Err(w6_charlist(heap, b"expected end")); }
+            let cl_l = w6_vec_list(heap, clauses.as_slice());
+            let else_node = w6_triple(heap, w6_atom(atoms, b"else"), el, cl_l);
+            return Ok(w6_quad(heap, w6_atom(atoms, b"maybe"), l, body, else_node));
+        }
+        if !ts.eat(heap, atoms, b"end") { return Err(w6_charlist(heap, b"expected end")); }
+        return Ok(w6_triple(heap, w6_atom(atoms, b"maybe"), l, body));
     }
     // `case Expr of Clauses end`
     if ts.eat(heap, atoms, b"case") {
@@ -1337,19 +1399,34 @@ pub fn erl_parse_normalise(heap: &mut Heap, atoms: &mut AtomTable, ast: Term) ->
     if es.len() == 4 && w6_is_atom(atoms, es[0], b"op") {
         let v = erl_parse_normalise(heap, atoms, es[3])?;
         if w6_is_atom(atoms, es[2], b"-") {
-            match v {
-                Term::Small(n) => return Ok(Term::Small(-n)),
-                Term::Boxed(idx) => {
-                    if let Some(HeapObj::Float(bits)) = heap.get(idx) {
-                        let nb = f64_neg(*bits);
-                        return Ok(heap.alloc_float(nb));
-                    }
+            if let Some(bi) = term_to_bigint(heap, v) {
+                return Ok(bigint_to_term(heap, bigint_neg(&bi)));
+            }
+            if let Term::Boxed(idx) = v {
+                if let Some(HeapObj::Float(bits)) = heap.get(idx) {
+                    let nb = f64_neg(*bits);
+                    return Ok(heap.alloc_float(nb));
                 }
-                _ => {}
             }
         }
         if w6_is_atom(atoms, es[2], b"+") {
             return Ok(v);
+        }
+    }
+    if es.len() == 5 && w6_is_atom(atoms, es[0], b"op") {
+        let a = erl_parse_normalise(heap, atoms, es[3])?;
+        let b = erl_parse_normalise(heap, atoms, es[4])?;
+        if let (Term::Small(x), Term::Small(y)) = (a, b) {
+            if w6_is_atom(atoms, es[2], b"+") { return Ok(Term::Small(x + y)); }
+            if w6_is_atom(atoms, es[2], b"-") { return Ok(Term::Small(x - y)); }
+            if w6_is_atom(atoms, es[2], b"*") { return Ok(Term::Small(x * y)); }
+            if w6_is_atom(atoms, es[2], b"div") && y != 0 { return Ok(Term::Small(x / y)); }
+            if w6_is_atom(atoms, es[2], b"rem") && y != 0 { return Ok(Term::Small(x % y)); }
+            if w6_is_atom(atoms, es[2], b"band") { return Ok(Term::Small(x & y)); }
+            if w6_is_atom(atoms, es[2], b"bor") { return Ok(Term::Small(x | y)); }
+            if w6_is_atom(atoms, es[2], b"bxor") { return Ok(Term::Small(x ^ y)); }
+            if w6_is_atom(atoms, es[2], b"bsl") && y >= 0 && y < 63 { return Ok(Term::Small(x << (y as u32))); }
+            if w6_is_atom(atoms, es[2], b"bsr") && y >= 0 && y < 63 { return Ok(Term::Small(x >> (y as u32))); }
         }
     }
     Err(Term::Atom(ATOM_BADARG))
@@ -2034,7 +2111,11 @@ pub fn dispatch_erl_expand_records(heap: &mut Heap, atoms: &mut AtomTable, f: &[
                             let mut fvec: Vec<(Term, Term)> = Vec::new();
                             let mut k: usize = 0;
                             while k < fs.len() {
-                                if let Some(fe) = w6_tuple(heap, fs[k]) {
+                                let raw_field = match w6_tuple(heap, fs[k]) {
+                                    Some(te) if te.len() == 3 && w6_is_atom(atoms, te[0], b"typed_record_field") => te[1],
+                                    _ => fs[k],
+                                };
+                                if let Some(fe) = w6_tuple(heap, raw_field) {
                                     if fe.len() >= 3 && w6_is_atom(atoms, fe[0], b"record_field") {
                                         let fnm = match w6_tuple(heap, fe[2]) { Some(ne) if ne.len() == 3 => ne[2], _ => fe[2] };
                                         let def = if fe.len() == 4 { fe[3] } else { w6_triple(heap, w6_atom(atoms, b"atom"), fe[1], Term::Atom(ATOM_UNDEFINED)) };
@@ -2080,14 +2161,18 @@ fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs:
         let b2 = expand_records_node(heap, atoms, es[4], defs, false);
         return w6_quin(heap, es[0], es[1], p2, g2, b2);
     }
-    // Match `{match, L, LHS, RHS}`: LHS is in pattern context!
-    if es.len() == 4 && w6_is_atom(atoms, es[0], b"match") {
+    // Match / Maybe-match `{match|maybe_match, L, LHS, RHS}`: LHS is in pattern context!
+    if es.len() == 4 && (w6_is_atom(atoms, es[0], b"match") || w6_is_atom(atoms, es[0], b"maybe_match")) {
         let lhs = expand_records_node(heap, atoms, es[2], defs, true);
         let rhs = expand_records_node(heap, atoms, es[3], defs, in_pat);
         return w6_quad(heap, es[0], es[1], lhs, rhs);
     }
-    // Comprehension generator `{generate|b_generate|m_generate, L, Pat, Expr}`
-    if es.len() == 4 && (w6_is_atom(atoms, es[0], b"generate") || w6_is_atom(atoms, es[0], b"b_generate") || w6_is_atom(atoms, es[0], b"m_generate")) {
+    // Comprehension generator `{generate|b_generate|m_generate|*_strict, L, Pat, Expr}`
+    if es.len() == 4 && (
+        w6_is_atom(atoms, es[0], b"generate") || w6_is_atom(atoms, es[0], b"generate_strict")
+        || w6_is_atom(atoms, es[0], b"b_generate") || w6_is_atom(atoms, es[0], b"b_generate_strict")
+        || w6_is_atom(atoms, es[0], b"m_generate") || w6_is_atom(atoms, es[0], b"m_generate_strict")
+    ) {
         let pat = expand_records_node(heap, atoms, es[2], defs, true);
         let exp = expand_records_node(heap, atoms, es[3], defs, false);
         return w6_quad(heap, es[0], es[1], pat, exp);
