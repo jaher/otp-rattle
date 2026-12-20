@@ -246,6 +246,65 @@ pub fn scan_erlang_tokens(
             while i < n && src[i] != b'\n' { i += 1; }
             continue;
         }
+        // Triple-quoted string literal `"""..."""` (OTP 27+ EEP 64)
+        if b == b'"' && i + 2 < n && src[i + 1] == b'"' && src[i + 2] == b'"' {
+            let sline = line;
+            let mut qcount: usize = 0;
+            while i < n && src[i] == b'"' { qcount += 1; i += 1; }
+            // Skip trailing horizontal whitespace and mandatory newline after opening quotes
+            while i < n && (src[i] == b' ' || src[i] == b'\t' || src[i] == b'\r') { i += 1; }
+            if i < n && src[i] == b'\n' { line += 1; i += 1; }
+            let mut raw_lines: Vec<Vec<u8>> = Vec::new();
+            let mut cur_line: Vec<u8> = Vec::new();
+            let mut found_end = false;
+            let mut indent_len: usize = 0;
+            while i < n {
+                if src[i] == b'\n' {
+                    raw_lines.push(cur_line);
+                    cur_line = Vec::new();
+                    line += 1;
+                    i += 1;
+                    continue;
+                }
+                // Check if current line is `[spaces/tabs] + qcount * '"'`
+                let mut only_ws = true;
+                let mut wi: usize = 0;
+                while wi < cur_line.len() {
+                    if cur_line[wi] != b' ' && cur_line[wi] != b'\t' { only_ws = false; break; }
+                    wi += 1;
+                }
+                if only_ws && src[i] == b'"' {
+                    let mut qc: usize = 0;
+                    while i + qc < n && src[i + qc] == b'"' { qc += 1; }
+                    if qc >= qcount {
+                        indent_len = cur_line.len();
+                        i += qcount;
+                        found_end = true;
+                        break;
+                    }
+                }
+                cur_line.push(src[i]);
+                i += 1;
+            }
+            if !found_end { return Err((sline, copy_bytes(b"unterminated triple-quoted string"))); }
+            let mut sbytes: Vec<u8> = Vec::new();
+            let mut li: usize = 0;
+            while li < raw_lines.len() {
+                if li > 0 { sbytes.push(b'\n'); }
+                let rl = raw_lines[li].as_slice();
+                let mut st: usize = 0;
+                while st < indent_len && st < rl.len() && (rl[st] == b' ' || rl[st] == b'\t') { st += 1; }
+                let mut k = st;
+                while k < rl.len() {
+                    if rl[k] != b'\r' { sbytes.push(rl[k]); }
+                    k += 1;
+                }
+                li += 1;
+            }
+            let cl = w6_charlist(heap, sbytes.as_slice());
+            toks.push(w6_triple(heap, w6_atom(atoms, b"string"), Term::Small(sline), cl));
+            continue;
+        }
         // String literal `"..."`
         if b == b'"' {
             let sline = line;
@@ -741,6 +800,25 @@ fn parse_record_fields(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStrea
             } else {
                 w6_triple(heap, w6_atom(atoms, b"atom"), fl, Term::Atom(ATOM_UNDEFINED))
             };
+            // Skip optional typed record field annotation `:: Type` up to top-level `,` or `}`
+            if ts.eat(heap, atoms, b"::") {
+                let mut depth: i64 = 0;
+                while ts.pos < ts.toks.len() {
+                    if depth == 0 && (ts.is_tag(heap, atoms, b",") || ts.is_tag(heap, atoms, b"}")) {
+                        break;
+                    }
+                    if ts.is_tag(heap, atoms, b"(") || ts.is_tag(heap, atoms, b"{")
+                        || ts.is_tag(heap, atoms, b"[") || ts.is_tag(heap, atoms, b"<<")
+                    {
+                        depth += 1;
+                    } else if ts.is_tag(heap, atoms, b")") || ts.is_tag(heap, atoms, b"}")
+                        || ts.is_tag(heap, atoms, b"]") || ts.is_tag(heap, atoms, b">>")
+                    {
+                        depth -= 1;
+                    }
+                    let _ = ts.next_tok();
+                }
+            }
             fields.push(w6_quad(heap, w6_atom(atoms, b"record_field"), fl, fname, val));
             if !ts.eat(heap, atoms, b",") { break; }
         }
@@ -842,6 +920,58 @@ fn parse_bin_fields(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) 
     Ok(w6_vec_list(heap, fields.as_slice()))
 }
 
+fn parse_comp_quals(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> Result<Term, Term> {
+    let mut quals: Vec<Term> = Vec::new();
+    loop {
+        let ql = ts.peek_line(heap);
+        let q1 = parse_expr_prec(heap, atoms, ts, 0)?;
+        if ts.eat(heap, atoms, b":=") {
+            // Map generator `K := V <- MapExpr`
+            let vpat = parse_expr_prec(heap, atoms, ts, 0)?;
+            if !ts.eat(heap, atoms, b"<-") { return Err(w6_charlist(heap, b"expected <- after :=")); }
+            let mexpr = parse_expr_prec(heap, atoms, ts, 0)?;
+            let mf = w6_quad(heap, w6_atom(atoms, b"map_field_exact"), ql, q1, vpat);
+            quals.push(w6_quad(heap, w6_atom(atoms, b"m_generate"), ql, mf, mexpr));
+        } else if ts.eat(heap, atoms, b"<-") {
+            let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
+            quals.push(w6_quad(heap, w6_atom(atoms, b"generate"), ql, q1, q2));
+        } else if ts.eat(heap, atoms, b"<=") {
+            let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
+            quals.push(w6_quad(heap, w6_atom(atoms, b"b_generate"), ql, q1, q2));
+        } else {
+            quals.push(q1);
+        }
+        if !ts.eat(heap, atoms, b",") { break; }
+    }
+    Ok(w6_vec_list(heap, quals.as_slice()))
+}
+
+fn has_top_level_barbar(heap: &Heap, atoms: &AtomTable, ts: &TokStream, close_tok: &[u8]) -> bool {
+    let mut i = ts.pos;
+    let mut depth: i64 = 0;
+    while i < ts.toks.len() {
+        let t = ts.toks[i];
+        if let Some(es) = w6_tuple(heap, t) {
+            if es.len() == 2 {
+                if depth == 0 && w6_is_atom(atoms, es[0], b"||") { return true; }
+                if depth == 0 && w6_is_atom(atoms, es[0], close_tok) { return false; }
+                if w6_is_atom(atoms, es[0], b"(") || w6_is_atom(atoms, es[0], b"{")
+                    || w6_is_atom(atoms, es[0], b"[") || w6_is_atom(atoms, es[0], b"<<")
+                {
+                    depth += 1;
+                } else if w6_is_atom(atoms, es[0], b")") || w6_is_atom(atoms, es[0], b"}")
+                    || w6_is_atom(atoms, es[0], b"]") || w6_is_atom(atoms, es[0], b">>")
+                {
+                    if depth == 0 { return false; }
+                    depth -= 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> Result<Term, Term> {
     let l = ts.peek_line(heap);
     // Parenthesized expr
@@ -870,23 +1000,8 @@ fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> 
         }
         let first = parse_expr_prec(heap, atoms, ts, 0)?;
         if ts.eat(heap, atoms, b"||") {
-            let mut quals: Vec<Term> = Vec::new();
-            loop {
-                let ql = ts.peek_line(heap);
-                let q1 = parse_expr_prec(heap, atoms, ts, 0)?;
-                if ts.eat(heap, atoms, b"<-") {
-                    let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
-                    quals.push(w6_quad(heap, w6_atom(atoms, b"generate"), ql, q1, q2));
-                } else if ts.eat(heap, atoms, b"<=") {
-                    let q2 = parse_expr_prec(heap, atoms, ts, 0)?;
-                    quals.push(w6_quad(heap, w6_atom(atoms, b"b_generate"), ql, q1, q2));
-                } else {
-                    quals.push(q1);
-                }
-                if !ts.eat(heap, atoms, b",") { break; }
-            }
+            let ql_t = parse_comp_quals(heap, atoms, ts)?;
             if !ts.eat(heap, atoms, b"]") { return Err(w6_charlist(heap, b"expected ]")); }
-            let ql_t = w6_vec_list(heap, quals.as_slice());
             return Ok(w6_quad(heap, w6_atom(atoms, b"lc"), l, first, ql_t));
         }
         let mut items: Vec<Term> = Vec::new();
@@ -907,14 +1022,32 @@ fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> 
         }
         return Ok(acc);
     }
-    // Binary `<<...>>`
+    // Binary `<<...>>` or Binary comprehension `<< Expr || Quals >>`
     if ts.eat(heap, atoms, b"<<") {
+        if has_top_level_barbar(heap, atoms, ts, b">>") {
+            let body = parse_expr_prec(heap, atoms, ts, 0)?;
+            if !ts.eat(heap, atoms, b"||") { return Err(w6_charlist(heap, b"expected ||")); }
+            let ql_t = parse_comp_quals(heap, atoms, ts)?;
+            if !ts.eat(heap, atoms, b">>") { return Err(w6_charlist(heap, b"expected >>")); }
+            return Ok(w6_quad(heap, w6_atom(atoms, b"bc"), l, body, ql_t));
+        }
         let fields = parse_bin_fields(heap, atoms, ts)?;
         return Ok(w6_triple(heap, w6_atom(atoms, b"bin"), l, fields));
     }
-    // Map `#{...}` or Record `#rec{...}` / `#rec.field`
+    // Map `#{...}`, Map comprehension `#{K => V || Quals}`, or Record `#rec{...}` / `#rec.field`
     if ts.eat(heap, atoms, b"#") {
         if ts.eat(heap, atoms, b"{") {
+            if has_top_level_barbar(heap, atoms, ts, b"}") {
+                let fl = ts.peek_line(heap);
+                let ke = parse_expr_prec(heap, atoms, ts, 0)?;
+                if !ts.eat(heap, atoms, b"=>") { return Err(w6_charlist(heap, b"expected =>")); }
+                let ve = parse_expr_prec(heap, atoms, ts, 0)?;
+                if !ts.eat(heap, atoms, b"||") { return Err(w6_charlist(heap, b"expected ||")); }
+                let ql_t = parse_comp_quals(heap, atoms, ts)?;
+                if !ts.eat(heap, atoms, b"}") { return Err(w6_charlist(heap, b"expected }")); }
+                let mf = w6_quad(heap, w6_atom(atoms, b"map_field_assoc"), fl, ke, ve);
+                return Ok(w6_quad(heap, w6_atom(atoms, b"mc"), l, mf, ql_t));
+            }
             let fields = parse_map_fields(heap, atoms, ts)?;
             return Ok(w6_triple(heap, w6_atom(atoms, b"map"), l, fields));
         }
@@ -1107,6 +1240,32 @@ fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> 
         Some(t) => {
             if let Some(es) = w6_tuple(heap, t) {
                 if es.len() == 3 {
+                    // Adjacent string literal concatenation `"a" "b"` -> `"ab"`
+                    if w6_is_atom(atoms, es[0], b"string") {
+                        let mut acc = w6_list(heap, es[2]);
+                        let mut merged = false;
+                        while ts.pos < ts.toks.len() {
+                            let nt = ts.toks[ts.pos];
+                            let next_cs = match w6_tuple(heap, nt) {
+                                Some(nes) if nes.len() == 3 && w6_is_atom(atoms, nes[0], b"string") => {
+                                    Some(w6_list(heap, nes[2]))
+                                }
+                                _ => None,
+                            };
+                            if let Some(cs2) = next_cs {
+                                let mut ci: usize = 0;
+                                while ci < cs2.len() { acc.push(cs2[ci]); ci += 1; }
+                                merged = true;
+                                ts.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if merged {
+                            let ml = w6_vec_list(heap, acc.as_slice());
+                            return Ok(w6_triple(heap, es[0], es[1], ml));
+                        }
+                    }
                     return Ok(t);
                 }
             }
@@ -1320,7 +1479,11 @@ pub fn parse_one_form(heap: &mut Heap, atoms: &mut AtomTable, toks: Vec<Term>) -
             _ => aname_tok,
         };
         if w6_is_atom(atoms, aname, b"spec") || w6_is_atom(atoms, aname, b"type")
-            || w6_is_atom(atoms, aname, b"opaque") || w6_is_atom(atoms, aname, b"callback")
+            || w6_is_atom(atoms, aname, b"opaque") || w6_is_atom(atoms, aname, b"nominal")
+            || w6_is_atom(atoms, aname, b"callback") || w6_is_atom(atoms, aname, b"optional_callbacks")
+            || w6_is_atom(atoms, aname, b"moduledoc") || w6_is_atom(atoms, aname, b"doc")
+            || w6_is_atom(atoms, aname, b"dialyzer") || w6_is_atom(atoms, aname, b"feature")
+            || w6_is_atom(atoms, aname, b"on_load") || w6_is_atom(atoms, aname, b"import")
         {
             return Ok(w6_quad(heap, w6_atom(atoms, b"attribute"), l, aname, Term::Nil));
         }
@@ -1890,7 +2053,7 @@ pub fn dispatch_erl_expand_records(heap: &mut Heap, atoms: &mut AtomTable, f: &[
         let mut out: Vec<Term> = Vec::new();
         i = 0;
         while i < forms.len() {
-            out.push(expand_records_node(heap, atoms, forms[i], &rec_defs));
+            out.push(expand_records_node(heap, atoms, forms[i], &rec_defs, false));
             i += 1;
         }
         return BifResult::Ok(w6_vec_list(heap, out.as_slice()));
@@ -1898,22 +2061,57 @@ pub fn dispatch_erl_expand_records(heap: &mut Heap, atoms: &mut AtomTable, f: &[
     BifResult::NotFound
 }
 
-fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs: &[(Term, Vec<(Term, Term)>)]) -> Term {
+fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs: &[(Term, Vec<(Term, Term)>)], in_pat: bool) -> Term {
     if let Term::Boxed(idx) = node {
         let is_cons = match heap.get(idx) { Some(HeapObj::Cons(_, _)) => true, _ => false };
         if is_cons {
             let items = w6_list(heap, node);
             let mut out: Vec<Term> = Vec::new();
             let mut i: usize = 0;
-            while i < items.len() { out.push(expand_records_node(heap, atoms, items[i], defs)); i += 1; }
+            while i < items.len() { out.push(expand_records_node(heap, atoms, items[i], defs, in_pat)); i += 1; }
             return w6_vec_list(heap, out.as_slice());
         }
     }
     let es = match w6_tuple(heap, node) { Some(v) if !v.is_empty() => v, _ => return node };
+    // Clause `{clause, L, Pats, Guards, Body}`: Pats are in pattern context!
+    if es.len() == 5 && w6_is_atom(atoms, es[0], b"clause") {
+        let p2 = expand_records_node(heap, atoms, es[2], defs, true);
+        let g2 = expand_records_node(heap, atoms, es[3], defs, false);
+        let b2 = expand_records_node(heap, atoms, es[4], defs, false);
+        return w6_quin(heap, es[0], es[1], p2, g2, b2);
+    }
+    // Match `{match, L, LHS, RHS}`: LHS is in pattern context!
+    if es.len() == 4 && w6_is_atom(atoms, es[0], b"match") {
+        let lhs = expand_records_node(heap, atoms, es[2], defs, true);
+        let rhs = expand_records_node(heap, atoms, es[3], defs, in_pat);
+        return w6_quad(heap, es[0], es[1], lhs, rhs);
+    }
+    // Comprehension generator `{generate|b_generate|m_generate, L, Pat, Expr}`
+    if es.len() == 4 && (w6_is_atom(atoms, es[0], b"generate") || w6_is_atom(atoms, es[0], b"b_generate") || w6_is_atom(atoms, es[0], b"m_generate")) {
+        let pat = expand_records_node(heap, atoms, es[2], defs, true);
+        let exp = expand_records_node(heap, atoms, es[3], defs, false);
+        return w6_quad(heap, es[0], es[1], pat, exp);
+    }
+    // Record creation / pattern `{record, L, RName, Inits}`
     if es.len() == 4 && w6_is_atom(atoms, es[0], b"record") {
         let l = es[1];
         let rname = es[2];
         let inits = w6_list(heap, es[3]);
+        // Check for wildcard default `_ = Val` in inits
+        let mut wild_default: Option<Term> = None;
+        let mut wi: usize = 0;
+        while wi < inits.len() {
+            if let Some(ie) = w6_tuple(heap, inits[wi]) {
+                if ie.len() == 4 && w6_is_atom(atoms, ie[0], b"record_field") {
+                    if let Some(ne) = w6_tuple(heap, ie[2]) {
+                        if ne.len() == 3 && w6_is_atom(atoms, ne[0], b"var") && w6_is_atom(atoms, ne[2], b"_") {
+                            wild_default = Some(expand_records_node(heap, atoms, ie[3], defs, in_pat));
+                        }
+                    }
+                }
+            }
+            wi += 1;
+        }
         let mut di: usize = 0;
         while di < defs.len() {
             if term_cmp(heap, atoms, defs[di].0, rname, true) == 0 {
@@ -1922,14 +2120,21 @@ fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs:
                 let mut fi: usize = 0;
                 while fi < defs[di].1.len() {
                     let fname = defs[di].1[fi].0;
-                    let mut fval = defs[di].1[fi].1;
+                    let mut fval = match wild_default {
+                        Some(wd) => wd,
+                        None => if in_pat {
+                            w6_triple(heap, w6_atom(atoms, b"var"), l, w6_atom(atoms, b"_"))
+                        } else {
+                            expand_records_node(heap, atoms, defs[di].1[fi].1, defs, false)
+                        },
+                    };
                     let mut ii: usize = 0;
                     while ii < inits.len() {
                         if let Some(ie) = w6_tuple(heap, inits[ii]) {
                             if ie.len() == 4 && w6_is_atom(atoms, ie[0], b"record_field") {
                                 let inm = match w6_tuple(heap, ie[2]) { Some(ne) if ne.len() == 3 => ne[2], _ => ie[2] };
                                 if term_cmp(heap, atoms, inm, fname, true) == 0 {
-                                    fval = expand_records_node(heap, atoms, ie[3], defs);
+                                    fval = expand_records_node(heap, atoms, ie[3], defs, in_pat);
                                     break;
                                 }
                             }
@@ -1941,6 +2146,43 @@ fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs:
                 }
                 let el = w6_vec_list(heap, elems.as_slice());
                 return w6_triple(heap, w6_atom(atoms, b"tuple"), l, el);
+            }
+            di += 1;
+        }
+    }
+    // Record update `{record, L, Expr, RName, Updates}` -> nested `erlang:setelement(Idx, Acc, Val)`
+    if es.len() == 5 && w6_is_atom(atoms, es[0], b"record") {
+        let l = es[1];
+        let mut acc = expand_records_node(heap, atoms, es[2], defs, false);
+        let rname = es[3];
+        let updates = w6_list(heap, es[4]);
+        let mut di: usize = 0;
+        while di < defs.len() {
+            if term_cmp(heap, atoms, defs[di].0, rname, true) == 0 {
+                let mut ui: usize = 0;
+                while ui < updates.len() {
+                    if let Some(ue) = w6_tuple(heap, updates[ui]) {
+                        if ue.len() == 4 && w6_is_atom(atoms, ue[0], b"record_field") {
+                            let unm = match w6_tuple(heap, ue[2]) { Some(ne) if ne.len() == 3 => ne[2], _ => ue[2] };
+                            let uval = expand_records_node(heap, atoms, ue[3], defs, false);
+                            let mut fi: usize = 0;
+                            while fi < defs[di].1.len() {
+                                if term_cmp(heap, atoms, defs[di].1[fi].0, unm, true) == 0 {
+                                    let rem = w6_quad(heap, w6_atom(atoms, b"remote"), l,
+                                        w6_triple(heap, w6_atom(atoms, b"atom"), l, w6_atom(atoms, b"erlang")),
+                                        w6_triple(heap, w6_atom(atoms, b"atom"), l, w6_atom(atoms, b"setelement")));
+                                    let idx_t = w6_triple(heap, w6_atom(atoms, b"integer"), l, Term::Small((fi + 2) as i64));
+                                    let args_l = w6_vec_list(heap, &[idx_t, acc, uval]);
+                                    acc = w6_quad(heap, w6_atom(atoms, b"call"), l, rem, args_l);
+                                    break;
+                                }
+                                fi += 1;
+                            }
+                        }
+                    }
+                    ui += 1;
+                }
+                return acc;
             }
             di += 1;
         }
@@ -1965,7 +2207,7 @@ fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs:
     }
     if es.len() == 5 && w6_is_atom(atoms, es[0], b"record_field") {
         let l = es[1];
-        let expr = expand_records_node(heap, atoms, es[2], defs);
+        let expr = expand_records_node(heap, atoms, es[2], defs, false);
         let rname = es[3];
         let fname = match w6_tuple(heap, es[4]) { Some(ne) if ne.len() == 3 => ne[2], _ => es[4] };
         let mut di: usize = 0;
@@ -1991,7 +2233,7 @@ fn expand_records_node(heap: &mut Heap, atoms: &mut AtomTable, node: Term, defs:
     let mut new_es: Vec<Term> = Vec::new();
     let mut i: usize = 0;
     while i < es.len() {
-        new_es.push(expand_records_node(heap, atoms, es[i], defs));
+        new_es.push(expand_records_node(heap, atoms, es[i], defs, in_pat));
         i += 1;
     }
     heap.alloc_tuple(new_es)

@@ -198,131 +198,605 @@ fn emit_const_term(bb: &mut BeamBuilder, heap: &Heap, atoms: &AtomTable, t: Term
 
 // ── Lightweight Preprocessor (`-define` & `-include`) ───────────────────────
 
-fn preprocess_source(src: &[u8], inc_dirs: &[Vec<u8>]) -> Vec<u8> {
-    let mut macros: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+struct MacroDef {
+    name: Vec<u8>,
+    params: Option<Vec<Vec<u8>>>, // None = object macro `?FOO`, Some(ps) = `?FOO(a, b)`
+    body: Vec<u8>,
+}
+
+fn is_macro_id_ch(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fn trim_ws_slice(bs: &[u8]) -> &[u8] {
+    let mut s: usize = 0;
+    let mut e = bs.len();
+    while s < e && (bs[s] == b' ' || bs[s] == b'\t' || bs[s] == b'\r' || bs[s] == b'\n') { s += 1; }
+    while e > s && (bs[e - 1] == b' ' || bs[e - 1] == b'\t' || bs[e - 1] == b'\r' || bs[e - 1] == b'\n') { e -= 1; }
+    &bs[s..e]
+}
+
+fn strip_line_comment(bs: &[u8]) -> &[u8] {
+    let mut i: usize = 0;
+    let mut in_str = false;
+    let mut in_atom = false;
+    while i < bs.len() {
+        let ch = bs[i];
+        if ch == b'\\' && (in_str || in_atom) && i + 1 < bs.len() { i += 2; continue; }
+        if ch == b'"' && !in_atom { in_str = !in_str; }
+        else if ch == b'\'' && !in_str { in_atom = !in_atom; }
+        else if ch == b'%' && !in_str && !in_atom { return &bs[0..i]; }
+        i += 1;
+    }
+    bs
+}
+
+fn split_macro_args(bs: &[u8]) -> Vec<Vec<u8>> {
+    let trimmed = trim_ws_slice(bs);
+    if trimmed.is_empty() { return Vec::new(); }
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    let mut depth: i64 = 0;
+    let mut in_str = false;
+    let mut in_atom = false;
+    while i < trimmed.len() {
+        let ch = trimmed[i];
+        if ch == b'\\' && (in_str || in_atom) && i + 1 < trimmed.len() { i += 2; continue; }
+        if ch == b'"' && !in_atom { in_str = !in_str; }
+        else if ch == b'\'' && !in_str { in_atom = !in_atom; }
+        else if !in_str && !in_atom {
+            if ch == b'(' || ch == b'{' || ch == b'[' { depth += 1; }
+            else if ch == b')' || ch == b'}' || ch == b']' { depth -= 1; }
+            else if ch == b',' && depth == 0 {
+                out.push(copy_bytes(trim_ws_slice(&trimmed[start..i])));
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    out.push(copy_bytes(trim_ws_slice(&trimmed[start..])));
+    out
+}
+
+fn subst_macro_body(body: &[u8], params: &[Vec<u8>], args: &[Vec<u8>]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let mut in_str = false;
+    let mut in_atom = false;
+    while i < body.len() {
+        let ch = body[i];
+        if ch == b'\\' && (in_str || in_atom) && i + 1 < body.len() {
+            out.push(ch); out.push(body[i + 1]); i += 2; continue;
+        }
+        if ch == b'"' && !in_atom { in_str = !in_str; out.push(ch); i += 1; continue; }
+        if ch == b'\'' && !in_str { in_atom = !in_atom; out.push(ch); i += 1; continue; }
+        if !in_str && !in_atom && is_macro_id_ch(ch) {
+            let prev_ok = i == 0 || (!is_macro_id_ch(body[i - 1]) && body[i - 1] != b'?');
+            let mut e = i;
+            while e < body.len() && is_macro_id_ch(body[e]) { e += 1; }
+            let tok = &body[i..e];
+            let mut matched = false;
+            if prev_ok {
+                let mut pi: usize = 0;
+                while pi < params.len() && pi < args.len() {
+                    if bytes_eq(params[pi].as_slice(), tok) {
+                        let mut k: usize = 0;
+                        while k < args[pi].len() { out.push(args[pi][k]); k += 1; }
+                        matched = true;
+                        break;
+                    }
+                    pi += 1;
+                }
+            }
+            if !matched {
+                let mut k = i;
+                while k < e { out.push(body[k]); k += 1; }
+            }
+            i = e;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn expand_macros_in_slice(bs: &[u8], macros: &[MacroDef], line_no: usize, depth: usize) -> Vec<u8> {
+    if depth >= 16 { return copy_bytes(bs); }
+    let mut out: Vec<u8> = Vec::new();
+    let mut k: usize = 0;
+    let mut in_str = false;
+    let mut in_atom = false;
+    while k < bs.len() {
+        let ch = bs[k];
+        if ch == b'%' && !in_str && !in_atom {
+            while k < bs.len() && bs[k] != b'\n' { out.push(bs[k]); k += 1; }
+            continue;
+        }
+        if ch == b'\\' && (in_str || in_atom) && k + 1 < bs.len() {
+            out.push(ch); out.push(bs[k + 1]); k += 2; continue;
+        }
+        if ch == b'"' && !in_atom { in_str = !in_str; out.push(ch); k += 1; continue; }
+        if ch == b'\'' && !in_str { in_atom = !in_atom; out.push(ch); k += 1; continue; }
+        if ch == b'?' && !in_str && !in_atom {
+            let mut e = k + 1;
+            while e < bs.len() && is_macro_id_ch(bs[e]) { e += 1; }
+            let mname = &bs[k + 1..e];
+            if bytes_eq(mname, b"LINE") {
+                let mut num = line_no;
+                let mut digs: Vec<u8> = Vec::new();
+                if num == 0 { digs.push(b'0'); }
+                while num > 0 { digs.push(b'0' + ((num % 10) as u8)); num /= 10; }
+                let mut di = digs.len();
+                while di > 0 { di -= 1; out.push(digs[di]); }
+                k = e;
+                continue;
+            }
+            // Check if followed by `(...)` for parameterized / 0-arg function macro
+            let mut call_args_opt: Option<(Vec<Vec<u8>>, usize)> = None;
+            if e < bs.len() && bs[e] == b'(' {
+                let mut p = e + 1;
+                let mut d: i64 = 1;
+                let mut s2 = false;
+                let mut a2 = false;
+                while p < bs.len() && d > 0 {
+                    let c2 = bs[p];
+                    if c2 == b'\\' && (s2 || a2) && p + 1 < bs.len() { p += 2; continue; }
+                    if c2 == b'"' && !a2 { s2 = !s2; }
+                    else if c2 == b'\'' && !s2 { a2 = !a2; }
+                    else if !s2 && !a2 {
+                        if c2 == b'%' { while p < bs.len() && bs[p] != b'\n' { p += 1; } continue; }
+                        if c2 == b'(' { d += 1; }
+                        else if c2 == b')' { d -= 1; if d == 0 { break; } }
+                    }
+                    p += 1;
+                }
+                if p < bs.len() && d == 0 {
+                    let args_vec = split_macro_args(&bs[e + 1..p]);
+                    call_args_opt = Some((args_vec, p + 1));
+                }
+            }
+            let mut replaced = false;
+            if let Some(ca_pair) = &call_args_opt {
+                let cargs = ca_pair.0.as_slice();
+                let after_paren = ca_pair.1;
+                let mut mi = macros.len();
+                while mi > 0 {
+                    mi -= 1;
+                    if bytes_eq(macros[mi].name.as_slice(), mname) {
+                        if let Some(ps) = &macros[mi].params {
+                            if ps.len() == cargs.len() {
+                                let sub = subst_macro_body(macros[mi].body.as_slice(), ps.as_slice(), cargs);
+                                let exp = expand_macros_in_slice(sub.as_slice(), macros, line_no, depth + 1);
+                                let mut j: usize = 0;
+                                while j < exp.len() { out.push(exp[j]); j += 1; }
+                                k = after_paren;
+                                replaced = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                let mut mi = macros.len();
+                while mi > 0 {
+                    mi -= 1;
+                    if bytes_eq(macros[mi].name.as_slice(), mname) && macros[mi].params.is_none() {
+                        let exp = expand_macros_in_slice(macros[mi].body.as_slice(), macros, line_no, depth + 1);
+                        let mut j: usize = 0;
+                        while j < exp.len() { out.push(exp[j]); j += 1; }
+                        k = e;
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if replaced { continue; }
+        }
+        out.push(ch);
+        k += 1;
+    }
+    out
+}
+
+fn find_include_bytes(fname: &[u8], is_lib: bool, inc_dirs: &[Vec<u8>]) -> Option<Vec<u8>> {
+    // 1. Direct path
+    if let Ok(s) = String::from_utf8(copy_bytes(fname)) {
+        if let Ok(bs) = fs::read(s) { return Some(bs); }
+    }
+    // Strip leading `app/` for `-include_lib("app/include/foo.hrl")`
+    let mut sub_slice: Option<&[u8]> = None;
+    if is_lib {
+        let mut sl: usize = 0;
+        while sl < fname.len() && fname[sl] != b'/' { sl += 1; }
+        if sl + 1 < fname.len() { sub_slice = Some(&fname[sl + 1..]); }
+    }
+    // Basename
+    let mut base_start: usize = 0;
+    let mut bi: usize = 0;
+    while bi < fname.len() { if fname[bi] == b'/' { base_start = bi + 1; } bi += 1; }
+    let base_name = &fname[base_start..];
+
+    let mut di: usize = 0;
+    while di < inc_dirs.len() {
+        let dir = inc_dirs[di].as_slice();
+        // <dir>/<fname>
+        let mut p1 = copy_bytes(dir);
+        p1.push(b'/');
+        let mut k: usize = 0; while k < fname.len() { p1.push(fname[k]); k += 1; }
+        if let Ok(s) = String::from_utf8(p1) {
+            if let Ok(bs) = fs::read(s) { return Some(bs); }
+        }
+        if let Some(sub) = sub_slice {
+            // <dir>/<sub_slice> (e.g. -I waraft + include/wa_raft.hrl)
+            let mut p2 = copy_bytes(dir);
+            p2.push(b'/');
+            k = 0; while k < sub.len() { p2.push(sub[k]); k += 1; }
+            if let Ok(s) = String::from_utf8(p2) {
+                if let Ok(bs) = fs::read(s) { return Some(bs); }
+            }
+            // <dir>/../<sub_slice> (e.g. dir = waraft/src -> waraft/include/wa_raft.hrl)
+            let mut p3 = copy_bytes(dir);
+            let up = b"/../";
+            k = 0; while k < up.len() { p3.push(up[k]); k += 1; }
+            k = 0; while k < sub.len() { p3.push(sub[k]); k += 1; }
+            if let Ok(s) = String::from_utf8(p3) {
+                if let Ok(bs) = fs::read(s) { return Some(bs); }
+            }
+        }
+        // <dir>/<basename>
+        let mut p4 = copy_bytes(dir);
+        p4.push(b'/');
+        k = 0; while k < base_name.len() { p4.push(base_name[k]); k += 1; }
+        if let Ok(s) = String::from_utf8(p4) {
+            if let Ok(bs) = fs::read(s) { return Some(bs); }
+        }
+        di += 1;
+    }
+    // Built-in pure-Rattle standard OTP headers (so `-include_lib` needs zero host OTP install!)
+    if bytes_eq(fname, b"kernel/include/logger.hrl") || bytes_eq(base_name, b"logger.hrl") {
+        let hdr = b"-define(LOG(Level, Msg), logger:log(Level, Msg)).\n\
+-define(LOG(Level, Fmt, Args), logger:log(Level, Fmt, Args)).\n\
+-define(LOG(Level, Fmt, Args, Meta), logger:log(Level, Fmt, Args, Meta)).\n\
+-define(LOG_EMERGENCY(Msg), logger:log(emergency, Msg)).\n\
+-define(LOG_EMERGENCY(A, B), logger:log(emergency, A, B)).\n\
+-define(LOG_EMERGENCY(A, B, C), logger:log(emergency, A, B, C)).\n\
+-define(LOG_ALERT(Msg), logger:log(alert, Msg)).\n\
+-define(LOG_ALERT(A, B), logger:log(alert, A, B)).\n\
+-define(LOG_ALERT(A, B, C), logger:log(alert, A, B, C)).\n\
+-define(LOG_CRITICAL(Msg), logger:log(critical, Msg)).\n\
+-define(LOG_CRITICAL(A, B), logger:log(critical, A, B)).\n\
+-define(LOG_CRITICAL(A, B, C), logger:log(critical, A, B, C)).\n\
+-define(LOG_ERROR(Msg), logger:log(error, Msg)).\n\
+-define(LOG_ERROR(A, B), logger:log(error, A, B)).\n\
+-define(LOG_ERROR(A, B, C), logger:log(error, A, B, C)).\n\
+-define(LOG_WARNING(Msg), logger:log(warning, Msg)).\n\
+-define(LOG_WARNING(A, B), logger:log(warning, A, B)).\n\
+-define(LOG_WARNING(A, B, C), logger:log(warning, A, B, C)).\n\
+-define(LOG_NOTICE(Msg), logger:log(notice, Msg)).\n\
+-define(LOG_NOTICE(A, B), logger:log(notice, A, B)).\n\
+-define(LOG_NOTICE(A, B, C), logger:log(notice, A, B, C)).\n\
+-define(LOG_INFO(Msg), logger:log(info, Msg)).\n\
+-define(LOG_INFO(A, B), logger:log(info, A, B)).\n\
+-define(LOG_INFO(A, B, C), logger:log(info, A, B, C)).\n\
+-define(LOG_DEBUG(Msg), logger:log(debug, Msg)).\n\
+-define(LOG_DEBUG(A, B), logger:log(debug, A, B)).\n\
+-define(LOG_DEBUG(A, B, C), logger:log(debug, A, B, C)).\n";
+        return Some(copy_bytes(hdr));
+    }
+    if bytes_eq(fname, b"kernel/include/file.hrl") {
+        let hdr = b"-record(file_info, {size, type, access, atime, mtime, ctime, mode, links, major_device, minor_device, inode, uid, gid}).\n\
+-record(file_descriptor, {module, data}).\n";
+        return Some(copy_bytes(hdr));
+    }
+    None
+}
+
+fn has_unclosed_macro_call(bs: &[u8]) -> bool {
+    let mut i: usize = 0;
+    let mut in_str = false;
+    let mut in_atom = false;
+    while i < bs.len() {
+        let ch = bs[i];
+        if ch == b'\\' && (in_str || in_atom) && i + 1 < bs.len() { i += 2; continue; }
+        if ch == b'"' && !in_atom { in_str = !in_str; i += 1; continue; }
+        if ch == b'\'' && !in_str { in_atom = !in_atom; i += 1; continue; }
+        if ch == b'%' && !in_str && !in_atom {
+            while i < bs.len() && bs[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if ch == b'?' && !in_str && !in_atom {
+            let mut e = i + 1;
+            while e < bs.len() && is_macro_id_ch(bs[e]) { e += 1; }
+            if e < bs.len() && bs[e] == b'(' {
+                let mut p = e + 1;
+                let mut d: i64 = 1;
+                let mut s2 = false;
+                let mut a2 = false;
+                while p < bs.len() && d > 0 {
+                    let c2 = bs[p];
+                    if c2 == b'\\' && (s2 || a2) && p + 1 < bs.len() { p += 2; continue; }
+                    if c2 == b'"' && !a2 { s2 = !s2; }
+                    else if c2 == b'\'' && !s2 { a2 = !a2; }
+                    else if !s2 && !a2 {
+                        if c2 == b'%' { while p < bs.len() && bs[p] != b'\n' { p += 1; } continue; }
+                        if c2 == b'(' { d += 1; }
+                        else if c2 == b')' { d -= 1; }
+                    }
+                    p += 1;
+                }
+                if d > 0 { return true; }
+                i = p;
+                continue;
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_macro_defined(macros: &[MacroDef], name: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < macros.len() {
+        if bytes_eq(macros[i].name.as_slice(), name) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn preprocess_source_with_macros(
+    src: &[u8],
+    inc_dirs: &[Vec<u8>],
+    macros: &mut Vec<MacroDef>,
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut cond_stack: Vec<bool> = Vec::new();
+    let mut in_triple_quote = false;
     let mut pos: usize = 0;
+    let mut line_no: usize = 1;
     let n = src.len();
     while pos < n {
         let line_start = pos;
         let mut line_end = pos;
         while line_end < n && src[line_end] != b'\n' { line_end += 1; }
         let line = &src[line_start..line_end];
+
+        // Check active conditional branch
+        let mut active = true;
+        let mut ci_s: usize = 0;
+        while ci_s < cond_stack.len() {
+            if !cond_stack[ci_s] { active = false; break; }
+            ci_s += 1;
+        }
+
+        // Preserve triple-quoted docstrings verbatim without macro expansion
+        let mut tq_count: usize = 0;
+        let mut ti: usize = 0;
+        while ti + 2 < line.len() {
+            if line[ti] == b'"' && line[ti + 1] == b'"' && line[ti + 2] == b'"' {
+                tq_count += 1;
+                ti += 3;
+            } else {
+                ti += 1;
+            }
+        }
+        if in_triple_quote {
+            if active {
+                let mut k: usize = 0; while k < line.len() { out.push(line[k]); k += 1; }
+            }
+            if line_end < n { out.push(b'\n'); }
+            if tq_count % 2 == 1 { in_triple_quote = false; }
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+
         let mut trim = 0usize;
         while trim < line.len() && (line[trim] == b' ' || line[trim] == b'\t') { trim += 1; }
         let rest = &line[trim..];
 
-        // Handle `-define(NAME, Value).` (0-arg macro)
-        if rest.len() > 8 && bytes_eq(&rest[0..8], b"-define(") {
-            let mut ci: usize = 8;
-            while ci < rest.len() && rest[ci] != b',' && rest[ci] != b'(' { ci += 1; }
-            if ci < rest.len() && rest[ci] == b',' {
-                let mut mname_end = ci;
-                while mname_end > 8 && rest[mname_end - 1] == b' ' { mname_end -= 1; }
-                let mname = copy_bytes(&rest[8..mname_end]);
-                // Find closing `).`
-                let mut end_idx = rest.len();
-                while end_idx > ci + 1 && (rest[end_idx - 1] == b' ' || rest[end_idx - 1] == b'\r') {
-                    end_idx -= 1;
-                }
-                if end_idx >= ci + 3 && rest[end_idx - 1] == b'.' && rest[end_idx - 2] == b')' {
-                    let mut vs = ci + 1;
-                    while vs < end_idx - 2 && rest[vs] == b' ' { vs += 1; }
-                    let mval = copy_bytes(&rest[vs..end_idx - 2]);
-                    macros.push((mname, mval));
-                    out.push(b'\n');
-                    pos = if line_end < n { line_end + 1 } else { n };
-                    continue;
-                }
+        // Handle `-ifdef(NAME).`, `-ifndef(NAME).`, `-else.`, `-endif.`
+        if rest.len() >= 7 && bytes_eq(&rest[0..7], b"-ifdef(") {
+            let mut e: usize = 7;
+            while e < rest.len() && is_macro_id_ch(rest[e]) { e += 1; }
+            let def = is_macro_defined(macros.as_slice(), &rest[7..e]);
+            cond_stack.push(def);
+            out.push(b'\n');
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+        if rest.len() >= 8 && bytes_eq(&rest[0..8], b"-ifndef(") {
+            let mut e: usize = 8;
+            while e < rest.len() && is_macro_id_ch(rest[e]) { e += 1; }
+            let def = is_macro_defined(macros.as_slice(), &rest[8..e]);
+            cond_stack.push(!def);
+            out.push(b'\n');
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+        if rest.len() >= 6 && bytes_eq(&rest[0..6], b"-else.") {
+            if !cond_stack.is_empty() {
+                let last = cond_stack.len() - 1;
+                cond_stack[last] = !cond_stack[last];
+            }
+            out.push(b'\n');
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+        if rest.len() >= 7 && bytes_eq(&rest[0..7], b"-endif.") {
+            if !cond_stack.is_empty() { let _ = cond_stack.pop(); }
+            out.push(b'\n');
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+
+        if !active {
+            if line_end < n { out.push(b'\n'); }
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+
+        // Auto-register `?MODULE` and `?MODULE_STRING` on `-module(ModName).`
+        if rest.len() > 8 && bytes_eq(&rest[0..8], b"-module(") {
+            let mut e: usize = 8;
+            while e < rest.len() && rest[e] != b')' { e += 1; }
+            if e < rest.len() {
+                let mn = trim_ws_slice(&rest[8..e]);
+                macros.push(MacroDef { name: copy_bytes(b"MODULE"), params: None, body: copy_bytes(mn) });
+                let mut mstr = Vec::new();
+                mstr.push(b'"');
+                let mut k: usize = 0; while k < mn.len() { mstr.push(mn[k]); k += 1; }
+                mstr.push(b'"');
+                macros.push(MacroDef { name: copy_bytes(b"MODULE_STRING"), params: None, body: mstr });
             }
         }
 
-        // Handle `-include("file.hrl").`
-        if rest.len() > 10 && bytes_eq(&rest[0..9], b"-include(") {
-            let mut q1: usize = 9;
+        // Handle `-undef(NAME).`
+        if rest.len() > 7 && bytes_eq(&rest[0..7], b"-undef(") {
+            let mut e: usize = 7;
+            while e < rest.len() && is_macro_id_ch(rest[e]) { e += 1; }
+            let uname = &rest[7..e];
+            let mut mi: usize = 0;
+            while mi < macros.len() {
+                if bytes_eq(macros[mi].name.as_slice(), uname) { let _ = macros.remove(mi); }
+                else { mi += 1; }
+            }
+            out.push(b'\n');
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+            continue;
+        }
+
+        // Handle `-define(NAME[(P1,...)], Value).` (supports multi-line defines!)
+        if rest.len() > 8 && bytes_eq(&rest[0..8], b"-define(") {
+            let mut full_def: Vec<u8> = copy_bytes(strip_line_comment(rest));
+            let mut cur_end = line_end;
+            let mut extra_lines: usize = 0;
+            // Accumulate continuation lines until trimmed full_def ends with `).`
+            loop {
+                let tf = trim_ws_slice(full_def.as_slice());
+                if tf.len() >= 10 && tf[tf.len() - 1] == b'.' && tf[tf.len() - 2] == b')' { break; }
+                if cur_end >= n { break; }
+                let ns = cur_end + 1;
+                let mut ne = ns;
+                while ne < n && src[ne] != b'\n' { ne += 1; }
+                full_def.push(b' ');
+                let next_clean = strip_line_comment(&src[ns..ne]);
+                let mut k: usize = 0; while k < next_clean.len() { full_def.push(next_clean[k]); k += 1; }
+                cur_end = ne;
+                extra_lines += 1;
+            }
+            let tf = trim_ws_slice(full_def.as_slice());
+            if tf.len() >= 10 && tf[tf.len() - 1] == b'.' && tf[tf.len() - 2] == b')' {
+                let inner = &tf[8..tf.len() - 2];
+                let mut ni: usize = 0;
+                while ni < inner.len() && is_macro_id_ch(inner[ni]) { ni += 1; }
+                let mname = copy_bytes(&inner[0..ni]);
+                let mut after = ni;
+                while after < inner.len() && (inner[after] == b' ' || inner[after] == b'\t') { after += 1; }
+                let mut params_opt: Option<Vec<Vec<u8>>> = None;
+                if after < inner.len() && inner[after] == b'(' {
+                    let mut pe = after + 1;
+                    while pe < inner.len() && inner[pe] != b')' { pe += 1; }
+                    if pe < inner.len() {
+                        params_opt = Some(split_macro_args(&inner[after + 1..pe]));
+                        after = pe + 1;
+                    }
+                }
+                while after < inner.len() && inner[after] != b',' { after += 1; }
+                if after < inner.len() && inner[after] == b',' {
+                    let mval = copy_bytes(trim_ws_slice(&inner[after + 1..]));
+                    macros.push(MacroDef { name: mname, params: params_opt, body: mval });
+                }
+            }
+            let mut el: usize = 0;
+            while el <= extra_lines { out.push(b'\n'); el += 1; }
+            pos = if cur_end < n { cur_end + 1 } else { n };
+            line_no += 1 + extra_lines;
+            continue;
+        }
+
+        // Handle `-include("file.hrl").` and `-include_lib("app/include/file.hrl").`
+        let is_inc = rest.len() > 10 && bytes_eq(&rest[0..9], b"-include(");
+        let is_inc_lib = rest.len() > 14 && bytes_eq(&rest[0..13], b"-include_lib(");
+        if is_inc || is_inc_lib {
+            let mut q1: usize = if is_inc_lib { 13 } else { 9 };
             while q1 < rest.len() && rest[q1] != b'"' { q1 += 1; }
             if q1 + 1 < rest.len() {
                 let mut q2 = q1 + 1;
                 while q2 < rest.len() && rest[q2] != b'"' { q2 += 1; }
                 if q2 < rest.len() {
                     let fname = &rest[q1 + 1..q2];
-                    let mut inc_bytes: Option<Vec<u8>> = None;
-                    // Try relative / direct path, then inc_dirs
-                    if let Ok(s) = String::from_utf8(copy_bytes(fname)) {
-                        if let Ok(bs) = fs::read(s) { inc_bytes = Some(bs); }
-                    }
-                    let mut di: usize = 0;
-                    while inc_bytes.is_none() && di < inc_dirs.len() {
-                        let mut p = copy_bytes(inc_dirs[di].as_slice());
-                        p.push(b'/');
-                        let mut k: usize = 0;
-                        while k < fname.len() { p.push(fname[k]); k += 1; }
-                        if let Ok(s) = String::from_utf8(p) {
-                            if let Ok(bs) = fs::read(s) { inc_bytes = Some(bs); }
-                        }
-                        di += 1;
-                    }
-                    if let Some(ibs) = inc_bytes {
-                        let exp = preprocess_source(ibs.as_slice(), inc_dirs);
+                    if let Some(ibs) = find_include_bytes(fname, is_inc_lib, inc_dirs) {
+                        let exp = preprocess_source_with_macros(ibs.as_slice(), inc_dirs, macros);
                         let mut k: usize = 0;
                         while k < exp.len() { out.push(exp[k]); k += 1; }
                         out.push(b'\n');
                         pos = if line_end < n { line_end + 1 } else { n };
+                        line_no += 1;
                         continue;
                     }
                 }
             }
         }
 
-        // Expand `?MACRO` occurrences outside quotes/comments
-        let mut k: usize = 0;
-        let mut in_str = false;
-        let mut in_atom = false;
-        while k < line.len() {
-            let ch = line[k];
-            if ch == b'%' && !in_str && !in_atom {
-                while k < line.len() { out.push(line[k]); k += 1; }
-                break;
+        if tq_count % 2 == 1 {
+            in_triple_quote = true;
+            let mut k: usize = 0; while k < line.len() { out.push(line[k]); k += 1; }
+            if line_end < n { out.push(b'\n'); }
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
+        } else if has_unclosed_macro_call(line) {
+            let mut chunk: Vec<u8> = copy_bytes(line);
+            let mut cur_end = line_end;
+            let mut extra_lines: usize = 0;
+            while has_unclosed_macro_call(chunk.as_slice()) && cur_end < n {
+                chunk.push(b'\n');
+                let ns = cur_end + 1;
+                let mut ne = ns;
+                while ne < n && src[ne] != b'\n' { ne += 1; }
+                let mut k = ns;
+                while k < ne { chunk.push(src[k]); k += 1; }
+                cur_end = ne;
+                extra_lines += 1;
             }
-            if ch == b'"' && !in_atom { in_str = !in_str; out.push(ch); k += 1; continue; }
-            if ch == b'\'' && !in_str { in_atom = !in_atom; out.push(ch); k += 1; continue; }
-            if ch == b'\\' && (in_str || in_atom) && k + 1 < line.len() {
-                out.push(ch); out.push(line[k + 1]); k += 2; continue;
-            }
-            if ch == b'?' && !in_str && !in_atom {
-                let mut e = k + 1;
-                while e < line.len() && (
-                    (line[e] >= b'A' && line[e] <= b'Z')
-                    || (line[e] >= b'a' && line[e] <= b'z')
-                    || (line[e] >= b'0' && line[e] <= b'9')
-                    || line[e] == b'_'
-                ) {
-                    e += 1;
-                }
-                let mname = &line[k + 1..e];
-                let mut replaced = false;
-                let mut mi = macros.len();
-                while mi > 0 {
-                    mi -= 1;
-                    if bytes_eq(macros[mi].0.as_slice(), mname) {
-                        let mut j: usize = 0;
-                        while j < macros[mi].1.len() { out.push(macros[mi].1[j]); j += 1; }
-                        replaced = true;
-                        break;
-                    }
-                }
-                if replaced {
-                    k = e;
-                    continue;
-                }
-            }
-            out.push(ch);
-            k += 1;
+            let expanded = expand_macros_in_slice(chunk.as_slice(), macros.as_slice(), line_no, 0);
+            let mut k: usize = 0; while k < expanded.len() { out.push(expanded[k]); k += 1; }
+            if cur_end < n { out.push(b'\n'); }
+            pos = if cur_end < n { cur_end + 1 } else { n };
+            line_no += 1 + extra_lines;
+        } else {
+            let expanded = expand_macros_in_slice(line, macros.as_slice(), line_no, 0);
+            let mut k: usize = 0; while k < expanded.len() { out.push(expanded[k]); k += 1; }
+            if line_end < n { out.push(b'\n'); }
+            pos = if line_end < n { line_end + 1 } else { n };
+            line_no += 1;
         }
-        if line_end < n { out.push(b'\n'); }
-        pos = if line_end < n { line_end + 1 } else { n };
     }
     out
+}
+
+fn preprocess_source(src: &[u8], inc_dirs: &[Vec<u8>], init_defs: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+    let mut macros: Vec<MacroDef> = Vec::new();
+    let mut i: usize = 0;
+    while i < init_defs.len() {
+        macros.push(MacroDef {
+            name: copy_bytes(init_defs[i].0.as_slice()),
+            params: None,
+            body: copy_bytes(init_defs[i].1.as_slice()),
+        });
+        i += 1;
+    }
+    preprocess_source_with_macros(src, inc_dirs, &mut macros)
 }
 
 // ── Free-variable analysis for anonymous lambdas ────────────────────────────
@@ -539,7 +1013,18 @@ fn compile_pattern(
                     let key_arg = if let Ok(kn) = erl_parse_normalise(heap, atoms, fe[2]) {
                         emit_const_term(bb, heap, atoms, kn)
                     } else {
-                        return Err(copy_bytes(b"non_const_map_pattern_key"));
+                        let mut var_key: Option<usize> = None;
+                        if let Some(ke) = c_tuple(heap, fe[2]) {
+                            if ke.len() == 3 && c_is_atom(atoms, ke[0], b"var") {
+                                if let Term::Atom(ka) = ke[2] {
+                                    var_key = fg.lookup_var(ka);
+                                }
+                            }
+                        }
+                        match var_key {
+                            Some(ky) => EmitArg::Y(ky),
+                            None => return Err(copy_bytes(b"non_const_map_pattern_key")),
+                        }
                     };
                     let yv = fg.alloc_y();
                     let mut pair = Vec::new();
@@ -1926,6 +2411,48 @@ fn compile_expr(
         let desugared = desugar_lc(heap, atoms, es[2], quals.as_slice(), 0);
         return compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, desugared, is_tail);
     }
+    // Map comprehension `#{K => V || Qual1, ...}` -> `maps:from_list([{K, V} || Qual1, ...])`!
+    if es.len() == 4 && c_is_atom(atoms, es[0], b"mc") {
+        if let Some(mfe) = c_tuple(heap, es[2]) {
+            if mfe.len() == 4 && c_is_atom(atoms, mfe[0], b"map_field_assoc") {
+                let kv_list = heap.alloc_cons(mfe[2], heap.alloc_cons(mfe[3], Term::Nil));
+                let kv_tup = c_triple(heap, Term::Atom(atoms.intern(b"tuple")), Term::Small(1), kv_list);
+                let quals = match list_to_vec(heap, es[3]) { Some(v) => v, None => Vec::new() };
+                let list_expr = desugar_lc(heap, atoms, kv_tup, quals.as_slice(), 0);
+                let mut rem_v = Vec::new();
+                rem_v.push(Term::Atom(atoms.intern(b"remote")));
+                rem_v.push(Term::Small(1));
+                rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"maps"))));
+                rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"from_list"))));
+                let rem = heap.alloc_tuple(rem_v);
+                let mut call_v = Vec::new();
+                call_v.push(Term::Atom(atoms.intern(b"call")));
+                call_v.push(Term::Small(1));
+                call_v.push(rem);
+                call_v.push(heap.alloc_cons(list_expr, Term::Nil));
+                let call_node = heap.alloc_tuple(call_v);
+                return compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, call_node, is_tail);
+            }
+        }
+    }
+    // Binary comprehension `<< Elem || Qual1, ... >>` -> `erlang:iolist_to_binary([Elem || Qual1, ...])`!
+    if es.len() == 4 && c_is_atom(atoms, es[0], b"bc") {
+        let quals = match list_to_vec(heap, es[3]) { Some(v) => v, None => Vec::new() };
+        let list_expr = desugar_lc(heap, atoms, es[2], quals.as_slice(), 0);
+        let mut rem_v = Vec::new();
+        rem_v.push(Term::Atom(atoms.intern(b"remote")));
+        rem_v.push(Term::Small(1));
+        rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"erlang"))));
+        rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"iolist_to_binary"))));
+        let rem = heap.alloc_tuple(rem_v);
+        let mut call_v = Vec::new();
+        call_v.push(Term::Atom(atoms.intern(b"call")));
+        call_v.push(Term::Small(1));
+        call_v.push(rem);
+        call_v.push(heap.alloc_cons(list_expr, Term::Nil));
+        let call_node = heap.alloc_tuple(call_v);
+        return compile_expr(bb, fg, heap, atoms, mod_name, locals, lambdas, call_node, is_tail);
+    }
     Err(copy_bytes(b"unsupported_expr"))
 }
 
@@ -1943,6 +2470,68 @@ fn desugar_lc(heap: &mut Heap, atoms: &mut AtomTable, body: Term, quals: &[Term]
     let inner = desugar_lc(heap, atoms, body, quals, idx + 1);
     let empty_list = c_pair(heap, Term::Atom(atoms.intern(b"nil")), Term::Small(1));
     if let Some(qe) = c_tuple(heap, q) {
+        if qe.len() == 4 && c_is_atom(atoms, qe[0], b"m_generate") {
+            // `K := V <- MapExpr` -> `lists:flatmap(fun({K, V}) -> Inner; (_) -> [] end, maps:to_list(MapExpr))`
+            if let Some(mfe) = c_tuple(heap, qe[2]) {
+                if mfe.len() == 4 {
+                    let kv_pat = c_triple(
+                        heap,
+                        Term::Atom(atoms.intern(b"tuple")),
+                        Term::Small(1),
+                        heap.alloc_cons(mfe[2], heap.alloc_cons(mfe[3], Term::Nil)),
+                    );
+                    let mut tl_rem = Vec::new();
+                    tl_rem.push(Term::Atom(atoms.intern(b"remote")));
+                    tl_rem.push(Term::Small(1));
+                    tl_rem.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"maps"))));
+                    tl_rem.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"to_list"))));
+                    let tl_r = heap.alloc_tuple(tl_rem);
+                    let mut tl_call = Vec::new();
+                    tl_call.push(Term::Atom(atoms.intern(b"call")));
+                    tl_call.push(Term::Small(1));
+                    tl_call.push(tl_r);
+                    tl_call.push(heap.alloc_cons(qe[3], Term::Nil));
+                    let map_list_expr = heap.alloc_tuple(tl_call);
+
+                    let mut cl1_v = Vec::new();
+                    cl1_v.push(Term::Atom(atoms.intern(b"clause")));
+                    cl1_v.push(Term::Small(1));
+                    cl1_v.push(heap.alloc_cons(kv_pat, Term::Nil));
+                    cl1_v.push(Term::Nil);
+                    cl1_v.push(heap.alloc_cons(inner, Term::Nil));
+                    let cl1 = heap.alloc_tuple(cl1_v);
+
+                    let wild = c_triple(heap, Term::Atom(atoms.intern(b"var")), Term::Small(1), Term::Atom(atoms.intern(b"_")));
+                    let mut cl2_v = Vec::new();
+                    cl2_v.push(Term::Atom(atoms.intern(b"clause")));
+                    cl2_v.push(Term::Small(1));
+                    cl2_v.push(heap.alloc_cons(wild, Term::Nil));
+                    cl2_v.push(Term::Nil);
+                    cl2_v.push(heap.alloc_cons(empty_list, Term::Nil));
+                    let cl2 = heap.alloc_tuple(cl2_v);
+
+                    let cl_list = heap.alloc_cons(cl1, heap.alloc_cons(cl2, Term::Nil));
+                    let fun_node = c_triple(
+                        heap,
+                        Term::Atom(atoms.intern(b"fun")),
+                        Term::Small(1),
+                        c_pair(heap, Term::Atom(atoms.intern(b"clauses")), cl_list),
+                    );
+                    let mut rem_v = Vec::new();
+                    rem_v.push(Term::Atom(atoms.intern(b"remote")));
+                    rem_v.push(Term::Small(1));
+                    rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"lists"))));
+                    rem_v.push(c_triple(heap, Term::Atom(atoms.intern(b"atom")), Term::Small(1), Term::Atom(atoms.intern(b"flatmap"))));
+                    let rem = heap.alloc_tuple(rem_v);
+                    let mut call_v = Vec::new();
+                    call_v.push(Term::Atom(atoms.intern(b"call")));
+                    call_v.push(Term::Small(1));
+                    call_v.push(rem);
+                    call_v.push(heap.alloc_cons(fun_node, heap.alloc_cons(map_list_expr, Term::Nil)));
+                    return heap.alloc_tuple(call_v);
+                }
+            }
+        }
         if qe.len() == 4 && c_is_atom(atoms, qe[0], b"generate") {
             // `lists:flatmap(fun(Pat) -> Inner; (_) -> [] end, GenExpr)`
             let mut cl1_v = Vec::new();
@@ -2310,8 +2899,9 @@ pub fn parse_source_to_forms(
     atoms: &mut AtomTable,
     src: &[u8],
     inc_dirs: &[Vec<u8>],
+    init_defs: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<Term, Vec<u8>> {
-    let pre = preprocess_source(src, inc_dirs);
+    let pre = preprocess_source(src, inc_dirs, init_defs);
     let (all_toks, end_line) = match scan_erlang_tokens(heap, atoms, pre.as_slice(), 1) {
         Ok(v) => v,
         Err((_, msg)) => return Err(msg),
@@ -2341,12 +2931,17 @@ pub fn parse_source_to_forms(
 
 // ── Native `compile`, `erl_compile`, `erl_compile_server`, `escript` ────────
 
-fn parse_compile_opts(heap: &Heap, atoms: &AtomTable, opts_t: Term) -> (bool, bool, bool, Option<Vec<u8>>, Vec<Vec<u8>>) {
+fn parse_compile_opts(
+    heap: &Heap,
+    atoms: &AtomTable,
+    opts_t: Term,
+) -> (bool, bool, bool, Option<Vec<u8>>, Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>) {
     let mut want_bin = false;
     let mut export_all = false;
     let mut return_errs = false;
     let mut outdir: Option<Vec<u8>> = None;
     let mut inc_dirs: Vec<Vec<u8>> = Vec::new();
+    let mut defs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     if let Some(items) = list_to_vec(heap, opts_t) {
         let mut i: usize = 0;
         while i < items.len() {
@@ -2360,12 +2955,28 @@ fn parse_compile_opts(heap: &Heap, atoms: &AtomTable, opts_t: Term) -> (bool, bo
                 } else if te.len() == 2 && c_is_atom(atoms, te[0], b"i") {
                     let mut d = Vec::new();
                     if collect_iolist(heap, te[1], &mut d) { inc_dirs.push(d); }
+                } else if te.len() == 2 && c_is_atom(atoms, te[0], b"d") {
+                    if let Some(nm) = c_atom_bytes(atoms, te[1]) {
+                        defs.push((nm, copy_bytes(b"true")));
+                    }
+                } else if te.len() == 3 && c_is_atom(atoms, te[0], b"d") {
+                    if let Some(nm) = c_atom_bytes(atoms, te[1]) {
+                        let mut val = Vec::new();
+                        if let Some(va) = c_atom_bytes(atoms, te[2]) {
+                            val = va;
+                        } else if collect_iolist(heap, te[2], &mut val) {
+                            // raw string value
+                        } else {
+                            val = copy_bytes(b"true");
+                        }
+                        defs.push((nm, val));
+                    }
                 }
             }
             i += 1;
         }
     }
-    (want_bin, export_all, return_errs, outdir, inc_dirs)
+    (want_bin, export_all, return_errs, outdir, inc_dirs, defs)
 }
 
 fn ensure_erl_ext(path: &[u8]) -> Vec<u8> {
@@ -2412,7 +3023,7 @@ pub fn dispatch_compiler_vm(vm: &mut BeamVm, pidx: usize, m: &[u8], f: &[u8], ar
 fn dispatch_compile_mod(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -> BifResult {
     if (bytes_eq(f, b"forms") || bytes_eq(f, b"noenv_forms")) && (args.len() == 1 || args.len() == 2) {
         let opts_t = if args.len() == 2 { args[1] } else { Term::Nil };
-        let (_want_bin, export_all, return_errs, _outdir, _inc) =
+        let (_want_bin, export_all, return_errs, _outdir, _inc, _defs) =
             parse_compile_opts(&vm.procs[pidx].heap, &vm.atoms, opts_t);
         return match compile_forms_to_beam(&mut vm.procs[pidx].heap, &mut vm.atoms, args[0], export_all) {
             Ok((mod_name, beam)) => {
@@ -2432,7 +3043,7 @@ fn dispatch_compile_mod(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -
     }
     if (bytes_eq(f, b"file") || bytes_eq(f, b"noenv_file")) && (args.len() == 1 || args.len() == 2) {
         let opts_t = if args.len() == 2 { args[1] } else { Term::Nil };
-        let (want_bin, export_all, return_errs, outdir_opt, mut inc_dirs) =
+        let (want_bin, export_all, return_errs, outdir_opt, mut inc_dirs, init_defs) =
             parse_compile_opts(&vm.procs[pidx].heap, &vm.atoms, opts_t);
         let mut raw_path = Vec::new();
         if let Term::Atom(a) = args[0] {
@@ -2451,7 +3062,7 @@ fn dispatch_compile_mod(vm: &mut BeamVm, pidx: usize, f: &[u8], args: &[Term]) -
             },
             Err(_) => return BifResult::Ok(Term::Atom(ATOM_ERROR)),
         };
-        let forms_t = match parse_source_to_forms(&mut vm.procs[pidx].heap, &mut vm.atoms, src.as_slice(), inc_dirs.as_slice()) {
+        let forms_t = match parse_source_to_forms(&mut vm.procs[pidx].heap, &mut vm.atoms, src.as_slice(), inc_dirs.as_slice(), init_defs.as_slice()) {
             Ok(ft) => ft,
             Err(_) => return BifResult::Ok(if return_errs {
                 c_triple(&mut vm.procs[pidx].heap, Term::Atom(ATOM_ERROR), Term::Nil, Term::Nil)

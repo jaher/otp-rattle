@@ -291,6 +291,8 @@ fn main() -> u8 {
     let mut eval_fun: Option<Vec<u8>> = None;
     let mut compile_file: Option<Vec<u8>> = None;
     let mut compile_outdir: Option<Vec<u8>> = None;
+    let mut compile_incs: Vec<Vec<u8>> = Vec::new();
+    let mut compile_defs: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
     let mut dist_node: Option<Vec<u8>> = None;
     let mut dist_cookie: Option<Vec<u8>> = None;
     let mut dist_port: u16 = 0;
@@ -325,6 +327,31 @@ fn main() -> u8 {
         } else if bytes_eq(argv[i].as_slice(), b"-o") && i + 1 < argv.len() {
             compile_outdir = Some(copy_bytes(argv[i + 1].as_slice()));
             i += 2;
+        } else if bytes_eq(argv[i].as_slice(), b"-I") && i + 1 < argv.len() {
+            compile_incs.push(copy_bytes(argv[i + 1].as_slice()));
+            i += 2;
+        } else if argv[i].len() > 2 && argv[i][0] == b'-' && argv[i][1] == b'I' {
+            compile_incs.push(copy_bytes(&argv[i].as_slice()[2..]));
+            i += 1;
+        } else if (bytes_eq(argv[i].as_slice(), b"-D") && i + 1 < argv.len())
+            || (argv[i].len() > 2 && argv[i][0] == b'-' && argv[i][1] == b'D')
+        {
+            let spec = if bytes_eq(argv[i].as_slice(), b"-D") {
+                let s = copy_bytes(argv[i + 1].as_slice());
+                i += 2;
+                s
+            } else {
+                let s = copy_bytes(&argv[i].as_slice()[2..]);
+                i += 1;
+                s
+            };
+            let mut eq: Option<usize> = None;
+            let mut k: usize = 0;
+            while k < spec.len() { if spec[k] == b'=' { eq = Some(k); break; } k += 1; }
+            match eq {
+                Some(ep) => compile_defs.push((copy_bytes(&spec[0..ep]), Some(copy_bytes(&spec[ep + 1..])))),
+                None => compile_defs.push((spec, None)),
+            }
         } else if bytes_eq(argv[i].as_slice(), b"-eval") && i + 2 < argv.len() {
             eval_mod = Some(copy_bytes(argv[i + 1].as_slice()));
             eval_fun = Some(copy_bytes(argv[i + 2].as_slice()));
@@ -345,22 +372,43 @@ fn main() -> u8 {
     }
 
     if let Some(cf) = compile_file {
-        // Standalone pure-Rattle Erlang-to-BEAM compiler CLI (`beam_vm -compile <file.erl> [-o <dir>]`)
+        // Standalone pure-Rattle Erlang-to-BEAM compiler CLI (`beam_vm -compile <file.erl> [-o <dir>] [-I <dir>] [-D <K[=V]>]`)
         let dummy_idx = vm.procs.len();
         let mut p = Process::new(vm.next_pid, CodePos { mod_id: 0, ip: 0 });
         vm.next_pid += 1;
         let file_t = p.heap.alloc_string(cf.as_slice());
-        let opts_t = match compile_outdir {
-            Some(od) => {
-                let od_t = p.heap.alloc_string(od.as_slice());
-                let mut pair = Vec::new();
-                pair.push(Term::Atom(vm.atoms.intern(b"outdir")));
-                pair.push(od_t);
-                let tup = p.heap.alloc_tuple(pair);
-                p.heap.alloc_cons(tup, Term::Nil)
+        let mut opts_t = Term::Nil;
+        if let Some(od) = compile_outdir {
+            let od_t = p.heap.alloc_string(od.as_slice());
+            let mut pair = Vec::new();
+            pair.push(Term::Atom(vm.atoms.intern(b"outdir")));
+            pair.push(od_t);
+            let tup = p.heap.alloc_tuple(pair);
+            opts_t = p.heap.alloc_cons(tup, opts_t);
+        }
+        let mut inc_i: usize = 0;
+        while inc_i < compile_incs.len() {
+            let id_t = p.heap.alloc_string(compile_incs[inc_i].as_slice());
+            let mut pair = Vec::new();
+            pair.push(Term::Atom(vm.atoms.intern(b"i")));
+            pair.push(id_t);
+            let tup = p.heap.alloc_tuple(pair);
+            opts_t = p.heap.alloc_cons(tup, opts_t);
+            inc_i += 1;
+        }
+        let mut def_i: usize = 0;
+        while def_i < compile_defs.len() {
+            let k_a = Term::Atom(vm.atoms.intern(compile_defs[def_i].0.as_slice()));
+            let mut tup_v = Vec::new();
+            tup_v.push(Term::Atom(vm.atoms.intern(b"d")));
+            tup_v.push(k_a);
+            if let Some(vbytes) = &compile_defs[def_i].1 {
+                tup_v.push(p.heap.alloc_string(vbytes.as_slice()));
             }
-            None => Term::Nil,
-        };
+            let tup = p.heap.alloc_tuple(tup_v);
+            opts_t = p.heap.alloc_cons(tup, opts_t);
+            def_i += 1;
+        }
         vm.procs.push(p);
         let res = crate::compiler::dispatch_compiler_vm(&mut vm, dummy_idx, b"compile", b"file", &[file_t, opts_t]);
         match res {
