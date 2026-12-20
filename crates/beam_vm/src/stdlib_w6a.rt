@@ -993,6 +993,24 @@ fn parse_primary(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> 
             return Ok(w6_triple(heap, w6_atom(atoms, b"fun"), l, inner));
         }
         let first = match ts.next_tok() { Some(t) => t, None => return Err(w6_charlist(heap, b"expected fun target")) };
+        // Named recursive fun: `fun Name(P1..Pn) [when G] -> Body ; Name(...) -> ... end`
+        let named_var_opt = match w6_tuple(heap, first) {
+            Some(es) if es.len() == 3 && w6_is_atom(atoms, es[0], b"var") => Some(es[2]),
+            _ => None,
+        };
+        if let Some(name_atom) = named_var_opt {
+            if ts.is_tag(heap, atoms, b"(") {
+                let mut clauses: Vec<Term> = Vec::new();
+                loop {
+                    clauses.push(parse_clause(heap, atoms, ts, true)?);
+                    if !ts.eat(heap, atoms, b";") { break; }
+                    let _ = ts.next_tok(); // skip repeated fun Name before next `(`
+                }
+                if !ts.eat(heap, atoms, b"end") { return Err(w6_charlist(heap, b"expected end")); }
+                let cl = w6_vec_list(heap, clauses.as_slice());
+                return Ok(w6_quad(heap, w6_atom(atoms, b"named_fun"), l, name_atom, cl));
+            }
+        }
         if ts.eat(heap, atoms, b":") {
             let fun_tok = match ts.next_tok() { Some(t) => t, None => return Err(w6_charlist(heap, b"expected fun name")) };
             if !ts.eat(heap, atoms, b"/") { return Err(w6_charlist(heap, b"expected /")); }
@@ -1301,6 +1319,11 @@ pub fn parse_one_form(heap: &mut Heap, atoms: &mut AtomTable, toks: Vec<Term>) -
             Some(es) if es.len() == 2 => es[0],
             _ => aname_tok,
         };
+        if w6_is_atom(atoms, aname, b"spec") || w6_is_atom(atoms, aname, b"type")
+            || w6_is_atom(atoms, aname, b"opaque") || w6_is_atom(atoms, aname, b"callback")
+        {
+            return Ok(w6_quad(heap, w6_atom(atoms, b"attribute"), l, aname, Term::Nil));
+        }
         if !ts.eat(heap, atoms, b"(") { return Err(w6_charlist(heap, b"expected (")); }
         if w6_is_atom(atoms, aname, b"export") || w6_is_atom(atoms, aname, b"export_type") {
             if !ts.eat(heap, atoms, b"[") { return Err(w6_charlist(heap, b"expected [")); }
