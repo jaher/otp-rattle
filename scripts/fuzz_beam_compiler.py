@@ -630,6 +630,95 @@ odd_z(N) when N > 0 -> even_z(N - 1).
     {{TryOfRes, AfterRan, ExpV, Sc1, Sc2, ScCnt, GRes, EFInfo, MutR, Picked, Rem1, Rem2}}.
 """
 
+    def gen_omega_literals_guards_fn(self, fname):
+        k = self.rng.randint(1, 9)
+        return f"""
+guard_fail_clause(X) when hd([]) =:= 1; (1 div 0) =:= 0; element(99, {{a}}) =:= 1 ->
+    {{impossible, X}};
+guard_fail_clause(X) when (is_integer(X) andalso (X rem 2 =:= 0)); (is_integer(X) andalso X < 0) ->
+    {{matched_g1, X}};
+guard_fail_clause(X) ->
+    {{matched_g2, X}}.
+
+{fname}(X) ->
+    %% Underscored numeric literals + base-N integers + char escapes (OTP 27-29)
+    Nums = {{1_000_000, 16#FF_EE_DD, 2#1010_0101, 36#Z_10, round(1_234.56_78e-2 * 100.0)}},
+    Chars = {{$\\n, $\\t, $\\x{{1F680}}, $\\101, $\\^A, $\\s}},
+    %% Guard exceptions must silently fail only the throwing guard branch, never crash!
+    G1 = guard_fail_clause(X),
+    G2 = guard_fail_clause(X + 1),
+    G3 = guard_fail_clause(-{k}),
+    %% Nested map updates, := exact badkey, empty map comprehension, map + zip comprehension
+    M0 = #{{a => #{{inner => X}}, b => [1, 2]}},
+    M1 = M0#{{a := (maps:get(a, M0))#{{extra => {k}}}, c => added}},
+    BadExact = try M0#{{missing := 1}} catch error:{{badkey, K}} -> {{bk, K}} end,
+    EmptyMC = #{{K => V || K := V <- #{{}}}},
+    ZipMC = #{{K => V1 + V2 || K := V1 <- #{{1 => 10, 2 => 20}} && V2 <- [100, 200]}},
+    {{Nums, Chars, G1, G2, G3, M1, BadExact, EmptyMC, ZipMC}}.
+"""
+
+    def gen_omega_bin_etf_tuple_fn(self, fname):
+        k = self.rng.randint(2, 12)
+        return f"""
+{fname}(X) ->
+    %% Empty binary, 0-bit segments, supplementary-plane emoji (UTF-16 surrogate pairs!), bitstring order
+    <<Z0:0, B1:8>> = <<42>>,
+    Emoji = 16#1F680,
+    UEnc = <<Emoji/utf8, Emoji/utf16-big, Emoji/utf16-little, Emoji/utf32-big, Emoji/utf32-little>>,
+    <<E1/utf8, E2/utf16-big, E3/utf16-little, E4/utf32-big, E5/utf32-little>> = UEnc,
+    BitOrd = {{<<1:3>> < <<1:4>>, <<1:3>> < <<2:3>>, <<>> =:= <<0:0>>, byte_size(UEnc)}},
+    %% binary:split [global, trim_all] + binary:replace
+    Sp = binary:split(<<",a,,bb,ccc,">>, <<",">>, [global, trim_all]),
+    Rp = binary:replace(<<"foo-bar-foo">>, <<"foo">>, <<"Z">>, [global]),
+    %% Dynamic compressed ETF roundtrip + crc32_combine / adler32_combine + tuple BIFs
+    Orig = {{X, {k}, -0.0, 0.0, (1 bsl 85) - X, UEnc, #{{k => [1, 2 | 3]}}}},
+    Etf1 = term_to_binary(Orig, [compressed, {{minor_version, 2}}]),
+    Dec1 = binary_to_term(Etf1),
+    CrcA = erlang:crc32(<<"hello ">>),
+    CrcB = erlang:crc32(<<"world">>),
+    CrcC = erlang:crc32_combine(CrcA, CrcB, 5) =:= erlang:crc32(<<"hello world">>),
+    AdlA = erlang:adler32(<<"hello ">>),
+    AdlB = erlang:adler32(<<"world">>),
+    AdlC = erlang:adler32_combine(AdlA, AdlB, 5) =:= erlang:adler32(<<"hello world">>),
+    T0 = erlang:make_tuple(3, init, [{{2, mid}}]),
+    T1 = erlang:insert_element(2, T0, ins),
+    T2 = erlang:delete_element(3, T1),
+    T3 = erlang:append_element(T2, tail_el),
+    IolSz = iolist_size([<<"ab">>, [$c, [<<"de">>]], []]),
+    {{Z0, B1, {{E1, E2, E3, E4, E5}}, BitOrd, Sp, Rp, Dec1 =:= Orig, CrcC, AdlC, T3, IolSz}}.
+"""
+
+    def gen_omega_apply_tail_pdict_fn(self, fname):
+        k = self.rng.randint(3, 15)
+        return f"""
+tail_sum_aa(0, Acc) -> Acc;
+tail_sum_aa(N, Acc) -> tail_sum_aa(N - 1, Acc + (N rem 7)).
+
+{fname}(X) ->
+    %% erlang:make_fun/3 + dynamic erlang:apply/3 + 2000-deep tail recursion
+    RevF = erlang:make_fun(lists, reverse, 1),
+    R1 = RevF([1, 2, 3, X]),
+    ModA = lists,
+    FunA = seq,
+    R2 = erlang:apply(ModA, FunA, [1, 5]),
+    TailSum = tail_sum_aa(2000, 0),
+    %% Process dictionary put/get/get_keys/erase roundtrip
+    put(paa_k1, {{v, {k}}}),
+    put(paa_k2, {{v, {k}}}),
+    put(paa_k3, other),
+    Ks = lists:sort(erlang:get_keys({{v, {k}}})),
+    Old1 = erase(paa_k1),
+    Old2 = erase(paa_k2),
+    Old3 = erase(paa_k3),
+    %% Dynamic variable timeout in receive ... after Tmo
+    Tmo = 0,
+    Self = self(),
+    Self ! {{paa_tok, X}},
+    Rcv1 = receive {{paa_tok, V}} -> V after Tmo -> miss end,
+    Rcv2 = receive {{paa_tok, _}} -> dup after Tmo -> empty_ok end,
+    {{R1, R2, TailSum, Ks, Old1, Old2, Old3, Rcv1, Rcv2}}.
+"""
+
     def gen_module(self, mod_name: str, mode: str = "standard") -> str:
         env = ["A", "B", "C"]
         expr1 = self.rand_int_expr(env, 0)
@@ -644,7 +733,7 @@ odd_z(N) when N > 0 -> even_z(N - 1).
         extra_recs = ""
         extra_fns = ""
         extra_calls = ""
-        if mode in ("deep", "extreme", "ultra"):
+        if mode in ("deep", "extreme", "ultra", "omega"):
             extra_recs = (
                 "-record(inner_rec, {x = 1, y = ok}).\n"
                 "-record(outer_rec, {id = 0, sub = #inner_rec{}, tag = init, vals = []}).\n"
@@ -659,7 +748,7 @@ odd_z(N) when N > 0 -> even_z(N - 1).
                 f"     deep_try_fn({ctrl_x}),\n"
                 f"     deep_fun_fn({seed_v})"
             )
-        if mode in ("extreme", "ultra"):
+        if mode in ("extreme", "ultra", "omega"):
             extra_fns += (
                 self.gen_extreme_utf_bits_fn("ext_utf_fn")
                 + self.gen_extreme_catch_sigil_maybe_fn("ext_catch_fn")
@@ -670,7 +759,7 @@ odd_z(N) when N > 0 -> even_z(N - 1).
                 f"     ext_catch_fn({ctrl_x}),\n"
                 f"     ext_float_fn({seed_v})"
             )
-        if mode == "ultra":
+        if mode in ("ultra", "omega"):
             extra_fns += (
                 self.gen_ultra_bigint_float_ord_fn("ultra_big_fn")
                 + self.gen_ultra_map_pat_bit_fn("ultra_map_fn")
@@ -680,6 +769,17 @@ odd_z(N) when N > 0 -> even_z(N - 1).
                 f",\n     ultra_big_fn({seed_v}),\n"
                 f"     ultra_map_fn({seed_v}),\n"
                 f"     ultra_ctrl_fn({ctrl_x})"
+            )
+        if mode == "omega":
+            extra_fns += (
+                self.gen_omega_literals_guards_fn("omega_lit_fn")
+                + self.gen_omega_bin_etf_tuple_fn("omega_bin_fn")
+                + self.gen_omega_apply_tail_pdict_fn("omega_app_fn")
+            )
+            extra_calls += (
+                f",\n     omega_lit_fn({ctrl_x}),\n"
+                f"     omega_bin_fn({seed_v}),\n"
+                f"     omega_app_fn({seed_v})"
             )
         return f"""-module({mod_name}).
 -export([run/0]).
@@ -802,7 +902,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--count", type=int, default=25)
-    ap.add_argument("--mode", choices=["standard", "deep", "extreme", "ultra"], default="standard")
+    ap.add_argument("--mode", choices=["standard", "deep", "extreme", "ultra", "omega"], default="standard")
     ap.add_argument("--keep-failures", default="/tmp/phase_w_fuzz_failures")
     args = ap.parse_args()
 

@@ -90,6 +90,9 @@ pub struct Process {
     pub seq_trace_token: Term,
     pub beh_state: Vec<Term>,
     pub trap_state: Vec<Term>,
+    pub hof_stack: Vec<Term>,
+    pub trap_cps: Vec<(Option<CodePos>, usize)>,
+    pub gc_roots: Vec<Term>,
 }
 
 impl Process {
@@ -136,6 +139,9 @@ impl Process {
             seq_trace_token: Term::Nil,
             beh_state: Vec::new(),
             trap_state: Vec::new(),
+            hof_stack: Vec::new(),
+            trap_cps: Vec::new(),
+            gc_roots: Vec::new(),
         }
     }
 
@@ -236,6 +242,8 @@ impl Process {
         let d_count = self.dict.len();
         let b_count = self.beh_state.len();
         let t_count = self.trap_state.len();
+        let h_count = self.hof_stack.len();
+        let g_count = self.gc_roots.len();
 
         let mut i: usize = 0;
         while i < x_count { roots.push(self.x_regs[i]); i += 1; }
@@ -253,6 +261,10 @@ impl Process {
         while i < b_count { roots.push(self.beh_state[i]); i += 1; }
         i = 0;
         while i < t_count { roots.push(self.trap_state[i]); i += 1; }
+        i = 0;
+        while i < h_count { roots.push(self.hof_stack[i]); i += 1; }
+        i = 0;
+        while i < g_count { roots.push(self.gc_roots[i]); i += 1; }
         roots.push(self.exit_reason);
         roots.push(self.exc_reason);
         roots.push(self.seq_trace_token);
@@ -282,6 +294,10 @@ impl Process {
         while i < b_count { self.beh_state[i] = roots[k]; k += 1; i += 1; }
         i = 0;
         while i < t_count { self.trap_state[i] = roots[k]; k += 1; i += 1; }
+        i = 0;
+        while i < h_count { self.hof_stack[i] = roots[k]; k += 1; i += 1; }
+        i = 0;
+        while i < g_count { self.gc_roots[i] = roots[k]; k += 1; i += 1; }
         self.exit_reason = roots[k]; k += 1;
         self.exc_reason = roots[k]; k += 1;
         self.seq_trace_token = roots[k]; k += 1;

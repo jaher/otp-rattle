@@ -305,6 +305,7 @@ pub struct BeamVm {
     pub last_unhandled_bif_fun: AtomId,
     pub last_unhandled_bif_arity: usize,
     pub call_ext_is_tail: bool,
+    pub allow_coop_hof: bool,
 }
 
 impl BeamVm {
@@ -401,6 +402,7 @@ impl BeamVm {
             last_unhandled_bif_fun: 0,
             last_unhandled_bif_arity: 0,
             call_ext_is_tail: false,
+            allow_coop_hof: false,
         }
     }
 
@@ -1616,6 +1618,19 @@ impl BeamVm {
         if let Some(entry) = self.procs[pidx].catches.pop() {
             self.procs[pidx].frames.truncate(entry.frame_depth);
             self.procs[pidx].y_stack.truncate(entry.y_depth);
+            let cur_cdepth = self.procs[pidx].catches.len();
+            while !self.procs[pidx].trap_cps.is_empty() {
+                let last_i = self.procs[pidx].trap_cps.len() - 1;
+                if self.procs[pidx].trap_cps[last_i].1 > cur_cdepth {
+                    let _ = self.procs[pidx].trap_cps.pop();
+                    if self.procs[pidx].hof_stack.len() >= 2 {
+                        let _ = self.procs[pidx].hof_stack.pop();
+                        let _ = self.procs[pidx].hof_stack.pop();
+                    }
+                } else {
+                    break;
+                }
+            }
             self.procs[pidx].pc = entry.handler_pos;
             if entry.is_try {
                 // OTP BEAM try_case convention: x(0)=Class, x(1)=Reason, x(2)=RawStacktrace (encodes Class for `raise` op 108)
@@ -1841,7 +1856,11 @@ impl BeamVm {
             i += 1;
         }
         self.call_ext_is_tail = is_tail;
-        match self.dispatch_bif(pidx, mod_atom, fun_atom, args.as_slice()) {
+        let prev_coop = self.allow_coop_hof;
+        self.allow_coop_hof = true;
+        let bif_res = self.dispatch_bif(pidx, mod_atom, fun_atom, args.as_slice());
+        self.allow_coop_hof = prev_coop;
+        match bif_res {
             BifResult::Ok(res) => {
                 self.procs[pidx].x_regs[0] = res;
                 if is_tail {
@@ -3658,6 +3677,15 @@ impl BeamVm {
                 }
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(pairs.as_slice()));
             }
+            if bytes_eq(f, b"get_keys") {
+                let mut keys = Vec::new();
+                let mut i: usize = 0;
+                while i < self.procs[pidx].dict.len() {
+                    keys.push(self.procs[pidx].dict[i].0);
+                    i += 1;
+                }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(keys.as_slice()));
+            }
             if bytes_eq(f, b"erase") {
                 let mut pairs = Vec::new();
                 let mut i: usize = 0;
@@ -3885,6 +3913,17 @@ impl BeamVm {
                     i += 1;
                 }
                 return BifResult::Ok(Term::Atom(ATOM_UNDEFINED));
+            }
+            if bytes_eq(f, b"get_keys") {
+                let mut keys = Vec::new();
+                let mut i: usize = 0;
+                while i < self.procs[pidx].dict.len() {
+                    if term_eq_exact(&self.procs[pidx].heap, &self.atoms, self.procs[pidx].dict[i].1, args[0]) {
+                        keys.push(self.procs[pidx].dict[i].0);
+                    }
+                    i += 1;
+                }
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(keys.as_slice()));
             }
             if bytes_eq(f, b"is_process_alive") {
                 let p = match args[0] { Term::Pid(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
@@ -5730,24 +5769,75 @@ impl BeamVm {
         }
         if (args.len() == 3 || args.len() == 4) && bytes_eq(f, b"update_counter") {
             let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
-            let (pos, incr) = match args[2] {
-                Term::Small(inc) => (self.ets.tables[ti].keypos + 1, inc),
-                Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
-                    Some(HeapObj::Tuple(es)) if es.len() >= 2 => match (es[0], es[1]) {
-                        (Term::Small(p), Term::Small(inc)) if p >= 1 => (p as usize, inc),
-                        _ => return BifResult::Err(ATOM_BADARG),
+            let kp = self.ets.tables[ti].keypos;
+            let mut is_list_op = false;
+            let mut ops: Vec<(usize, i64, Option<(i64, i64)>)> = Vec::new();
+            if let Some(op_terms) = list_to_vec(&self.procs[pidx].heap, args[2]) {
+                is_list_op = true;
+                let mut oi: usize = 0;
+                while oi < op_terms.len() {
+                    let parsed = match op_terms[oi] {
+                        Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                            Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                                (Term::Small(p), Term::Small(inc)) if p >= 1 => Some((p as usize, inc, None)),
+                                _ => None,
+                            },
+                            Some(HeapObj::Tuple(es)) if es.len() == 4 => match (es[0], es[1], es[2], es[3]) {
+                                (Term::Small(p), Term::Small(inc), Term::Small(th), Term::Small(sv)) if p >= 1 => {
+                                    Some((p as usize, inc, Some((th, sv))))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    match parsed {
+                        Some(op) => ops.push(op),
+                        None => return BifResult::Err(ATOM_BADARG),
+                    }
+                    oi += 1;
+                }
+            } else {
+                let parsed = match args[2] {
+                    Term::Small(inc) => Some((kp + 1, inc, None)),
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 2 => match (es[0], es[1]) {
+                            (Term::Small(p), Term::Small(inc)) if p >= 1 => Some((p as usize, inc, None)),
+                            _ => None,
+                        },
+                        Some(HeapObj::Tuple(es)) if es.len() == 4 => match (es[0], es[1], es[2], es[3]) {
+                            (Term::Small(p), Term::Small(inc), Term::Small(th), Term::Small(sv)) if p >= 1 => {
+                                Some((p as usize, inc, Some((th, sv))))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
                     },
-                    _ => return BifResult::Err(ATOM_BADARG),
-                },
-                _ => return BifResult::Err(ATOM_BADARG),
-            };
+                    _ => None,
+                };
+                match parsed {
+                    Some(op) => ops.push(op),
+                    None => return BifResult::Err(ATOM_BADARG),
+                }
+            }
             if args.len() == 4 && !self.ets.tables[ti].member(&mut self.procs[pidx].heap, &self.atoms, args[1]) {
                 let _ = self.ets.tables[ti].insert_row(&self.procs[pidx].heap, &self.atoms, args[3], false);
             }
-            return match self.ets.tables[ti].update_counter(&self.procs[pidx].heap, &self.atoms, args[1], pos, incr) {
-                Some(nv) => BifResult::Ok(Term::Small(nv)),
-                None => BifResult::Err(ATOM_BADARG),
-            };
+            let mut results: Vec<Term> = Vec::new();
+            let mut ri: usize = 0;
+            while ri < ops.len() {
+                let (pos, incr, th_sv) = ops[ri];
+                match self.ets.tables[ti].update_counter(&self.procs[pidx].heap, &self.atoms, args[1], pos, incr, th_sv) {
+                    Some(nv) => results.push(Term::Small(nv)),
+                    None => return BifResult::Err(ATOM_BADARG),
+                }
+                ri += 1;
+            }
+            if is_list_op {
+                return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(results.as_slice()));
+            }
+            return BifResult::Ok(results[0]);
         }
         if args.len() == 2 && (bytes_eq(f, b"select") || bytes_eq(f, b"select_delete") || bytes_eq(f, b"select_count") || bytes_eq(f, b"select_reverse")) {
             let ti = match self.ets.resolve_tab(args[0]) { Some(i) => i, None => return BifResult::Err(ATOM_BADARG) };
@@ -17310,17 +17400,22 @@ impl BeamVm {
             None => return BifResult::Err(ATOM_UNDEF),
         };
 
-        // Save caller registers & control state
+        // Save caller registers & control state in GC-rooted `proc.gc_roots` so
+        // `erlang:garbage_collect()` inside the closure remaps saved X registers!
         let saved_pc = self.procs[pidx].pc;
         let saved_cp = self.procs[pidx].cp;
         let saved_status = self.procs[pidx].status;
         let saved_mbox_len = self.procs[pidx].mailbox.messages.len();
         let saved_frames_len = self.procs[pidx].frames.len();
         let saved_catches_len = self.procs[pidx].catches.len();
-        let mut saved_x: Vec<Term> = Vec::new();
         let keep_x = if self.procs[pidx].x_regs.len() < 16 { self.procs[pidx].x_regs.len() } else { 16 };
+        let gc_base = self.procs[pidx].gc_roots.len();
         let mut xi: usize = 0;
-        while xi < keep_x { saved_x.push(self.procs[pidx].x_regs[xi]); xi += 1; }
+        while xi < keep_x {
+            let xv = self.procs[pidx].x_regs[xi];
+            self.procs[pidx].gc_roots.push(xv);
+            xi += 1;
+        }
 
         // Load args + captured env into x_regs and set sentinel CP
         let mut ai: usize = 0;
@@ -17344,7 +17439,11 @@ impl BeamVm {
             if self.procs[pidx].pc.mod_id == usize::MAX {
                 let res = self.procs[pidx].x_regs[0];
                 let mut ri: usize = 0;
-                while ri < saved_x.len() { self.procs[pidx].x_regs[ri] = saved_x[ri]; ri += 1; }
+                while ri < keep_x {
+                    self.procs[pidx].x_regs[ri] = self.procs[pidx].gc_roots[gc_base + ri];
+                    ri += 1;
+                }
+                self.procs[pidx].gc_roots.truncate(gc_base);
                 self.procs[pidx].pc = saved_pc;
                 self.procs[pidx].cp = saved_cp;
                 let was_waiting = match saved_status { ProcStatus::Waiting => true, _ => false };
@@ -17364,13 +17463,17 @@ impl BeamVm {
                 return BifResult::Ok(res);
             }
             match self.procs[pidx].status {
-                ProcStatus::Exited => return BifResult::Err(u32::MAX),
+                ProcStatus::Exited => {
+                    self.procs[pidx].gc_roots.truncate(gc_base);
+                    return BifResult::Err(u32::MAX);
+                }
                 ProcStatus::Waiting => {
                     // Step other runnable processes so gen_server:call / receive inside callbacks completes!
+                    // Never step a process sitting at `pc.mod_id == usize::MAX` (outer eval_fun_sync return sentinel).
                     let mut any = false;
                     let mut oi: usize = 0;
                     while oi < self.procs.len() {
-                        if oi != pidx {
+                        if oi != pidx && self.procs[oi].pc.mod_id != usize::MAX {
                             let is_r = match self.procs[oi].status {
                                 ProcStatus::Runnable => true,
                                 _ => false,
@@ -17396,11 +17499,13 @@ impl BeamVm {
             }
             if self.procs[pidx].frames.len() < saved_frames_len || self.procs[pidx].catches.len() < saved_catches_len {
                 // Exception unwound past our frame into an outer catch handler
+                self.procs[pidx].gc_roots.truncate(gc_base);
                 return BifResult::Err(u32::MAX);
             }
             self.step_process(pidx);
             steps += 1;
         }
+        self.procs[pidx].gc_roots.truncate(gc_base);
         BifResult::Err(self.atoms.intern(b"system_limit"))
     }
 
@@ -18480,21 +18585,55 @@ impl BeamVm {
                 return BifResult::Ok(self.procs[pidx].heap.alloc_list_from_slice(out.as_slice()));
             }
             if bytes_eq(f, b"foreach") {
-                let fun_t = args[0];
+                // Validate fun/1 and proper list before entering cooperative BEAM CPS trampoline
+                let fun_ok = match args[0] {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Fun(fo)) => fo.arity == 1,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !fun_ok { return BifResult::Err(ATOM_BADFUN); }
+                if list_to_vec(&self.procs[pidx].heap, args[1]).is_none() {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                if let Term::Nil = args[1] {
+                    return BifResult::Ok(Term::Atom(ATOM_OK));
+                }
+                if self.allow_coop_hof {
+                    let ret_cp = if self.call_ext_is_tail {
+                        self.procs[pidx].cp
+                    } else {
+                        Some(CodePos { mod_id: self.procs[pidx].pc.mod_id, ip: self.procs[pidx].pc.ip + 1 })
+                    };
+                    let cdepth = self.procs[pidx].catches.len();
+                    self.procs[pidx].hof_stack.push(args[0]);
+                    self.procs[pidx].hof_stack.push(args[1]);
+                    self.procs[pidx].trap_cps.push((ret_cp, cdepth));
+                    self.procs[pidx].pc = CodePos { mod_id: usize::MAX - 1, ip: 4 };
+                    return BifResult::Err(u32::MAX);
+                }
                 let items = match list_to_vec(&self.procs[pidx].heap, args[1]) {
                     Some(v) => v,
                     None => return BifResult::Err(ATOM_BADARG),
                 };
+                let gc_b = self.procs[pidx].gc_roots.len();
+                self.procs[pidx].gc_roots.push(args[0]);
+                let mut ki: usize = 0;
+                while ki < items.len() { self.procs[pidx].gc_roots.push(items[ki]); ki += 1; }
                 let mut i: usize = 0;
                 while i < items.len() {
-                    let cargs: [Term; 1] = [items[i]];
-                    match self.eval_fun_sync(pidx, fun_t, &cargs) {
+                    let cur_f = self.procs[pidx].gc_roots[gc_b];
+                    let cur_item = self.procs[pidx].gc_roots[gc_b + 1 + i];
+                    let cargs: [Term; 1] = [cur_item];
+                    match self.eval_fun_sync(pidx, cur_f, &cargs) {
                         BifResult::Ok(_) => {}
-                        BifResult::Err(e) => return BifResult::Err(e),
-                        BifResult::NotFound => return BifResult::Err(ATOM_UNDEF),
+                        BifResult::Err(e) => { self.procs[pidx].gc_roots.truncate(gc_b); return BifResult::Err(e); }
+                        BifResult::NotFound => { self.procs[pidx].gc_roots.truncate(gc_b); return BifResult::Err(ATOM_UNDEF); }
                     }
                     i += 1;
                 }
+                self.procs[pidx].gc_roots.truncate(gc_b);
                 return BifResult::Ok(Term::Atom(ATOM_OK));
             }
             if bytes_eq(f, b"filter") {
@@ -18590,36 +18729,78 @@ impl BeamVm {
         }
         if args.len() == 3 {
             if bytes_eq(f, b"foldl") || bytes_eq(f, b"foldr") {
-                let fun_t = args[0];
-                let mut acc = args[1];
+                let is_foldl = bytes_eq(f, b"foldl");
+                let fun_ok = match args[0] {
+                    Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                        Some(HeapObj::Fun(fo)) => fo.arity == 2,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !fun_ok { return BifResult::Err(ATOM_BADFUN); }
+                if list_to_vec(&self.procs[pidx].heap, args[2]).is_none() {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+                if let Term::Nil = args[2] {
+                    return BifResult::Ok(args[1]);
+                }
+                if is_foldl && self.allow_coop_hof {
+                    let ret_cp = if self.call_ext_is_tail {
+                        self.procs[pidx].cp
+                    } else {
+                        Some(CodePos { mod_id: self.procs[pidx].pc.mod_id, ip: self.procs[pidx].pc.ip + 1 })
+                    };
+                    let cdepth = self.procs[pidx].catches.len();
+                    self.procs[pidx].hof_stack.push(args[0]);
+                    self.procs[pidx].hof_stack.push(args[2]);
+                    self.procs[pidx].trap_cps.push((ret_cp, cdepth));
+                    self.procs[pidx].x_regs[0] = args[1];
+                    self.procs[pidx].pc = CodePos { mod_id: usize::MAX - 1, ip: 5 };
+                    return BifResult::Err(u32::MAX);
+                }
                 let items = match list_to_vec(&self.procs[pidx].heap, args[2]) {
                     Some(v) => v,
                     None => return BifResult::Err(ATOM_BADARG),
                 };
-                if bytes_eq(f, b"foldl") {
+                let gc_b = self.procs[pidx].gc_roots.len();
+                self.procs[pidx].gc_roots.push(args[0]);
+                self.procs[pidx].gc_roots.push(args[1]);
+                let mut ki: usize = 0;
+                while ki < items.len() { self.procs[pidx].gc_roots.push(items[ki]); ki += 1; }
+                if is_foldl {
                     let mut i: usize = 0;
                     while i < items.len() {
-                        let cargs: [Term; 2] = [items[i], acc];
-                        acc = match self.eval_fun_sync(pidx, fun_t, &cargs) {
+                        let cur_f = self.procs[pidx].gc_roots[gc_b];
+                        let cur_acc = self.procs[pidx].gc_roots[gc_b + 1];
+                        let cur_item = self.procs[pidx].gc_roots[gc_b + 2 + i];
+                        let cargs: [Term; 2] = [cur_item, cur_acc];
+                        let next_acc = match self.eval_fun_sync(pidx, cur_f, &cargs) {
                             BifResult::Ok(v) => v,
-                            BifResult::Err(e) => return BifResult::Err(e),
-                            BifResult::NotFound => return BifResult::Err(ATOM_UNDEF),
+                            BifResult::Err(e) => { self.procs[pidx].gc_roots.truncate(gc_b); return BifResult::Err(e); }
+                            BifResult::NotFound => { self.procs[pidx].gc_roots.truncate(gc_b); return BifResult::Err(ATOM_UNDEF); }
                         };
+                        self.procs[pidx].gc_roots[gc_b + 1] = next_acc;
                         i += 1;
                     }
                 } else {
                     let mut i = items.len();
                     while i > 0 {
                         i -= 1;
-                        let cargs: [Term; 2] = [items[i], acc];
-                        acc = match self.eval_fun_sync(pidx, fun_t, &cargs) {
+                        let cur_f = self.procs[pidx].gc_roots[gc_b];
+                        let cur_acc = self.procs[pidx].gc_roots[gc_b + 1];
+                        let cur_item = self.procs[pidx].gc_roots[gc_b + 2 + i];
+                        let cargs: [Term; 2] = [cur_item, cur_acc];
+                        let next_acc = match self.eval_fun_sync(pidx, cur_f, &cargs) {
                             BifResult::Ok(v) => v,
-                            BifResult::Err(e) => return BifResult::Err(e),
-                            BifResult::NotFound => return BifResult::Err(ATOM_UNDEF),
+                            BifResult::Err(e) => { self.procs[pidx].gc_roots.truncate(gc_b); return BifResult::Err(e); }
+                            BifResult::NotFound => { self.procs[pidx].gc_roots.truncate(gc_b); return BifResult::Err(ATOM_UNDEF); }
                         };
+                        self.procs[pidx].gc_roots[gc_b + 1] = next_acc;
                     }
                 }
-                return BifResult::Ok(acc);
+                let final_acc = self.procs[pidx].gc_roots[gc_b + 1];
+                self.procs[pidx].gc_roots.truncate(gc_b);
+                return BifResult::Ok(final_acc);
             }
             if bytes_eq(f, b"mapfoldl") || bytes_eq(f, b"mapfoldr") {
                 let fun_t = args[0];
@@ -21253,6 +21434,64 @@ impl BeamVm {
         BifResult::Err(ATOM_BADARG)
     }
 
+    /// Invokes a fun term cooperatively on `pidx` assuming `self.procs[pidx].cp` is already set
+    /// to the continuation address (used by non-blocking BEAM CPS trampolines like `lists:foreach/2` & `lists:foldl/3`).
+    fn invoke_fun_cooperative(&mut self, pidx: usize, fun_t: Term, call_args: &[Term]) {
+        let arity = call_args.len();
+        let fun_info = match fun_t {
+            Term::Boxed(idx) => match self.procs[pidx].heap.get(idx) {
+                Some(HeapObj::Fun(f)) => {
+                    let mut env_copy = Vec::new();
+                    let mut i: usize = 0;
+                    while i < f.env.len() { env_copy.push(f.env[i]); i += 1; }
+                    Some((f.is_export, f.mod_atom, f.fun_atom, f.fun_idx, f.arity, env_copy))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (is_export, mod_atom, fun_atom, fidx, expected_arity, env_copy) = match fun_info {
+            Some(v) => v,
+            None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADFUN)); return; }
+        };
+        if expected_arity != arity {
+            self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARITY));
+            return;
+        }
+        let mut ai: usize = 0;
+        while ai < arity {
+            self.procs[pidx].x_regs[ai] = call_args[ai];
+            ai += 1;
+        }
+        if is_export {
+            self.call_mfa(pidx, mod_atom, fun_atom, arity, true);
+            return;
+        }
+        let mut ei: usize = 0;
+        while ei < env_copy.len() {
+            self.procs[pidx].x_regs[arity + ei] = env_copy[ei];
+            ei += 1;
+        }
+        if fidx == usize::MAX {
+            self.call_mfa(pidx, mod_atom, fun_atom, arity + env_copy.len(), true);
+            return;
+        }
+        let target_mod = match self.code.ensure_loaded(mod_atom, &mut self.atoms) {
+            Some(id) => id,
+            None => { self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF)); return; }
+        };
+        let target_ip = {
+            let bm = &self.code.modules[target_mod].module;
+            if fidx < bm.funs.len() { bm.label_ip(bm.funs[fidx].label) } else { None }
+        };
+        match target_ip {
+            Some(ip) => {
+                self.procs[pidx].pc = CodePos { mod_id: target_mod, ip };
+            }
+            None => self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_UNDEF)),
+        }
+    }
+
     /// Executes a single BEAM instruction on process `pidx` (verbatim to `beam_emu.c`).
     pub fn step_process(&mut self, pidx: usize) {
         let pos = self.procs[pidx].pc;
@@ -21260,6 +21499,65 @@ impl BeamVm {
             if pos.ip >= 10 {
                 step_native_beh(self, pidx, pos.ip);
                 return;
+            }
+            if pos.ip == 4 || pos.ip == 5 {
+                // Cooperative BEAM CPS trampolines for `lists:foreach/2` (ip=4) and `lists:foldl/3` (ip=5).
+                // GC-rooted in `proc.hof_stack` + `proc.trap_cps` (isolated from `beh_w5d1.rt`'s `trap_state`)
+                // so callbacks can freely call `gen_server:call`, `receive`, yield reductions, call
+                // `garbage_collect()`, or nest arbitrarily without Rust stack deadlocks or state clobbering!
+                let rest_list = match self.procs[pidx].hof_stack.pop() {
+                    Some(t) => t,
+                    None => { self.exit_process(pidx, Term::Atom(ATOM_NORMAL)); return; }
+                };
+                let fun_t = match self.procs[pidx].hof_stack.pop() {
+                    Some(t) => t,
+                    None => { self.exit_process(pidx, Term::Atom(ATOM_NORMAL)); return; }
+                };
+                let (ret_cp, ret_cd) = self.procs[pidx].trap_cps.pop().unwrap_or((None, 0));
+                match rest_list {
+                    Term::Nil => {
+                        if pos.ip == 4 {
+                            self.procs[pidx].x_regs[0] = Term::Atom(ATOM_OK);
+                        }
+                        match ret_cp {
+                            Some(cp) => {
+                                self.procs[pidx].pc = cp;
+                                self.procs[pidx].cp = None;
+                            }
+                            None => self.exit_process(pidx, Term::Atom(ATOM_NORMAL)),
+                        }
+                        return;
+                    }
+                    Term::Boxed(ci) => {
+                        let cell = match self.procs[pidx].heap.get(ci) {
+                            Some(HeapObj::Cons(hd, tl)) => Some((*hd, *tl)),
+                            _ => None,
+                        };
+                        match cell {
+                            Some((hd, tl)) => {
+                                let prev_acc = self.procs[pidx].x_regs[0];
+                                self.procs[pidx].hof_stack.push(fun_t);
+                                self.procs[pidx].hof_stack.push(tl);
+                                self.procs[pidx].trap_cps.push((ret_cp, ret_cd));
+                                self.procs[pidx].cp = Some(CodePos { mod_id: usize::MAX - 1, ip: pos.ip });
+                                if pos.ip == 4 {
+                                    self.invoke_fun_cooperative(pidx, fun_t, &[hd]);
+                                } else {
+                                    self.invoke_fun_cooperative(pidx, fun_t, &[hd, prev_acc]);
+                                }
+                                return;
+                            }
+                            None => {
+                                self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG));
+                                return;
+                            }
+                        }
+                    }
+                    _ => {
+                        self.raise_exception(pidx, ATOM_ERROR, Term::Atom(ATOM_BADARG));
+                        return;
+                    }
+                }
             }
             if pos.ip == 3 {
                 // Native `slave:relay/1` loop: forward every received message in FIFO order to `x_regs[0]`

@@ -85,7 +85,7 @@ EXTRA_PA="$PWD/waraft/ebin" ./scripts/diff_beam.sh phase_i_wa_raft i_ets_wa_raft
 ./scripts/diff_rattle_native.sh phase_j_wave4a_native test_inet_res test_erts_debug test_erl_debugger test_code test_code_server test_wrap_log_reader test_logger_config test_logger_formatter test_logger_simple_h test_logger_sup
 ./scripts/diff_rattle_native.sh phase_j_wave4b_native test_sups_and_kernel test_logger_handlers test_shell_docs_markdown test_edlin_helpers test_inet_and_global test_raw_file_io
 
-# Phases L-Z: Live kernel SCTP, deep regression, 4-corner parity & live post-start/relay/real-.so lifecycle, pure-Rattle compiler (24/24 unmodified waraft .erl -> 3-VM cluster + 202/202 [100.0%] unmodified OTP 29.2 stdlib+kernel .erl self-host + closed-loop execution), & Phases W-Z adversarial 2x2 compiler+VM fuzzing (155 modules / 620 runs) + CT least-probed FULL suites + hibernate/64-worker ETS/GC/timer stress + 2-VM FIFO & 3-VM triangle-mesh asymmetric partition/reconnect/dual-observed kill-9 stress!
+# Phases L-AA: Live kernel SCTP, deep regression, 4-corner parity & live post-start/relay/real-.so lifecycle, pure-Rattle compiler (24/24 unmodified waraft .erl -> 3-VM cluster + 202/202 [100.0%] unmodified OTP 29.2 stdlib+kernel .erl self-host + closed-loop execution), & Phases W-AA adversarial 2x2 compiler+VM fuzzing (195 modules / 780 runs) + CT deep native suites + 100-proc cascade/96-worker 4-ETS/3x GC/preemption stress + 2/3/4-VM partition/heal/dual kill-9 stress!
 ./scripts/test_phase_l_deep.sh
 ./scripts/diff_rattle_native.sh phase_m_deep_regression test_collections_deep test_text_encoding_deep test_compression_crypto_deep test_storage_file_io_deep test_behaviours_concurrency_deep test_networking_and_compiler_deep
 ./scripts/test_phase_n_otp_app_compile.sh
@@ -100,6 +100,7 @@ EXTRA_PA="$PWD/waraft/ebin" ./scripts/diff_beam.sh phase_i_wa_raft i_ets_wa_raft
 ./scripts/test_phase_x_adversarial.sh
 ./scripts/test_phase_y_adversarial.sh
 ./scripts/test_phase_z_adversarial.sh
+./scripts/test_phase_aa_adversarial.sh
 
 # Regenerate the 202-module OTP 29.2 ledger and the Every-Corner Rattle Rewrite Ledger
 python3 scripts/gen_module_sweep.py

@@ -1391,6 +1391,18 @@ pub fn dispatch_erlang_extra_bif(
         let res = if is_crc { crc32_update(init_v, data.as_slice()) } else { adler32_update(init_v, data.as_slice()) };
         return BifResult::Ok(Term::Small(res as i64));
     }
+    if args.len() == 3 && bytes_eq(f, b"crc32_combine") {
+        let c1 = match args[0] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        let c2 = match args[1] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        let len2 = match args[2] { Term::Small(n) if n >= 0 => n as u64, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(Term::Small(crc32_combine_u32(c1, c2, len2) as i64));
+    }
+    if args.len() == 3 && bytes_eq(f, b"adler32_combine") {
+        let a1 = match args[0] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        let a2 = match args[1] { Term::Small(n) if n >= 0 => n as u32, _ => return BifResult::Err(ATOM_BADARG) };
+        let len2 = match args[2] { Term::Small(n) if n >= 0 => n as u64, _ => return BifResult::Err(ATOM_BADARG) };
+        return BifResult::Ok(Term::Small(adler32_combine_u32(a1, a2, len2) as i64));
+    }
     if args.len() == 1 && (bytes_eq(f, b"dt_spread_tag") || bytes_eq(f, b"dt_restore_tag") || bytes_eq(f, b"dt_put_tag")) {
         return BifResult::Ok(Term::Atom(ATOM_TRUE));
     }
@@ -1630,6 +1642,32 @@ pub fn dispatch_erlang_extra_bif(
         };
         return BifResult::Ok(heap.alloc_tuple(es));
     }
+    if args.len() == 3 && bytes_eq(f, b"make_tuple") {
+        let n = match args[0] { Term::Small(k) if k >= 0 => k as usize, _ => return BifResult::Err(ATOM_BADARG) };
+        let init_list = match list_to_vec(heap, args[2]) { Some(v) => v, None => return BifResult::Err(ATOM_BADARG) };
+        let mut es: Vec<Term> = Vec::new();
+        let mut i: usize = 0;
+        while i < n { es.push(args[1]); i += 1; }
+        let mut k: usize = 0;
+        while k < init_list.len() {
+            let pair = match init_list[k] {
+                Term::Boxed(idx) => match heap.get(idx) {
+                    Some(HeapObj::Tuple(ps)) if ps.len() == 2 => match ps[0] {
+                        Term::Small(p) if p >= 1 && (p as usize) <= n => Some(((p as usize) - 1, ps[1])),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            };
+            match pair {
+                Some((pos, val)) => { es[pos] = val; }
+                None => return BifResult::Err(ATOM_BADARG),
+            }
+            k += 1;
+        }
+        return BifResult::Ok(heap.alloc_tuple(es));
+    }
     if args.len() == 3 && bytes_eq(f, b"insert_element") {
         let pos = match args[0] { Term::Small(p) if p >= 1 => p as usize, _ => return BifResult::Err(ATOM_BADARG) };
         let es = match args[1] {
@@ -1793,4 +1831,77 @@ fn time_unit_hz(atoms: &AtomTable, u: Term) -> i64 {
         }
         _ => 0,
     }
+}
+
+/// GF(2) matrix-vector multiplication for IEEE 802.3 CRC-32 combination (zlib `gf2_matrix_times`).
+fn gf2_matrix_times(mat: &[u32], mut vec: u32) -> u32 {
+    let mut sum: u32 = 0;
+    let mut idx: usize = 0;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+fn gf2_matrix_square(square: &mut [u32], mat: &[u32]) {
+    let mut n: usize = 0;
+    while n < 32 {
+        square[n] = gf2_matrix_times(mat, mat[n]);
+        n += 1;
+    }
+}
+
+/// Exact IEEE 802.3 CRC-32 combination (`erlang:crc32_combine/3`, matching zlib `crc32_combine`).
+fn crc32_combine_u32(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    if len2 == 0 {
+        return crc1;
+    }
+    let mut odd: [u32; 32] = [0; 32];
+    let mut even: [u32; 32] = [0; 32];
+    odd[0] = 0xEDB8_8320u32; // CRC-32 reversed polynomial
+    let mut row: u32 = 1;
+    let mut n: usize = 1;
+    while n < 32 {
+        odd[n] = row;
+        row <<= 1;
+        n += 1;
+    }
+    gf2_matrix_square(&mut even, &odd);
+    gf2_matrix_square(&mut odd, &even);
+    loop {
+        gf2_matrix_square(&mut even, &odd);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        gf2_matrix_square(&mut odd, &even);
+        if (len2 & 1) != 0 {
+            crc1 = gf2_matrix_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
+/// Exact RFC 1950 Adler-32 combination (`erlang:adler32_combine/3`, matching zlib `adler32_combine`).
+fn adler32_combine_u32(adler1: u32, adler2: u32, len2: u64) -> u32 {
+    let base: u64 = 65521;
+    let rem = len2 % base;
+    let a1 = (adler1 & 0xFFFF) as u64;
+    let b1 = ((adler1 >> 16) & 0xFFFF) as u64;
+    let a2 = (adler2 & 0xFFFF) as u64;
+    let b2 = ((adler2 >> 16) & 0xFFFF) as u64;
+    let sum1 = (a1 + a2 + base - 1) % base;
+    let sum2 = (((rem * a1) % base) + b1 + b2 + base - rem) % base;
+    ((sum2 << 16) | sum1) as u32
 }

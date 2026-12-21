@@ -3581,6 +3581,7 @@ fn compile_expr(
                     fun_idx,
                     self_name: None,
                 });
+                fg.emit_test_heap(fv_args.len() + 6, 0);
                 let mut mf = Vec::new();
                 mf.push(EmitArg::U(fun_idx as u64));
                 mf.push(EmitArg::X(0));
@@ -3639,6 +3640,7 @@ fn compile_expr(
             fun_idx,
             self_name: Some(self_atom),
         });
+        fg.emit_test_heap(fv_args.len() + 6, 0);
         let mut mf = Vec::new();
         mf.push(EmitArg::U(fun_idx as u64));
         mf.push(EmitArg::X(0));
@@ -4294,6 +4296,7 @@ fn emit_compiled_function(
             ei += 1;
         }
         let self_y = fg.alloc_y();
+        fg.emit_test_heap(env_args.len() + 6, 0);
         let mut mf = Vec::new();
         mf.push(EmitArg::U(fidx as u64));
         mf.push(EmitArg::X(0));

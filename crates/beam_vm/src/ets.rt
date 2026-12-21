@@ -378,7 +378,15 @@ impl EtsTable {
         false
     }
 
-    pub fn update_counter(&mut self, src_heap: &Heap, atoms: &AtomTable, key_in_src: Term, pos: usize, incr: i64) -> Option<i64> {
+    pub fn update_counter(
+        &mut self,
+        src_heap: &Heap,
+        atoms: &AtomTable,
+        key_in_src: Term,
+        pos: usize,
+        incr: i64,
+        threshold_set: Option<(i64, i64)>,
+    ) -> Option<i64> {
         if pos == 0 || pos == self.keypos { return None; }
         let key = self.heap.import_term(src_heap, key_in_src);
         let mut i: usize = 0;
@@ -390,7 +398,12 @@ impl EtsTable {
                             Some(HeapObj::Tuple(es)) if pos <= es.len() => {
                                 match es[pos - 1] {
                                     Term::Small(cur) => {
-                                        let nv = cur + incr;
+                                        let mut nv = cur + incr;
+                                        if let Some((thresh, set_val)) = threshold_set {
+                                            if (incr >= 0 && nv > thresh) || (incr < 0 && nv < thresh) {
+                                                nv = set_val;
+                                            }
+                                        }
                                         let mut v = Vec::new();
                                         let mut k: usize = 0;
                                         while k < es.len() { v.push(es[k]); k += 1; }
