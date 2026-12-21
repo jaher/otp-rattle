@@ -662,6 +662,24 @@ impl TraceStore {
                 _ => false,
             };
             let target_pid = match args[0] { Term::Pid(p) => Some(p), _ => None };
+            if !is_all && target_pid.is_none() {
+                let valid_other = match args[0] {
+                    Term::Atom(a) => {
+                        let ab = atoms.get_bytes(a);
+                        bytes_eq(ab, b"new") || bytes_eq(ab, b"new_processes") || bytes_eq(ab, b"new_ports")
+                            || bytes_eq(ab, b"processes") || bytes_eq(ab, b"ports")
+                            || bytes_eq(ab, b"existing") || bytes_eq(ab, b"existing_processes") || bytes_eq(ab, b"existing_ports")
+                    }
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Tuple(es)) if es.len() == 3 => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !valid_other {
+                    return BifResult::Err(ATOM_BADARG);
+                }
+            }
             let mut out = Vec::new();
             let mut i: usize = 0;
             while i < self.sessions.len() {

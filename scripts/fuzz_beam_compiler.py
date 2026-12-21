@@ -421,7 +421,101 @@ class ErlGen:
       Crc, Adl, PhOk, EtfRt, IoSz, IoBin, Lcp, Lcs, MfL, MfA, KR}}.
 """
 
-    def gen_module(self, mod_name: str, deep: bool = False) -> str:
+    def gen_extreme_utf_bits_fn(self, fname):
+        cp1 = self.rng.choice([65, 233, 955, 8364, 128512])
+        cp2 = self.rng.choice([90, 252, 960, 128640])
+        big96 = -((1 << 90) + self.rng.randint(1, 999999999))
+        big80 = (1 << 76) + self.rng.randint(1, 999999999)
+        pay_len = self.rng.randint(2, 5)
+        pay_bytes = [self.rng.randint(33, 120) for _ in range(pay_len)]
+        x5 = self.rng.randint(0, 31)
+        y6 = self.rng.randint(0, 63)
+        return f"""
+{fname}() ->
+    %% UTF-16 big/little + UTF-32 big/little round-trip
+    BUtf = <<{cp1}/utf16-big, {cp2}/utf16-little, {cp1}/utf32-big, {cp2}/utf32-little>>,
+    <<U16B/utf16-big, U16L/utf16-little, U32B/utf32-big, U32L/utf32-little>> = BUtf,
+    %% >64-bit signed/unsigned big/little BigInt bitstrings
+    BBig = <<({big96}):96/signed-big, ({big80}):80/unsigned-little>>,
+    <<Got96:96/signed-big, Got80:80/unsigned-little>> = BBig,
+    %% Back-referenced dynamic size & repeated bound variables in binary patterns
+    Pay = <<{",".join(str(b) for b in pay_bytes)}>>,
+    BRef = <<(byte_size(Pay)):8, Pay/binary, (byte_size(Pay)):8, 5:3>>,
+    <<Len:8, Data:Len/binary, Len:8, TailBits/bitstring>> = BRef,
+    BRep = <<{x5}:5, {x5}:5, {y6}:6>>,
+    <<RX:5, RX:5, RY:6>> = BRep,
+    {{U16B, U16L, U32B, U32L, Got96 =:= {big96}, Got80 =:= {big80}, Len, Data, bit_size(TailBits), TailBits, RX, RY}}.
+"""
+
+    def gen_extreme_catch_sigil_maybe_fn(self, fname):
+        k = self.rng.randint(2, 9)
+        return f"""
+{fname}(X) ->
+    %% Legacy catch expressions + nested catch inside try + try inside catch
+    C1 = case (catch (1 div 0)) of {{'EXIT', {{badarith, _}}}} -> caught_badarith; Other1 -> Other1 end,
+    C2 = (catch erlang:throw({{legacy_t, X}})),
+    C3 = (catch erlang:exit({{legacy_e, X + {k}}})),
+    C4 = try
+        (catch erlang:throw(inner_legacy))
+    catch _:_ -> wrong end,
+    C5 = (catch begin
+        try
+            1 div 0
+        catch throw:_ -> wrong end
+    end),
+    C5Tag = case C5 of {{'EXIT', {{badarith, _}}}} -> nested_try_in_catch_ok; _ -> bad end,
+    %% OTP 27 sigils + EEP 64 triple-quoted strings + nested maybe inside case
+    S1 = ~b"raw_bin_sigil",
+    S2 = ~"utf8_bin_sigil",
+    S3 = \"\"\"
+    line1
+    line2
+    \"\"\",
+    Mb = case X >= 0 of
+        true ->
+            maybe
+                {{ok, A}} ?= {{ok, X + {k}}},
+                {{ok, B}} ?= {{ok, A * 3}},
+                {{mb_ok, B}}
+            else
+                _ -> mb_else
+            end;
+        false ->
+            maybe
+                {{ok, _}} ?= {{err, neg_x}},
+                unreachable
+            else
+                {{err, Why}} when is_atom(Why) -> {{mb_caught, Why}}
+            end
+    end,
+    %% Literal prefix ++ patterns & list --
+    "pre_" ++ PreRest = "pre_rattle_y",
+    [10, 20] ++ LRest = [10, 20, 30, 40],
+    SubL = [1, 2, 3, 2, 4, 1] -- [2, 1],
+    {{C1, C2, C3, C4, C5Tag, S1, S2, S3, Mb, PreRest, LRest, SubL}}.
+"""
+
+    def gen_extreme_float_math_comp_fn(self, fname):
+        k = self.rng.randint(1, 8)
+        return f"""
+{fname}(X) ->
+    FB = float_to_binary(12.345, [{{decimals, 2}}, compact]),
+    FB0 = float_to_binary(5.0, [{{decimals, 2}}, compact]),
+    BF = binary_to_float(<<"-3.25">>),
+    LF = list_to_float("2.5"),
+    Pow = round(math:pow(2.0, 10.0)),
+    Log2 = round(math:log2(64.0)),
+    Atan = round(math:atan2(1.0, 1.0) * 1000.0),
+    Fmod = round(math:fmod(10.5, 3.0) * 10.0),
+    AbsNZ = (abs(-0.0) =:= 0.0),
+    %% Multi-generator map/list comprehensions + strict <:- / <:= + zip &&
+    MBase = #{{1 => 10, 2 => 20, 3 => 30}},
+    MC = #{{K + {k} => V + X || K := V <:- MBase, K =/= 2}},
+    LC = [{{A, B, C}} || A <:- [1, 2, 3] && B <:- [10, 20, 30], C <- [x, y], A + B > 12],
+    {{FB, FB0, BF, LF, Pow, Log2, Atan, Fmod, AbsNZ, MC, LC}}.
+"""
+
+    def gen_module(self, mod_name: str, mode: str = "standard") -> str:
         env = ["A", "B", "C"]
         expr1 = self.rand_int_expr(env, 0)
         expr2 = self.rand_int_expr(env, 0)
@@ -435,7 +529,7 @@ class ErlGen:
         extra_recs = ""
         extra_fns = ""
         extra_calls = ""
-        if deep:
+        if mode in ("deep", "extreme"):
             extra_recs = (
                 "-record(inner_rec, {x = 1, y = ok}).\n"
                 "-record(outer_rec, {id = 0, sub = #inner_rec{}, tag = init, vals = []}).\n"
@@ -449,6 +543,17 @@ class ErlGen:
                 f",\n     deep_rec_fn({ctrl_x}),\n"
                 f"     deep_try_fn({ctrl_x}),\n"
                 f"     deep_fun_fn({seed_v})"
+            )
+        if mode == "extreme":
+            extra_fns += (
+                self.gen_extreme_utf_bits_fn("ext_utf_fn")
+                + self.gen_extreme_catch_sigil_maybe_fn("ext_catch_fn")
+                + self.gen_extreme_float_math_comp_fn("ext_float_fn")
+            )
+            extra_calls += (
+                ",\n     ext_utf_fn(),\n"
+                f"     ext_catch_fn({ctrl_x}),\n"
+                f"     ext_float_fn({seed_v})"
             )
         return f"""-module({mod_name}).
 -export([run/0]).
@@ -571,7 +676,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--count", type=int, default=25)
-    ap.add_argument("--mode", choices=["standard", "deep"], default="standard")
+    ap.add_argument("--mode", choices=["standard", "deep", "extreme"], default="standard")
     ap.add_argument("--keep-failures", default="/tmp/phase_w_fuzz_failures")
     args = ap.parse_args()
 
@@ -583,7 +688,7 @@ def main():
         for idx in range(args.count):
             mod_name = f"fuzz_mod_{args.seed}_{idx}"
             sub_rng = random.Random(rng.randint(0, 2**63 - 1))
-            src = ErlGen(sub_rng).gen_module(mod_name, deep=(args.mode == "deep"))
+            src = ErlGen(sub_rng).gen_module(mod_name, mode=args.mode)
             ok, msg = run_2x2(mod_name, src, work_dir)
             if ok:
                 passed += 1

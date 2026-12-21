@@ -84,6 +84,7 @@ pub struct Process {
     pub exc_class: AtomId,
     pub exc_reason: Term,
     pub stacktrace: Vec<StackTraceEntry>,
+    pub stacktrace_top_bif: Option<(AtomId, AtomId, Term)>,
     pub current_mfa: StackTraceEntry,
     pub group_leader: u64,
     pub seq_trace_token: Term,
@@ -129,6 +130,7 @@ impl Process {
             exc_class: 0,
             exc_reason: Term::None,
             stacktrace: Vec::new(),
+            stacktrace_top_bif: None,
             current_mfa: StackTraceEntry { mod_atom: 0, fun_atom: 0, arity: 0 },
             group_leader: 1,
             seq_trace_token: Term::Nil,
@@ -254,6 +256,11 @@ impl Process {
         roots.push(self.exit_reason);
         roots.push(self.exc_reason);
         roots.push(self.seq_trace_token);
+        let top_bif_args = match self.stacktrace_top_bif {
+            Some((_, _, a)) => a,
+            None => Term::Nil,
+        };
+        roots.push(top_bif_args);
 
         self.heap.collect_garbage(&mut roots);
 
@@ -277,6 +284,10 @@ impl Process {
         while i < t_count { self.trap_state[i] = roots[k]; k += 1; i += 1; }
         self.exit_reason = roots[k]; k += 1;
         self.exc_reason = roots[k]; k += 1;
-        self.seq_trace_token = roots[k];
+        self.seq_trace_token = roots[k]; k += 1;
+        let remapped_bif_args = roots[k];
+        if let Some((ma, fa, _)) = self.stacktrace_top_bif {
+            self.stacktrace_top_bif = Some((ma, fa, remapped_bif_args));
+        }
     }
 }

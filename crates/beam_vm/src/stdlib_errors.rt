@@ -698,7 +698,16 @@ pub fn dispatch_erl_erts_errors(
         if bytes_eq(mb.as_slice(), b"erlang") {
             if (bytes_eq(fb.as_slice(), b"atom_to_list") || bytes_eq(fb.as_slice(), b"atom_to_binary")) && !av.is_empty() {
                 match av[0] { Term::Atom(_) => {} _ => put_arg_err(heap, atoms, &mut pairs, 1, b"not an atom") }
-            } else if (bytes_eq(fb.as_slice(), b"length") || bytes_eq(fb.as_slice(), b"hd") || bytes_eq(fb.as_slice(), b"tl") || bytes_eq(fb.as_slice(), b"list_to_tuple") || bytes_eq(fb.as_slice(), b"list_to_atom")) && av.len() == 1 {
+            } else if (bytes_eq(fb.as_slice(), b"hd") || bytes_eq(fb.as_slice(), b"tl")) && av.len() == 1 {
+                let is_cons = match av[0] {
+                    Term::Boxed(idx) => match heap.get(idx) {
+                        Some(HeapObj::Cons(_, _)) => true,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !is_cons { put_arg_err(heap, atoms, &mut pairs, 1, b"not a nonempty list"); }
+            } else if (bytes_eq(fb.as_slice(), b"length") || bytes_eq(fb.as_slice(), b"list_to_tuple") || bytes_eq(fb.as_slice(), b"list_to_atom")) && av.len() == 1 {
                 if !is_proper_list(heap, av[0]) { put_arg_err(heap, atoms, &mut pairs, 1, b"not a list"); }
             } else if bytes_eq(fb.as_slice(), b"element") && av.len() == 2 {
                 let tlen = is_tuple_term(heap, av[1]);

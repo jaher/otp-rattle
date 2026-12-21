@@ -1526,6 +1526,8 @@ fn bind_exported_vars(fg: &mut FuncGen, exp_slots: &[(AtomId, usize)]) {
 struct BinSegSpec {
     is_bin: bool,
     is_utf8: bool,
+    is_utf16: bool,
+    is_utf32: bool,
     is_float: bool,
     is_little: bool,
     is_signed: bool,
@@ -1543,6 +1545,8 @@ fn parse_bin_seg_spec(
 ) -> BinSegSpec {
     let mut is_bin = false;
     let mut is_utf8 = false;
+    let mut is_utf16 = false;
+    let mut is_utf32 = false;
     let mut is_float = false;
     let mut is_little = false;
     let mut is_signed = false;
@@ -1558,6 +1562,10 @@ fn parse_bin_seg_spec(
                 if explicit_unit.is_none() { explicit_unit = Some(1); }
             } else if c_is_atom(atoms, ts[ti], b"utf8") {
                 is_utf8 = true;
+            } else if c_is_atom(atoms, ts[ti], b"utf16") {
+                is_utf16 = true;
+            } else if c_is_atom(atoms, ts[ti], b"utf32") {
+                is_utf32 = true;
             } else if c_is_atom(atoms, ts[ti], b"float") {
                 is_float = true;
             } else if c_is_atom(atoms, ts[ti], b"little") {
@@ -1588,7 +1596,7 @@ fn parse_bin_seg_spec(
             _ => {}
         }
     }
-    BinSegSpec { is_bin, is_utf8, is_float, is_little, is_signed, is_native, unit, const_sz, has_sz_expr }
+    BinSegSpec { is_bin, is_utf8, is_utf16, is_utf32, is_float, is_little, is_signed, is_native, unit, const_sz, has_sz_expr }
 }
 
 fn compile_pattern(
@@ -1849,7 +1857,7 @@ fn compile_pattern(
             if spec.is_signed { flags_u |= 4; }
             if spec.is_native { flags_u |= 16; }
 
-            if spec.is_utf8 {
+            if spec.is_utf8 || spec.is_utf16 || spec.is_utf32 {
                 fg.emit_move(EmitArg::Y(y_rem_bin), EmitArg::X(0));
                 let mut sm = Vec::new();
                 sm.push(EmitArg::Label(fail_lbl));
@@ -1861,9 +1869,19 @@ fn compile_pattern(
                 gu.push(EmitArg::Label(fail_lbl));
                 gu.push(EmitArg::X(1));
                 gu.push(EmitArg::U(2));
-                gu.push(EmitArg::U(0));
-                gu.push(EmitArg::X(2));
-                fg.push(138, gu); // bs_get_utf8
+                if spec.is_utf8 {
+                    gu.push(EmitArg::U(0));
+                    gu.push(EmitArg::X(2));
+                    fg.push(138, gu); // bs_get_utf8
+                } else if spec.is_utf16 {
+                    gu.push(EmitArg::U(flags_u & 18));
+                    gu.push(EmitArg::X(2));
+                    fg.push(140, gu); // bs_get_utf16
+                } else {
+                    gu.push(EmitArg::U(flags_u & 18));
+                    gu.push(EmitArg::X(2));
+                    fg.push(142, gu); // bs_get_utf32
+                }
                 let mut gt = Vec::new();
                 gt.push(EmitArg::X(1));
                 gt.push(EmitArg::X(0));
@@ -2713,6 +2731,8 @@ fn compile_expr(
         let a_int = bb.intern_atom(b"integer");
         let a_bin = bb.intern_atom(b"binary");
         let a_utf8 = bb.intern_atom(b"utf8");
+        let a_utf16 = bb.intern_atom(b"utf16");
+        let a_utf32 = bb.intern_atom(b"utf32");
         let a_flt = bb.intern_atom(b"float");
         let a_all = bb.intern_atom(b"all");
         let a_undef = bb.intern_atom(b"undefined");
@@ -2749,6 +2769,9 @@ fn compile_expr(
                     let flags_arg = if spec.is_little {
                         let little_list = heap.alloc_cons(Term::Atom(atoms.intern(b"little")), Term::Nil);
                         emit_const_term(bb, heap, atoms, little_list)
+                    } else if spec.is_native {
+                        let native_list = heap.alloc_cons(Term::Atom(atoms.intern(b"native")), Term::Nil);
+                        emit_const_term(bb, heap, atoms, native_list)
                     } else {
                         EmitArg::Nil
                     };
@@ -2757,6 +2780,20 @@ fn compile_expr(
                         seg_args.push(EmitArg::U(seg_idx));
                         seg_args.push(EmitArg::U(0));
                         seg_args.push(EmitArg::Nil);
+                        seg_args.push(EmitArg::Y(yv));
+                        seg_args.push(EmitArg::Atom(a_undef));
+                    } else if spec.is_utf16 {
+                        seg_args.push(EmitArg::Atom(a_utf16));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(0));
+                        seg_args.push(flags_arg);
+                        seg_args.push(EmitArg::Y(yv));
+                        seg_args.push(EmitArg::Atom(a_undef));
+                    } else if spec.is_utf32 {
+                        seg_args.push(EmitArg::Atom(a_utf32));
+                        seg_args.push(EmitArg::U(seg_idx));
+                        seg_args.push(EmitArg::U(0));
+                        seg_args.push(flags_arg);
                         seg_args.push(EmitArg::Y(yv));
                         seg_args.push(EmitArg::Atom(a_undef));
                     } else if spec.is_bin {

@@ -234,6 +234,7 @@ pub struct BeamVm {
     pub monitors: Vec<MonitorLink>,
     pub out_remote_mons: Vec<OutgoingRemoteMon>,
     pub in_remote_mons: Vec<IncomingRemoteMon>,
+    pub out_remote_links: Vec<(u64, AtomId, u64)>,
     pub registry: Vec<RegEntry>,
     pub ets: EtsManager,
     pub timers: Vec<TimerItem>,
@@ -329,6 +330,7 @@ impl BeamVm {
             monitors: Vec::new(),
             out_remote_mons: Vec::new(),
             in_remote_mons: Vec::new(),
+            out_remote_links: Vec::new(),
             registry,
             ets,
             timers: Vec::new(),
@@ -808,6 +810,18 @@ impl BeamVm {
                 }
             } else {
                 mi += 1;
+            }
+        }
+        // 3. Fire {'EXIT', RemotePid, noconnection} (or terminate non-trapping proc) for all outgoing remote links on `node_atom`.
+        let mut rli: usize = 0;
+        while rli < self.out_remote_links.len() {
+            if self.out_remote_links[rli].1 == node_atom {
+                let (lpid, _, rpid) = self.out_remote_links.remove(rli);
+                if let Some(li) = self.find_proc_idx(lpid) {
+                    self.deliver_exit_signal(li, rpid, lpid, Term::Atom(a_noconn), true);
+                }
+            } else {
+                rli += 1;
             }
         }
     }
@@ -1509,6 +1523,16 @@ impl BeamVm {
             }
         }
 
+        // Clean up any outgoing remote links owned by `pid`.
+        let mut rli: usize = 0;
+        while rli < self.out_remote_links.len() {
+            if self.out_remote_links[rli].0 == pid {
+                let _ = self.out_remote_links.remove(rli);
+            } else {
+                rli += 1;
+            }
+        }
+
         // Propagate exit signals to all linked peers.
         let mut peers = Vec::new();
         let mut li: usize = 0;
@@ -1572,9 +1596,20 @@ impl BeamVm {
     /// Raises an Erlang exception `(class, reason)` on process `pidx`, unwinding to
     /// the nearest `try` or `catch` handler, or terminating the process if uncaught.
     pub fn raise_exception(&mut self, pidx: usize, class: AtomId, reason: Term) {
+        self.raise_exception_with_bif(pidx, class, reason, None);
+    }
+
+    pub fn raise_exception_with_bif(
+        &mut self,
+        pidx: usize,
+        class: AtomId,
+        reason: Term,
+        top_bif: Option<(AtomId, AtomId, Term)>,
+    ) {
         let mfa = self.procs[pidx].current_mfa;
         self.procs[pidx].stacktrace.clear();
         self.procs[pidx].stacktrace.push(mfa);
+        self.procs[pidx].stacktrace_top_bif = top_bif;
         self.procs[pidx].exc_class = class;
         self.procs[pidx].exc_reason = reason;
 
@@ -1607,6 +1642,30 @@ impl BeamVm {
         self.exit_process(pidx, exit_val);
     }
 
+    fn build_stacktrace_term(&mut self, pidx: usize) -> Term {
+        let mut frames_t = Vec::new();
+        if let Some((ma, fa, args_list)) = self.procs[pidx].stacktrace_top_bif {
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(ma));
+            tup.push(Term::Atom(fa));
+            tup.push(args_list);
+            tup.push(Term::Nil);
+            frames_t.push(self.procs[pidx].heap.alloc_tuple(tup));
+        }
+        let mut i: usize = 0;
+        while i < self.procs[pidx].stacktrace.len() {
+            let st = self.procs[pidx].stacktrace[i];
+            let mut tup = Vec::new();
+            tup.push(Term::Atom(st.mod_atom));
+            tup.push(Term::Atom(st.fun_atom));
+            tup.push(Term::Small(st.arity as i64));
+            tup.push(Term::Nil);
+            frames_t.push(self.procs[pidx].heap.alloc_tuple(tup));
+            i += 1;
+        }
+        self.procs[pidx].heap.alloc_list_from_slice(frames_t.as_slice())
+    }
+
     fn jump_label(&mut self, pidx: usize, mod_id: usize, lbl_op: &Operand) -> bool {
         let lbl = match lbl_op {
             Operand::Label(l) => *l,
@@ -1625,7 +1684,7 @@ impl BeamVm {
         false
     }
 
-    fn raise_bif_err(&mut self, pidx: usize, _mod_atom: AtomId, fun_atom: AtomId, args: &[Term], err_atom: AtomId) {
+    fn raise_bif_err(&mut self, pidx: usize, mod_atom: AtomId, fun_atom: AtomId, args: &[Term], err_atom: AtomId) {
         let reason = if err_atom == ATOM_BADKEY && !args.is_empty() {
             let mut v = Vec::new();
             v.push(Term::Atom(ATOM_BADKEY));
@@ -1652,7 +1711,8 @@ impl BeamVm {
         } else {
             Term::Atom(err_atom)
         };
-        self.raise_exception(pidx, ATOM_ERROR, reason);
+        let args_list = self.procs[pidx].heap.alloc_list_from_slice(args);
+        self.raise_exception_with_bif(pidx, ATOM_ERROR, reason, Some((mod_atom, fun_atom, args_list)));
     }
 
     pub fn call_mfa(&mut self, pidx: usize, mod_atom: AtomId, fun_atom: AtomId, arity: usize, is_tail: bool) {
@@ -3864,7 +3924,28 @@ impl BeamVm {
                 let target = match args[0] { Term::Pid(v) => v, _ => return BifResult::Err(ATOM_BADARG) };
                 let me = self.procs[pidx].pid;
                 if target != me {
-                    if let Some(ti) = self.find_proc_idx(target) {
+                    let hi = ((target >> 32) & 0xFFFF_FFFF) as u32;
+                    if hi != 0 && hi != self.node_name {
+                        let node_bytes = crate::atom::copy_bytes(self.atoms.get_bytes(hi));
+                        let connected = self.dist_tcp.active && self.dist_tcp.is_peer_connected(node_bytes.as_slice());
+                        if connected {
+                            let mut exists = false;
+                            let mut rli: usize = 0;
+                            while rli < self.out_remote_links.len() {
+                                if self.out_remote_links[rli].0 == me && self.out_remote_links[rli].2 == target {
+                                    exists = true;
+                                    break;
+                                }
+                                rli += 1;
+                            }
+                            if !exists {
+                                self.out_remote_links.push((me, hi, target));
+                            }
+                        } else {
+                            let a_noconn = self.atoms.intern(b"noconnection");
+                            self.deliver_exit_signal(pidx, target, me, Term::Atom(a_noconn), true);
+                        }
+                    } else if let Some(ti) = self.find_proc_idx(target) {
                         match self.procs[ti].status {
                             ProcStatus::Exited => {
                                 self.deliver_exit_signal(ti, target, me, Term::Atom(ATOM_NOPROC), true);
@@ -3886,6 +3967,14 @@ impl BeamVm {
                 self.procs[pidx].remove_link(target);
                 if let Some(ti) = self.find_proc_idx(target) {
                     self.procs[ti].remove_link(me);
+                }
+                let mut rli: usize = 0;
+                while rli < self.out_remote_links.len() {
+                    if self.out_remote_links[rli].0 == me && self.out_remote_links[rli].2 == target {
+                        let _ = self.out_remote_links.remove(rli);
+                    } else {
+                        rli += 1;
+                    }
                 }
                 return BifResult::Ok(Term::Atom(ATOM_TRUE));
             }
@@ -22162,7 +22251,7 @@ impl BeamVm {
             write_operand(&mut self.procs[pidx], &instr.args[0], Term::Nil);
             self.procs[pidx].pc.ip += 1;
         } else if op == 63 {
-            // catch_end Y
+            // catch_end Y (OTP beam_emu.c: throw -> Val, error -> {'EXIT', {Reason, Stack}}, exit -> {'EXIT', Reason})
             let x0 = self.procs[pidx].x_regs[0];
             match x0 {
                 Term::None => {
@@ -22171,6 +22260,17 @@ impl BeamVm {
                     let rsn = self.procs[pidx].x_regs[2];
                     let out = match cls {
                         Term::Atom(ATOM_THROW) => rsn,
+                        Term::Atom(ATOM_ERROR) => {
+                            let st_list = self.build_stacktrace_term(pidx);
+                            let mut inner = Vec::new();
+                            inner.push(rsn);
+                            inner.push(st_list);
+                            let inner_tup = self.procs[pidx].heap.alloc_tuple(inner);
+                            let mut tup = Vec::new();
+                            tup.push(Term::Atom(ATOM_EXIT_SIG));
+                            tup.push(inner_tup);
+                            self.procs[pidx].heap.alloc_tuple(tup)
+                        }
                         _ => {
                             let mut tup = Vec::new();
                             tup.push(Term::Atom(ATOM_EXIT_SIG));
@@ -22188,19 +22288,8 @@ impl BeamVm {
             self.procs[pidx].pc.ip += 1;
         } else if op == 160 {
             // build_stacktrace -> returns stacktrace list in x(0)
-            let mut frames_t = Vec::new();
-            let mut i: usize = 0;
-            while i < self.procs[pidx].stacktrace.len() {
-                let st = self.procs[pidx].stacktrace[i];
-                let mut tup = Vec::new();
-                tup.push(Term::Atom(st.mod_atom));
-                tup.push(Term::Atom(st.fun_atom));
-                tup.push(Term::Small(st.arity as i64));
-                tup.push(Term::Nil);
-                frames_t.push(self.procs[pidx].heap.alloc_tuple(tup));
-                i += 1;
-            }
-            self.procs[pidx].x_regs[0] = self.procs[pidx].heap.alloc_list_from_slice(frames_t.as_slice());
+            let st_list = self.build_stacktrace_term(pidx);
+            self.procs[pidx].x_regs[0] = st_list;
             self.procs[pidx].pc.ip += 1;
         } else if op == 108 {
             // raise Stacktrace, Reason
