@@ -1618,10 +1618,10 @@ impl BeamVm {
             self.procs[pidx].y_stack.truncate(entry.y_depth);
             self.procs[pidx].pc = entry.handler_pos;
             if entry.is_try {
-                // OTP BEAM try_case convention: x(0)=Class, x(1)=Reason, x(2)=RawStacktrace
+                // OTP BEAM try_case convention: x(0)=Class, x(1)=Reason, x(2)=RawStacktrace (encodes Class for `raise` op 108)
                 self.procs[pidx].x_regs[0] = Term::Atom(class);
                 self.procs[pidx].x_regs[1] = reason;
-                self.procs[pidx].x_regs[2] = Term::Nil;
+                self.procs[pidx].x_regs[2] = Term::Atom(class);
             } else {
                 // Legacy `catch`: x(0)=None sentinel, x(1)=Class, x(2)=Reason (handled by catch_end)
                 self.procs[pidx].x_regs[0] = Term::None;
@@ -22292,9 +22292,17 @@ impl BeamVm {
             self.procs[pidx].x_regs[0] = st_list;
             self.procs[pidx].pc.ip += 1;
         } else if op == 108 {
-            // raise Stacktrace, Reason
+            // raise Stacktrace, Reason (preserves class encoded in raw stacktrace, matching OTP beam_emu.c)
+            let raw_stk = resolve_operand(&mut self.procs[pidx], bm, &instr.args[0]);
+            let cls = match raw_stk {
+                Term::Atom(a) if a == ATOM_THROW || a == ATOM_EXIT || a == ATOM_ERROR => a,
+                _ => {
+                    let cur = self.procs[pidx].exc_class;
+                    if cur != 0 { cur } else { ATOM_ERROR }
+                }
+            };
             let r = resolve_operand(&mut self.procs[pidx], bm, &instr.args[1]);
-            self.raise_exception(pidx, ATOM_ERROR, r);
+            self.raise_exception(pidx, cls, r);
         } else if op == 161 {
             // raw_raise: x(0)=Class, x(1)=Reason, x(2)=Stacktrace
             let cls = match self.procs[pidx].x_regs[0] { Term::Atom(a) => a, _ => ATOM_ERROR };

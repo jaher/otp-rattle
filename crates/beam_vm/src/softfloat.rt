@@ -465,3 +465,156 @@ pub fn f64_format_decimals(bits: u64, decimals: usize, compact: bool, out: &mut 
         while j < end { out.push(b'0' + fdigs[j]); j += 1; }
     }
 }
+
+/// Converts IEEE-754 binary64 bits to IEEE-754 binary32 bits (round-to-nearest-even).
+/// Returns `None` on overflow / non-finite values (matching OTP `erl_bits.c`).
+pub fn f64_to_f32_bits(bits: u64) -> Option<u32> {
+    let sign32 = ((bits >> 32) & 0x8000_0000) as u32;
+    let exp64 = ((bits & F64_EXP_MASK) >> 52) as i32;
+    let mant64 = bits & F64_MANT_MASK;
+    if exp64 == 0x7FF {
+        return None;
+    }
+    if exp64 == 0 {
+        // Zero or f64 subnormal (underflows cleanly to signed zero in f32)
+        return Some(sign32);
+    }
+    let unbiased = exp64 - 1023;
+    let exp32 = unbiased + 127;
+    if exp32 >= 255 {
+        return None;
+    }
+    if exp32 <= 0 {
+        // Subnormal or underflow in f32
+        let shift = (1 - exp32) as u32;
+        if shift > 24 {
+            return Some(sign32);
+        }
+        let sig = F64_IMPLICIT_BIT | mant64; // 53 bits
+        let total_shift = 29 + shift;
+        let mut frac = (sig >> total_shift) as u32;
+        let rem = sig & ((1u64 << total_shift) - 1);
+        let half = 1u64 << (total_shift - 1);
+        if rem > half || (rem == half && (frac & 1) != 0) {
+            frac += 1;
+        }
+        return Some(sign32 | frac);
+    }
+    let mut frac = (mant64 >> 29) as u32;
+    let rem = mant64 & ((1u64 << 29) - 1);
+    let half = 1u64 << 28;
+    let mut e32 = exp32 as u32;
+    if rem > half || (rem == half && (frac & 1) != 0) {
+        frac += 1;
+        if frac >= 0x0080_0000 {
+            frac = 0;
+            e32 += 1;
+            if e32 >= 255 {
+                return None;
+            }
+        }
+    }
+    Some(sign32 | (e32 << 23) | frac)
+}
+
+/// Converts IEEE-754 binary32 bits to finite IEEE-754 binary64 bits.
+pub fn f32_bits_to_f64(bits32: u32) -> Option<u64> {
+    let sign64 = ((bits32 as u64) & 0x8000_0000) << 32;
+    let exp32 = ((bits32 >> 23) & 0xFF) as i32;
+    let mant32 = (bits32 & 0x007F_FFFF) as u64;
+    if exp32 == 0xFF {
+        return None;
+    }
+    if exp32 == 0 {
+        if mant32 == 0 {
+            return Some(sign64);
+        }
+        let mut m = mant32;
+        let mut e: i32 = -126;
+        while (m & 0x0080_0000) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        let exp64 = ((e + 1023) as u64) << 52;
+        let mant64 = (m & 0x007F_FFFF) << 29;
+        return Some(sign64 | exp64 | mant64);
+    }
+    let exp64 = ((exp32 - 127 + 1023) as u64) << 52;
+    let mant64 = mant32 << 29;
+    Some(sign64 | exp64 | mant64)
+}
+
+/// Converts IEEE-754 binary64 bits to IEEE-754 binary16 bits (round-to-nearest-even).
+pub fn f64_to_f16_bits(bits: u64) -> Option<u16> {
+    let sign16 = ((bits >> 48) & 0x8000) as u16;
+    let exp64 = ((bits & F64_EXP_MASK) >> 52) as i32;
+    let mant64 = bits & F64_MANT_MASK;
+    if exp64 == 0x7FF {
+        return None;
+    }
+    if exp64 == 0 {
+        return Some(sign16);
+    }
+    let unbiased = exp64 - 1023;
+    let exp16 = unbiased + 15;
+    if exp16 >= 31 {
+        return None;
+    }
+    if exp16 <= 0 {
+        let shift = (1 - exp16) as u32;
+        if shift > 11 {
+            return Some(sign16);
+        }
+        let sig = F64_IMPLICIT_BIT | mant64;
+        let total_shift = 42 + shift;
+        let mut frac = (sig >> total_shift) as u16;
+        let rem = sig & ((1u64 << total_shift) - 1);
+        let half = 1u64 << (total_shift - 1);
+        if rem > half || (rem == half && (frac & 1) != 0) {
+            frac += 1;
+        }
+        return Some(sign16 | frac);
+    }
+    let mut frac = (mant64 >> 42) as u16;
+    let rem = mant64 & ((1u64 << 42) - 1);
+    let half = 1u64 << 41;
+    let mut e16 = exp16 as u16;
+    if rem > half || (rem == half && (frac & 1) != 0) {
+        frac += 1;
+        if frac >= 0x0400 {
+            frac = 0;
+            e16 += 1;
+            if e16 >= 31 {
+                return None;
+            }
+        }
+    }
+    Some(sign16 | (e16 << 10) | frac)
+}
+
+/// Converts IEEE-754 binary16 bits to finite IEEE-754 binary64 bits.
+pub fn f16_bits_to_f64(bits16: u16) -> Option<u64> {
+    let sign64 = ((bits16 as u64) & 0x8000) << 48;
+    let exp16 = ((bits16 >> 10) & 0x1F) as i32;
+    let mant16 = (bits16 & 0x03FF) as u64;
+    if exp16 == 0x1F {
+        return None;
+    }
+    if exp16 == 0 {
+        if mant16 == 0 {
+            return Some(sign64);
+        }
+        let mut m = mant16;
+        let mut e: i32 = -14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        let exp64 = ((e + 1023) as u64) << 52;
+        let mant64 = (m & 0x03FF) << 42;
+        return Some(sign64 | exp64 | mant64);
+    }
+    let exp64 = ((exp16 - 15 + 1023) as u64) << 52;
+    let mant64 = mant16 << 42;
+    Some(sign64 | exp64 | mant64)
+}

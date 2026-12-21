@@ -6,7 +6,10 @@
 use std::vec::Vec;
 use crate::atom::{AtomTable, bytes_cmp, bytes_eq};
 use crate::heap::{BigIntObj, BinaryObj, Heap, HeapObj, Term};
-use crate::softfloat::{F64_SIGN_MASK, F64_ZERO, f64_add, f64_cmp, f64_format, f64_from_i64, f64_from_u64_signed, f64_mul};
+use crate::softfloat::{
+    F64_EXP_MASK, F64_IMPLICIT_BIT, F64_MANT_MASK, F64_SIGN_MASK, F64_ZERO,
+    f64_add, f64_cmp, f64_format, f64_from_i64, f64_from_u64_signed, f64_is_zero, f64_mul,
+};
 
 /// Official BEAM primary type rank for total ordering.
 pub fn term_rank(heap: &Heap, t: Term) -> u32 {
@@ -193,6 +196,108 @@ pub fn cmp_binary(a: &BinaryObj, b: &BinaryObj) -> i32 {
     if a.bit_len < b.bit_len { -1 } else if a.bit_len > b.bit_len { 1 } else { 0 }
 }
 
+/// Builds a non-negative `BigIntObj` representing `val << shift_bits`.
+fn bigint_from_u64_shl(val: u64, shift_bits: usize) -> BigIntObj {
+    if val == 0 {
+        return BigIntObj { neg: false, limbs: Vec::new() };
+    }
+    let word_shift = shift_bits / 32;
+    let bit_shift = (shift_bits % 32) as u32;
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < word_shift {
+        limbs.push(0);
+        i += 1;
+    }
+    let lo = (val & 0xFFFF_FFFF) as u32;
+    let hi = (val >> 32) as u32;
+    if bit_shift == 0 {
+        limbs.push(lo);
+        if hi != 0 {
+            limbs.push(hi);
+        }
+    } else {
+        let rshift = 32 - bit_shift;
+        limbs.push(lo << bit_shift);
+        let mid = (lo >> rshift) | (hi << bit_shift);
+        let top = hi >> rshift;
+        if mid != 0 || top != 0 {
+            limbs.push(mid);
+        }
+        if top != 0 {
+            limbs.push(top);
+        }
+    }
+    bigint_normalize(BigIntObj { neg: false, limbs })
+}
+
+/// Exact comparison between an arbitrary-precision integer (`int_bi`) and an IEEE-754 binary64
+/// float (`fb`), matching OTP `erts/emulator/beam/utils.c` without lossy int-to-f64 rounding.
+fn cmp_int_f64(int_bi: &BigIntObj, fb: u64) -> i32 {
+    let int_zero = int_bi.limbs.is_empty();
+    if f64_is_zero(fb) {
+        if int_zero { return 0; }
+        return if int_bi.neg { -1 } else { 1 };
+    }
+    let f_neg = (fb & F64_SIGN_MASK) != 0;
+    if int_zero {
+        return if f_neg { 1 } else { -1 };
+    }
+    if int_bi.neg != f_neg {
+        return if int_bi.neg { -1 } else { 1 };
+    }
+    // Same sign: compare magnitudes |int_bi| vs |fb|, then flip sign if negative.
+    let exp_biased = ((fb & F64_EXP_MASK) >> 52) as i32;
+    let frac = fb & F64_MANT_MASK;
+    let mag_cmp = if exp_biased == 0 {
+        // Subnormal finite float: 0 < |f| < 2^-1022, while |int_bi| >= 1.
+        1
+    } else if exp_biased == 0x7FF {
+        // Inf/NaN fallback (Erlang floats are finite, guard defensively).
+        -1
+    } else {
+        let unbiased_exp = exp_biased - 1023;
+        if unbiased_exp < 0 {
+            // 0 < |f| < 1, while |int_bi| >= 1.
+            1
+        } else {
+            let sig = F64_IMPLICIT_BIT | frac; // 53-bit significand: |f| = sig * 2^(unbiased_exp - 52)
+            let abs_int = BigIntObj { neg: false, limbs: copy_u32(int_bi.limbs.as_slice()) };
+            if unbiased_exp >= 52 {
+                // |f| is an exact integer = sig << (unbiased_exp - 52)
+                let f_bi = bigint_from_u64_shl(sig, (unbiased_exp - 52) as usize);
+                cmp_bigint(&abs_int, &f_bi)
+            } else {
+                let shift = (52 - unbiased_exp) as u32;
+                let f_int_part = sig >> shift;
+                let f_has_frac = (sig & ((1u64 << shift) - 1)) != 0;
+                let f_bi = bigint_from_u64_shl(f_int_part, 0);
+                let c = cmp_bigint(&abs_int, &f_bi);
+                if c != 0 {
+                    c
+                } else if f_has_frac {
+                    // |int| == floor(|f|) < |f|
+                    -1
+                } else {
+                    0
+                }
+            }
+        }
+    };
+    if f_neg { -mag_cmp } else { mag_cmp }
+}
+
+fn term_to_bigint_copy(heap: &Heap, t: Term) -> BigIntObj {
+    match t {
+        Term::Small(x) => i64_to_bigint(x),
+        Term::Boxed(idx) => match heap.get(idx) {
+            Some(HeapObj::BigInt(bi)) => BigIntObj { neg: bi.neg, limbs: copy_u32(bi.limbs.as_slice()) },
+            _ => i64_to_bigint(0),
+        },
+        _ => i64_to_bigint(0),
+    }
+}
+
 /// Compares two numbers under Erlang arithmetic ordering (`==`, `<`, `>=`).
 fn cmp_numbers(heap: &Heap, a: Term, b: Term) -> i32 {
     match (a, b) {
@@ -200,24 +305,22 @@ fn cmp_numbers(heap: &Heap, a: Term, b: Term) -> i32 {
             if x < y { -1 } else if x > y { 1 } else { 0 }
         }
         _ => {
-            if is_integer(heap, a) && is_integer(heap, b) {
-                let ba = match a {
-                    Term::Small(x) => i64_to_bigint(x),
-                    Term::Boxed(idx) => match heap.get(idx) {
-                        Some(HeapObj::BigInt(bi)) => BigIntObj { neg: bi.neg, limbs: copy_u32(bi.limbs.as_slice()) },
-                        _ => i64_to_bigint(0),
-                    },
-                    _ => i64_to_bigint(0),
-                };
-                let bb = match b {
-                    Term::Small(y) => i64_to_bigint(y),
-                    Term::Boxed(idx) => match heap.get(idx) {
-                        Some(HeapObj::BigInt(bi)) => BigIntObj { neg: bi.neg, limbs: copy_u32(bi.limbs.as_slice()) },
-                        _ => i64_to_bigint(0),
-                    },
-                    _ => i64_to_bigint(0),
-                };
+            let ai = is_integer(heap, a);
+            let bi = is_integer(heap, b);
+            if ai && bi {
+                let ba = term_to_bigint_copy(heap, a);
+                let bb = term_to_bigint_copy(heap, b);
                 return cmp_bigint(&ba, &bb);
+            }
+            if ai && !bi {
+                let ba = term_to_bigint_copy(heap, a);
+                let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => F64_ZERO };
+                return cmp_int_f64(&ba, fb);
+            }
+            if !ai && bi {
+                let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => F64_ZERO };
+                let bb = term_to_bigint_copy(heap, b);
+                return -cmp_int_f64(&bb, fa);
             }
             let fa = match term_to_f64_bits(heap, a) { Some(v) => v, None => F64_ZERO };
             let fb = match term_to_f64_bits(heap, b) { Some(v) => v, None => F64_ZERO };

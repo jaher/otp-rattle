@@ -318,7 +318,17 @@ pub fn exec_bs_create_bin(
         } else if operand_atom_is(atoms, seg_type, b"float") {
             let bits = match crate::term::term_to_f64_bits(&proc.heap, val) { Some(b) => b, None => return false };
             let sz = match sz_term { Term::Small(s) if s >= 0 => (s as usize) * unit, _ => 64 };
-            bw.push_int(bits, sz, little);
+            if sz == 64 {
+                bw.push_int(bits, 64, little);
+            } else if sz == 32 {
+                let b32 = match crate::softfloat::f64_to_f32_bits(bits) { Some(v) => v as u64, None => return false };
+                bw.push_int(b32, 32, little);
+            } else if sz == 16 {
+                let b16 = match crate::softfloat::f64_to_f16_bits(bits) { Some(v) => v as u64, None => return false };
+                bw.push_int(b16, 16, little);
+            } else {
+                return false;
+            }
         } else {
             return false;
         }
@@ -380,24 +390,32 @@ pub fn exec_bs_legacy_op(
         return true;
     }
     if op == 118 {
-        // bs_get_float2(Fail, Ctx, Live, Size, Unit, Flags, Dst)
+        // bs_get_float2(Fail, Ctx, Live, Size, Unit, Flags, Dst) — supports 16/32/64-bit IEEE-754 floats
         let sz = match resolve_operand(proc, bm, &args[3]) { Term::Small(n) if n >= 0 => n as usize, _ => return false };
         let unit = operand_usize(&args[4]).unwrap_or(1);
         let flags = resolve_operand(proc, bm, &args[5]);
         let nbits = sz * unit;
-        if nbits != 64 || pos + nbits > total_bits { return false; }
+        if (nbits != 64 && nbits != 32 && nbits != 16) || pos + nbits > total_bits { return false; }
         let little = flags_has(&proc.heap, atoms, flags, b"little");
         let raw = match data_term {
             Term::Boxed(bi) => match proc.heap.get(bi) {
-                Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, 64, little),
+                Some(HeapObj::Binary(bin)) => read_bits_u64(bin, pos, nbits, little),
                 _ => None,
             },
             _ => None,
         };
-        let bits = match raw { Some(v) => v, None => return false };
+        let raw_v = match raw { Some(v) => v, None => return false };
+        let bits = if nbits == 64 {
+            if crate::softfloat::f64_is_nan(raw_v) || crate::softfloat::f64_is_inf(raw_v) { return false; }
+            raw_v
+        } else if nbits == 32 {
+            match crate::softfloat::f32_bits_to_f64(raw_v as u32) { Some(v) => v, None => return false }
+        } else {
+            match crate::softfloat::f16_bits_to_f64(raw_v as u16) { Some(v) => v, None => return false }
+        };
         let ft = proc.heap.alloc_float(bits);
         write_operand(proc, &args[6], ft);
-        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + 64; }
+        if let Some(HeapObj::MatchCtx(mc)) = proc.heap.get_mut(ctx_idx) { mc.bit_pos = pos + nbits; }
         return true;
     }
     if op == 119 {

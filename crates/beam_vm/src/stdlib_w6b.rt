@@ -461,7 +461,23 @@ fn eval_bits_build(
                         None => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
                     };
                     let nbits = match sz_opt { Some(n) => n, None => 64 };
-                    bw.push_int(bits, nbits, is_little);
+                    if nbits == 64 {
+                        bw.push_int(bits, 64, is_little);
+                    } else if nbits == 32 {
+                        let b32 = match crate::softfloat::f64_to_f32_bits(bits) {
+                            Some(v) => v as u64,
+                            None => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
+                        };
+                        bw.push_int(b32, 32, is_little);
+                    } else if nbits == 16 {
+                        let b16 = match crate::softfloat::f64_to_f16_bits(bits) {
+                            Some(v) => v as u64,
+                            None => return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG))),
+                        };
+                        bw.push_int(b16, 16, is_little);
+                    } else {
+                        return Err((ATOM_ERROR, Term::Atom(ATOM_BADARG)));
+                    }
                 } else if is_bin {
                     let mut bbs: Vec<u8> = Vec::new();
                     let _ = collect_iolist(&vm.procs[pidx].heap, val, &mut bbs);

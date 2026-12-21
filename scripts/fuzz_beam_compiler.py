@@ -515,6 +515,121 @@ class ErlGen:
     {{FB, FB0, BF, LF, Pow, Log2, Atan, Fmod, AbsNZ, MC, LC}}.
 """
 
+    def gen_ultra_bigint_float_ord_fn(self, fname):
+        sh = self.rng.choice([17, 23, 31])
+        dv = self.rng.choice([7, 13, 19])
+        return f"""
+{fname}(X) ->
+    %% Arbitrary-precision BigInt shifts, negative div/rem (truncation toward zero), bitwise ops
+    Big1 = (1 bsl 130) + X,
+    BigNeg = -(1 bsl 100) - {dv},
+    BsrNeg = BigNeg bsr {sh},
+    Q1 = (-(1 bsl 80) - 7) div {dv},
+    R1 = (-(1 bsl 80) - 7) rem {dv},
+    Q2 = ((1 bsl 80) + 7) div (-{dv}),
+    R2 = ((1 bsl 80) + 7) rem (-{dv}),
+    AbsBig = abs(-(1 bsl 90) - 3),
+    BwMix = ((Big1 band ((1 bsl 70) - 1)) bor (1 bsl 68)) bxor (bnot (-(1 bsl 65) + 5)),
+    %% Precision edge: IEEE-754 binary64 (53-bit significand) vs exact BigInt comparisons
+    B53 = 1 bsl 53,
+    F53 = float(B53),
+    Cmp53 = {{B53 == F53, (B53 + 1) > F53, (B53 + 1) == F53, (B53 - 1) < F53, -(B53 + 1) < -F53}},
+    B60 = 1 bsl 60,
+    F60 = float(B60),
+    Cmp60 = {{B60 == F60, (B60 + 1) > F60, (B60 - 1) < F60}},
+    B100 = 1 bsl 100,
+    F100 = float(B100),
+    Cmp100 = {{B100 == F100, (B100 + 1) > F100, (B100 - 1) < F100}},
+    %% Map keys with 0 / 0.0 / -0.0 / 1 / 1.0 distinctness under =:=
+    ZM = #{{0 => int0, 0.0 => pos0, -0.0 => neg0, 1 => int1, 1.0 => flt1}},
+    ZRes = {{maps:size(ZM), maps:get(0, ZM), maps:get(0.0, ZM), maps:get(-0.0, ZM), maps:get(1.0, ZM)}},
+    {{BsrNeg, Q1, R1, Q2, R2, AbsBig, BwMix, Cmp53, Cmp60, Cmp100, ZRes}}.
+"""
+
+    def gen_ultra_map_pat_bit_fn(self, fname):
+        k1 = self.rng.randint(2, 9)
+        return f"""
+{fname}(X) ->
+    %% Map pattern matching with bound/pinned variable key + nested updates
+    PinK = {{k, {k1}}},
+    M0 = #{{PinK => X + 100, a => 1, b => 2}},
+    #{{PinK := PinV}} = M0,
+    M1 = M0#{{a => (M0#{{b => X + 1}})}},
+    MW = maps:merge_with(fun(_K, V1, V2) -> V1 * 10 + V2 end, #{{1 => 2, 2 => 3}}, #{{2 => 4, 3 => 5}}),
+    IW = maps:intersect_with(fun(_K, V1, V2) -> V1 + V2 end, #{{1 => 2, 2 => 3}}, #{{2 => 4, 3 => 5}}),
+    GL = maps:groups_from_list(fun(N) -> N rem 3 end, [1, 2, 3, 4, 5, 6, 7]),
+    %% Dynamic-size signed/little bitstring comprehension + unit:3/5 + byte_size vs bit_size
+    BC = << <<Val:Sz/little-signed>> || {{Val, Sz}} <- [{{-3, 5}}, {{7, 6}}, {{-12, 9}}, {{(X rem 15), 7}}] >>,
+    <<V1:5/little-signed, V2:6/little-signed, V3:9/little-signed, V4:7/little-signed>> = BC,
+    BSub = <<1:3>>,
+    SubSz = {{byte_size(BSub), bit_size(BSub)}},
+    <<$p, $z, U3:2/unit:3, RestBits/bits>> = <<"pz", 21:6, 5:3>>,
+    %% Dynamic IEEE-754 32-bit & 16-bit float bitstring construction + matching (big & little)
+    FIn32 = float((X rem 7) + 1) + 0.5,
+    FIn16 = -2.25,
+    FBin = <<FIn32:32/float-big, FIn32:32/float-little, FIn16:16/float-big, FIn16:16/float-little>>,
+    <<FO32B:32/float-big, FO32L:32/float-little, FO16B:16/float-big, FO16L:16/float-little>> = FBin,
+    {{PinV, maps:get(b, maps:get(a, M1)), MW, IW, GL, {{V1, V2, V3, V4}}, SubSz, U3, bit_size(RestBits), FBin, {{FO32B, FO32L, FO16B, FO16L}}}}.
+"""
+
+    def gen_ultra_ctrl_scoping_clos_fn(self, fname):
+        k = self.rng.randint(2, 7)
+        return f"""
+even_z(0) -> true;
+even_z(N) when N > 0 -> odd_z(N - 1).
+
+odd_z(0) -> false;
+odd_z(N) when N > 0 -> even_z(N - 1).
+
+{fname}(X) ->
+    %% try ... of ... catch ... after ... where `of` clause raises: must escape inner catch AND still run inner after!
+    put(pz_after_ran, false),
+    TryOfRes = try
+        try (X + {k}) of
+            V when V > 0 -> error({{of_boom, V}});
+            V -> {{of_ok, V}}
+        catch
+            error:{{of_boom, _}} -> wrong_caught_by_inner
+        after
+            put(pz_after_ran, true)
+        end
+    catch
+        error:{{of_boom, B}} -> {{escaped_of_ok, B}}
+    end,
+    AfterRan = erase(pz_after_ran),
+    %% Variable export across nested case branches
+    case X >= 0 of
+        true ->
+            case X rem 2 of
+                0 -> ExpV = even_nonneg;
+                _ -> ExpV = odd_nonneg
+            end;
+        false ->
+            ExpV = is_neg
+    end,
+    %% Short-circuit andalso/orelse side-effect suppression + guard boolean ops
+    put(pz_sc, 0),
+    ScF = fun(Tag) -> put(pz_sc, get(pz_sc) + 1), Tag end,
+    Sc1 = (false andalso ScF(true)),
+    Sc2 = (true orelse ScF(false)),
+    ScCnt = erase(pz_sc),
+    GRes = if ((X > -100) andalso ((X rem 2 =:= 0) orelse (X rem 2 =/= 0))) -> guard_ok; true -> guard_bad end,
+    %% External fun equality & fun_info + mutual recursion
+    EF1 = fun lists:reverse/1,
+    EF2 = fun lists:reverse/1,
+    EFInfo = {{EF1 =:= EF2, erlang:fun_info(EF1, arity), erlang:fun_info(EF1, type)}},
+    MutR = {{even_z(12), odd_z(11), even_z(9)}},
+    %% Selective receive skipping non-matching messages preserving FIFO order
+    Self = self(),
+    Self ! {{pz_m, 1, skip_a}},
+    Self ! {{pz_m, 2, pick_me}},
+    Self ! {{pz_m, 3, skip_b}},
+    Picked = receive {{pz_m, 2, W}} -> W after 0 -> none end,
+    Rem1 = receive {{pz_m, I1, T1}} -> {{I1, T1}} after 0 -> none end,
+    Rem2 = receive {{pz_m, I2, T2}} -> {{I2, T2}} after 0 -> none end,
+    {{TryOfRes, AfterRan, ExpV, Sc1, Sc2, ScCnt, GRes, EFInfo, MutR, Picked, Rem1, Rem2}}.
+"""
+
     def gen_module(self, mod_name: str, mode: str = "standard") -> str:
         env = ["A", "B", "C"]
         expr1 = self.rand_int_expr(env, 0)
@@ -529,7 +644,7 @@ class ErlGen:
         extra_recs = ""
         extra_fns = ""
         extra_calls = ""
-        if mode in ("deep", "extreme"):
+        if mode in ("deep", "extreme", "ultra"):
             extra_recs = (
                 "-record(inner_rec, {x = 1, y = ok}).\n"
                 "-record(outer_rec, {id = 0, sub = #inner_rec{}, tag = init, vals = []}).\n"
@@ -544,7 +659,7 @@ class ErlGen:
                 f"     deep_try_fn({ctrl_x}),\n"
                 f"     deep_fun_fn({seed_v})"
             )
-        if mode == "extreme":
+        if mode in ("extreme", "ultra"):
             extra_fns += (
                 self.gen_extreme_utf_bits_fn("ext_utf_fn")
                 + self.gen_extreme_catch_sigil_maybe_fn("ext_catch_fn")
@@ -554,6 +669,17 @@ class ErlGen:
                 ",\n     ext_utf_fn(),\n"
                 f"     ext_catch_fn({ctrl_x}),\n"
                 f"     ext_float_fn({seed_v})"
+            )
+        if mode == "ultra":
+            extra_fns += (
+                self.gen_ultra_bigint_float_ord_fn("ultra_big_fn")
+                + self.gen_ultra_map_pat_bit_fn("ultra_map_fn")
+                + self.gen_ultra_ctrl_scoping_clos_fn("ultra_ctrl_fn")
+            )
+            extra_calls += (
+                f",\n     ultra_big_fn({seed_v}),\n"
+                f"     ultra_map_fn({seed_v}),\n"
+                f"     ultra_ctrl_fn({ctrl_x})"
             )
         return f"""-module({mod_name}).
 -export([run/0]).
@@ -676,7 +802,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=20261220)
     ap.add_argument("--count", type=int, default=25)
-    ap.add_argument("--mode", choices=["standard", "deep", "extreme"], default="standard")
+    ap.add_argument("--mode", choices=["standard", "deep", "extreme", "ultra"], default="standard")
     ap.add_argument("--keep-failures", default="/tmp/phase_w_fuzz_failures")
     args = ap.parse_args()
 

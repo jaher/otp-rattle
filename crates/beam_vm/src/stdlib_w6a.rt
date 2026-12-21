@@ -1111,20 +1111,34 @@ fn parse_expr_seq(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) ->
     Ok(w6_vec_list(heap, exprs.as_slice()))
 }
 
+fn unpack_bin_size_remote(heap: &mut Heap, atoms: &AtomTable, raw: Term) -> Option<(Term, Term)> {
+    let es = match w6_tuple(heap, raw) {
+        Some(v) => v,
+        None => return None,
+    };
+    if es.len() == 4 && w6_is_atom(atoms, es[0], b"remote") {
+        return Some((es[2], es[3]));
+    }
+    // Unary op wrapping `Val:Size`, e.g. `-5:8/signed` -> `{op, L, '-', {remote, _, 5, 8}}`
+    if es.len() == 4 && w6_is_atom(atoms, es[0], b"op") {
+        if let Some((iv, isz)) = unpack_bin_size_remote(heap, atoms, es[3]) {
+            let wrapped = w6_quad(heap, es[0], es[1], es[2], iv);
+            return Some((wrapped, isz));
+        }
+    }
+    None
+}
+
 fn parse_bin_fields(heap: &mut Heap, atoms: &mut AtomTable, ts: &mut TokStream) -> Result<Term, Term> {
     let mut fields: Vec<Term> = Vec::new();
     if !ts.eat(heap, atoms, b">>") {
         loop {
             let fl = ts.peek_line(heap);
             let raw = parse_expr_prec(heap, atoms, ts, 600)?;
-            // `Val:Size` is parsed as `{remote, _, Val, Size}` by postfix `:`; unpack it here!
+            // `Val:Size` (including `-5:8/signed`) is parsed with postfix `:` as `{remote, _, Val, Size}`; unpack it here!
             let mut val = raw;
             let mut sz = w6_atom(atoms, b"default");
-            let unpacked: Option<(Term, Term)> = match w6_tuple(heap, raw) {
-                Some(es) if es.len() == 4 && w6_is_atom(atoms, es[0], b"remote") => Some((es[2], es[3])),
-                _ => None,
-            };
-            if let Some((v, s)) = unpacked {
+            if let Some((v, s)) = unpack_bin_size_remote(heap, atoms, raw) {
                 val = v;
                 sz = s;
             } else if ts.eat(heap, atoms, b":") {

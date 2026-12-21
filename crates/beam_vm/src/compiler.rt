@@ -3184,26 +3184,39 @@ fn compile_expr(
     }
     // `try Body of OfClauses catch CatchClauses after AfterBody end`
     if es.len() == 6 && c_is_atom(atoms, es[0], b"try") {
-        let yc = fg.alloc_try_y();
-        let yres = fg.alloc_y();
-        let l_catch = bb.alloc_label();
-        let l_done = bb.alloc_label();
         let body = match list_to_vec(heap, es[2]) { Some(v) => v, None => Vec::new() };
         let of_clauses = match list_to_vec(heap, es[3]) { Some(v) => v, None => Vec::new() };
         let catch_clauses = match list_to_vec(heap, es[4]) { Some(v) => v, None => Vec::new() };
         let after_body = match list_to_vec(heap, es[5]) { Some(v) => v, None => Vec::new() };
+        let has_after = !after_body.is_empty();
+        // Match OTP 29.2 lowering: outer try (`y_after`, higher Y index) wraps the entire
+        // `try Body of OfClauses catch CatchClauses` so `AfterBody` runs on ALL exits
+        // (normal, `of`-clause raise, `try_case_end`, `catch`-clause raise, and unhandled re-raise).
+        let y_after = if has_after { fg.alloc_try_y() } else { 0 };
+        let l_after_catch = if has_after { bb.alloc_label() } else { 0 };
+        if has_after {
+            let mut taa = Vec::new();
+            taa.push(EmitArg::Y(y_after));
+            taa.push(EmitArg::Label(l_after_catch));
+            fg.push(104, taa); // outer try for `after`
+            fg.in_try += 1;
+        }
+        let yc = fg.alloc_try_y();
+        let yres = fg.alloc_y();
+        let l_catch = bb.alloc_label();
+        let l_done = bb.alloc_label();
 
         let mut ta = Vec::new();
         ta.push(EmitArg::Y(yc));
         ta.push(EmitArg::Label(l_catch));
-        fg.push(104, ta); // try
+        fg.push(104, ta); // inner try for `Body`
         fg.in_try += 1;
         compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, body.as_slice(), false)?;
         fg.in_try -= 1;
         fg.emit_move(EmitArg::X(0), EmitArg::Y(yres));
         let mut te = Vec::new();
         te.push(EmitArg::Y(yc));
-        fg.push(105, te); // try_end
+        fg.push(105, te); // try_end (inner)
 
         let mut all_try_cls: Vec<Term> = Vec::new();
         let mut ti_c: usize = 0;
@@ -3245,15 +3258,12 @@ fn compile_expr(
             }
             while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
             fg.next_y = saved_y;
-            if !after_body.is_empty() {
-                compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body.as_slice(), false)?;
-            }
             let mut tce = Vec::new();
             tce.push(EmitArg::Y(yres));
-            fg.push(107, tce); // try_case_end
+            fg.push(107, tce); // try_case_end (caught by outer `y_after` if `has_after`)
         }
 
-        // Exception handler
+        // Exception handler for `Body`
         fg.emit_label(l_catch);
         fg.next_y = saved_y;
         let mut tc = Vec::new();
@@ -3313,23 +3323,42 @@ fn compile_expr(
         }
         while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
         fg.next_y = catch_saved_y;
-        // Run `after` block on unhandled exception before re-raising!
-        if !after_body.is_empty() {
-            compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body.as_slice(), false)?;
-        }
-        // Unhandled exception: re-raise with `raise y(yrawstk), y(yrsn)` (op 108)
+        // Unhandled exception: re-raise with `raise y(yrawstk), y(yrsn)` (op 108; caught by `y_after` if `has_after`)
         let mut ra = Vec::new();
         ra.push(EmitArg::Y(yrawstk));
         ra.push(EmitArg::Y(yrsn));
         fg.push(108, ra);
 
+        if has_after {
+            fg.in_try -= 1;
+            // Outer `after` exception handler: runs `AfterBody` once for ANY escaping exception, then re-raises!
+            fg.emit_label(l_after_catch);
+            while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
+            fg.next_y = saved_y;
+            let mut tca = Vec::new();
+            tca.push(EmitArg::Y(y_after));
+            fg.push(106, tca); // try_case -> x(0)=Class, x(1)=Reason, x(2)=RawStack
+            let ya_rsn = fg.alloc_y();
+            let ya_raw = fg.alloc_y();
+            fg.emit_move(EmitArg::X(1), EmitArg::Y(ya_rsn));
+            fg.emit_move(EmitArg::X(2), EmitArg::Y(ya_raw));
+            compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body.as_slice(), false)?;
+            let mut ra2 = Vec::new();
+            ra2.push(EmitArg::Y(ya_raw));
+            ra2.push(EmitArg::Y(ya_rsn));
+            fg.push(108, ra2); // raise
+        }
+
         fg.emit_label(l_done);
         while fg.vars.len() > saved_vars_len { let _ = fg.vars.pop(); }
         fg.next_y = saved_y;
         bind_exported_vars(fg, exp_slots.as_slice());
-        if !after_body.is_empty() {
+        if has_after {
             let yfin = fg.alloc_y();
             fg.emit_move(EmitArg::X(0), EmitArg::Y(yfin));
+            let mut tea = Vec::new();
+            tea.push(EmitArg::Y(y_after));
+            fg.push(105, tea); // try_end (outer `after`)
             compile_exprs(bb, fg, heap, atoms, mod_name, locals, lambdas, after_body.as_slice(), false)?;
             fg.emit_move(EmitArg::Y(yfin), EmitArg::X(0));
         }
@@ -4189,8 +4218,16 @@ fn max_try_depth_term(heap: &Heap, atoms: &AtomTable, t: Term) -> usize {
         if c_is_atom(atoms, es[0], b"fun") || c_is_atom(atoms, es[0], b"named_fun") {
             return 0;
         }
-        let is_try_or_catch = (es.len() == 6 && c_is_atom(atoms, es[0], b"try"))
-            || (es.len() == 3 && c_is_atom(atoms, es[0], b"catch"));
+        let is_try = es.len() == 6 && c_is_atom(atoms, es[0], b"try");
+        let is_catch = es.len() == 3 && c_is_atom(atoms, es[0], b"catch");
+        let has_after = if is_try {
+            match list_to_vec(heap, es[5]) {
+                Some(v) => !v.is_empty(),
+                None => false,
+            }
+        } else {
+            false
+        };
         let mut best: usize = 0;
         let mut i: usize = 1;
         while i < es.len() {
@@ -4198,7 +4235,13 @@ fn max_try_depth_term(heap: &Heap, atoms: &AtomTable, t: Term) -> usize {
             if d > best { best = d; }
             i += 1;
         }
-        return if is_try_or_catch { best + 1 } else { best };
+        return if is_try {
+            if has_after { best + 2 } else { best + 1 }
+        } else if is_catch {
+            best + 1
+        } else {
+            best
+        };
     }
     if let Some(items) = list_to_vec(heap, t) {
         let mut best: usize = 0;
